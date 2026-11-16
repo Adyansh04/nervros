@@ -240,6 +240,52 @@ pub(super) struct ModelFrame {
     pub(super) parent: String,
 }
 
+/// The URDF's text with one `<material>` per `<visual>`, the first. Exporters write one per mesh
+/// colour, which the format does not allow and its reader refuses, while `RViz` and
+/// `robot_state_publisher` take the first.
+fn first_material_per_visual(urdf: &str) -> std::borrow::Cow<'_, str> {
+    if !urdf.contains("<material") {
+        return std::borrow::Cow::Borrowed(urdf);
+    }
+    let mut out = String::with_capacity(urdf.len());
+    let mut rest = urdf;
+    while let Some(start) = rest.find("<visual") {
+        let Some(len) = rest[start..].find("</visual>") else {
+            break;
+        };
+        let end = start + len + "</visual>".len();
+        out.push_str(&rest[..start]);
+        out.push_str(&keep_first_material(&rest[start..end]));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+/// One `<visual>` element with every `<material>` after its first removed.
+fn keep_first_material(visual: &str) -> String {
+    let mut out = String::with_capacity(visual.len());
+    let mut rest = visual;
+    let mut kept = false;
+    while let Some(start) = rest.find("<material") {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        // Self-closing when its first `>` closes a `/>`, else up to its `</material>`.
+        let len = match (tail.find('>'), tail.find("</material>")) {
+            (Some(gt), _) if tail[..gt].ends_with('/') => gt + 1,
+            (_, Some(close)) => close + "</material>".len(),
+            _ => tail.len(),
+        };
+        if !kept {
+            out.push_str(&tail[..len]);
+            kept = true;
+        }
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Sends the robot's model from its URDF, geometry and joints at rest, all static, and returns the
 /// frames TF moves.
 pub(super) fn load_model(
@@ -248,10 +294,17 @@ pub(super) fn load_model(
     base: &str,
 ) -> Result<Vec<ModelFrame>, String> {
     use rerun::external::re_importer::UrdfTree;
-    use rerun::external::urdf_rs::JointType;
-    let tree = UrdfTree::from_file_path(urdf, Some(MODEL_PATH.into()))
-        .map_err(|e| e.to_string())?
-        .with_static_transform_entity(format!("{MODEL_PATH}/rest"));
+    use rerun::external::urdf_rs::{self, JointType};
+    let text = std::fs::read_to_string(urdf).map_err(|e| e.to_string())?;
+    let robot =
+        urdf_rs::read_from_string(&first_material_per_visual(&text)).map_err(|e| e.to_string())?;
+    let tree = UrdfTree::new(
+        robot,
+        urdf.parent().map(Path::to_path_buf),
+        Some(MODEL_PATH.into()),
+    )
+    .map_err(|e| e.to_string())?
+    .with_static_transform_entity(format!("{MODEL_PATH}/rest"));
     tree.emit(
         &mut |chunk| rec.send_chunk(chunk),
         &rerun::TimePoint::default(),
@@ -631,5 +684,28 @@ pub(super) fn plot(
                 last = Some(msg);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_first_material_of_each_visual() {
+        let urdf = r#"<robot name="r"><link name="a"><visual><geometry/><material name="m1"><color rgba="1 0 0 1" /></material><material name="m2"/></visual></link><link name="b"><visual><material name="m3"/></visual></link></robot>"#;
+        let one = first_material_per_visual(urdf);
+        assert!(one.contains(r#"<material name="m1"><color rgba="1 0 0 1" /></material>"#));
+        assert!(!one.contains("m2"));
+        assert!(one.contains(r#"<material name="m3"/>"#));
+    }
+
+    #[test]
+    fn leaves_a_urdf_without_materials_as_it_is() {
+        let urdf = r#"<robot name="r"><link name="a"><visual><geometry/></visual></link></robot>"#;
+        assert!(matches!(
+            first_material_per_visual(urdf),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }
