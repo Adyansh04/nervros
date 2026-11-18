@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use nervros_core::profile::Profile;
 use nervros_core::review::index::{Frame, ImageIndex};
+use nervros_core::review::protocol::{self, Lang};
 use nervros_core::review::rules::{Criterion, State, Verdict};
 use nervros_core::review::rules::{Decision, DecisionKind};
 use nervros_core::review::store::{ObjectDir, ReviewEvent, Site, StepState, VerdictFile};
@@ -160,6 +161,8 @@ pub struct ReviewView {
     files: Result<ReviewFiles, String>,
     /// Who decides, written on every decision.
     operator: String,
+    /// Where the last protocol went, or why it did not.
+    exported: Option<String>,
 }
 
 /// A decision clicked on the page, applied after the frame is drawn.
@@ -191,6 +194,7 @@ impl ReviewView {
         Some(Self {
             files,
             operator,
+            exported: None,
             config,
             run: None,
             objects: Vec::new(),
@@ -348,8 +352,34 @@ impl ReviewView {
                 },
             );
         }
+        self.protocol(ui);
         if let Some(id) = open {
             self.open(&id);
+        }
+    }
+
+    /// Writes the run's protocol in German or English, and says where it went.
+    fn protocol(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        theme::section(ui, "Protocol");
+        let mut export = None;
+        ui.horizontal(|ui| {
+            for (label, lang) in [("Export, Deutsch", Lang::De), ("Export, English", Lang::En)] {
+                if ui.add(ReButton::new(label).small()).clicked() {
+                    export = Some(lang);
+                }
+            }
+        });
+        if let Some(note) = &self.exported {
+            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme::DIM)).wrap());
+        }
+        if let Some(lang) = export {
+            self.exported = Some(match (&self.files, &self.run) {
+                (Ok(files), Some(run)) => protocol::export(run, &self.config, files, lang)
+                    .map_or_else(|e| format!("Not written: {e}"), |p| p.display().to_string()),
+                (Err(e), _) => format!("Not written: {e}"),
+                (Ok(_), None) => "No run to export".to_owned(),
+            });
         }
     }
 
