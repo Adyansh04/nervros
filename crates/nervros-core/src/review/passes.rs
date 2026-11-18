@@ -211,31 +211,8 @@ impl Reviewer<'_> {
                     }
                 }
             }
-            let interim = self.evaluate(&index, &st, &[]);
-            if interim.reasons.is_empty() {
-                let kind = interim.agreed_type.as_deref();
-                for band in Band::ALL {
-                    let items: Vec<&Item> = self
-                        .checklist
-                        .asked_in(band)
-                        .filter(|i| i.mandatory && i.applies(kind))
-                        .collect();
-                    let chosen = select::for_band(&usable, band, 6);
-                    if !items.is_empty() && !chosen.is_empty() {
-                        self.call(
-                            &mut st,
-                            on_event,
-                            Pass::Confirm,
-                            ImageSet::All,
-                            Some(band),
-                            &chosen,
-                            &items,
-                            true,
-                        )
-                        .await;
-                    }
-                }
-            }
+            self.confirm(&mut st, on_event, &index, (&usable, &a, &b))
+                .await;
         }
 
         let decisions = st.dir.decisions();
@@ -278,6 +255,95 @@ impl Reviewer<'_> {
             },
         );
         Ok(verdict)
+    }
+
+    /// The confirming model over every band, when nothing failed yet; then, with
+    /// `recheck_lone_defects`, its second look on each image set alone at a defect it alone saw.
+    async fn confirm<'f>(
+        &self,
+        st: &mut State,
+        on_event: &(dyn Fn(&ReviewEvent) + Sync),
+        index: &ImageIndex,
+        (usable, a, b): (&[&'f Frame], &[&'f Frame], &[&'f Frame]),
+    ) {
+        let interim = self.evaluate(index, st, &[]);
+        if !interim.reasons.is_empty() {
+            return;
+        }
+        let kind = interim.agreed_type.as_deref();
+        let mut claimed: Vec<(Band, Vec<&Item>)> = Vec::new();
+        for band in Band::ALL {
+            let items: Vec<&Item> = self
+                .checklist
+                .asked_in(band)
+                .filter(|i| i.mandatory && i.applies(kind))
+                .collect();
+            let chosen = select::for_band(usable, band, 6);
+            if items.is_empty() || chosen.is_empty() {
+                continue;
+            }
+            let reply = self
+                .call(
+                    st,
+                    on_event,
+                    Pass::Confirm,
+                    ImageSet::All,
+                    Some(band),
+                    &chosen,
+                    &items,
+                    true,
+                )
+                .await;
+            let Some((reply, _)) = reply else {
+                continue;
+            };
+            let defects: Vec<&Item> = items
+                .into_iter()
+                .filter(|i| {
+                    reply
+                        .items
+                        .iter()
+                        .any(|x| x.item == i.id && x.status == ask::Said::Defect)
+                })
+                .collect();
+            if !defects.is_empty() {
+                claimed.push((band, defects));
+            }
+        }
+        if !self.rules.recheck_lone_defects {
+            return;
+        }
+        let now = self.evaluate(index, st, &[]);
+        for (band, items) in claimed {
+            // A defect the rules already count needs no second look.
+            let lone: Vec<&Item> = items
+                .into_iter()
+                .filter(|i| {
+                    now.criteria
+                        .iter()
+                        .any(|c| c.item == i.id && c.state != rules::State::Defect)
+                })
+                .collect();
+            if lone.is_empty() {
+                continue;
+            }
+            for (set, frames) in [(ImageSet::A, a), (ImageSet::B, b)] {
+                let chosen = select::for_band(frames, band, 4);
+                if !chosen.is_empty() {
+                    self.call(
+                        st,
+                        on_event,
+                        Pass::Recheck,
+                        set,
+                        Some(band),
+                        &chosen,
+                        &lone,
+                        false,
+                    )
+                    .await;
+                }
+            }
+        }
     }
 
     fn evaluate(
@@ -460,7 +526,7 @@ impl Reviewer<'_> {
             .prompts
             .task(&self.config.noun, &st.object, &pass_text, &band_text)
             + note;
-        let role = if pass == Pass::Confirm {
+        let role = if matches!(pass, Pass::Confirm | Pass::Recheck) {
             Role::ReviewConfirm
         } else {
             Role::Review
@@ -871,10 +937,9 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn a_sound_object_is_screened_confirmed_and_held_back_only_by_its_label() {
-        let run = std::env::temp_dir().join(format!("review-passes-{}", std::process::id()));
-        four_sided_index(&run);
+    /// A run with `four_sided_index`, prompts, a config and strict rules under `run`.
+    fn fixture(run: &Path) -> (ReviewConfig, RulesConfig, Prompts) {
+        four_sided_index(run);
         let prompts_dir = run.join("prompts");
         std::fs::create_dir_all(&prompts_dir).unwrap();
         std::fs::write(prompts_dir.join("system.md"), "Inspect a {noun}.\n{items}").unwrap();
@@ -893,8 +958,92 @@ mod tests {
             "min_defect_votes = 2\nmin_ok_answers = 2\nok_confidence = \"high\"\nconfirm_required = true\noperator_may_pass = true\nmax_zoom_turns = 3\nmax_zoom_per_object = 8\nmax_calls_per_object = 20\nmax_usd_per_object = 0.5\ncall_timeout_s = 60\nobject_timeout_s = 300",
         )
         .unwrap();
+        (config, rules, Prompts::load(&prompts_dir).unwrap())
+    }
+
+    /// As [`Fake`], but the confirming model sees a foot without its cap.
+    struct SeesFeet;
+
+    #[async_trait]
+    impl Asker for SeesFeet {
+        async fn ask(
+            &self,
+            role: Role,
+            preamble: &str,
+            prompt: &str,
+            shots: Vec<Shot>,
+            schema: &schemars::Schema,
+        ) -> Result<Answer, String> {
+            let mut answer = Fake.ask(role, preamble, prompt, shots, schema).await?;
+            if role == Role::ReviewConfirm {
+                answer.text = answer.text.replace(
+                    r#"{"item":"feet","observation":"looks fine here","status":"ok","defect_kind":"none""#,
+                    r#"{"item":"feet","observation":"one foot has no cap","status":"defect","defect_kind":"missing""#,
+                );
+            }
+            Ok(answer)
+        }
+
+        fn usd(&self, _: &Answer) -> f64 {
+            0.0
+        }
+    }
+
+    #[tokio::test]
+    async fn a_defect_only_the_confirming_model_sees_is_looked_at_again_set_by_set() {
+        let run = std::env::temp_dir().join(format!("review-recheck-{}", std::process::id()));
+        let (config, rules, prompts) = fixture(&run);
         let checklist = small();
-        let prompts = Prompts::load(&prompts_dir).unwrap();
+        let feet = |v: &VerdictFile| {
+            v.outcome
+                .criteria
+                .iter()
+                .find(|c| c.item == "feet")
+                .map(|c| c.state)
+        };
+        // Alone, the confirming model's defect stays one vote: uncertain.
+        let reviewer = Reviewer {
+            config: &config,
+            checklist: &checklist,
+            rules: &rules,
+            prompts: &prompts,
+            register: None,
+            asker: &SeesFeet,
+            today: "2026-11-18".to_owned(),
+            replay: false,
+            hashes: Vec::new(),
+            stop: None,
+        };
+        let verdict = reviewer.review_object(&run, "L1", &|_| {}).await.unwrap();
+        assert_eq!(feet(&verdict), Some(rules::State::Uncertain));
+        assert_eq!(verdict.outcome.verdict, rules::Verdict::NeedsReview);
+        // Looked at again on each set, it is seen twice more: a defect, and the object fails.
+        let on = RulesConfig {
+            recheck_lone_defects: true,
+            ..rules.clone()
+        };
+        let reviewer = Reviewer {
+            rules: &on,
+            ..reviewer
+        };
+        let verdict = reviewer.review_object(&run, "L1", &|_| {}).await.unwrap();
+        assert_eq!(feet(&verdict), Some(rules::State::Defect));
+        assert_eq!(verdict.outcome.verdict, rules::Verdict::Fail);
+        let rechecks = ObjectDir::create(&run, "L1")
+            .unwrap()
+            .calls()
+            .iter()
+            .filter(|c| c.pass == Pass::Recheck)
+            .count();
+        assert_eq!(rechecks, 2, "one look per image set");
+        std::fs::remove_dir_all(run).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sound_object_is_screened_confirmed_and_held_back_only_by_its_label() {
+        let run = std::env::temp_dir().join(format!("review-passes-{}", std::process::id()));
+        let (config, rules, prompts) = fixture(&run);
+        let checklist = small();
         let reviewer = Reviewer {
             config: &config,
             checklist: &checklist,

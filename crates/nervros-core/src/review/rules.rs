@@ -49,6 +49,10 @@ pub struct RulesConfig {
     /// Frames left out of the review.
     #[serde(default)]
     pub skip_frames: Vec<SkipFrame>,
+    /// Whether a defect only the confirming model saw is looked at again by it, on each image set
+    /// alone, each look a vote of its own.
+    #[serde(default)]
+    pub recheck_lone_defects: bool,
 }
 
 /// A kind of frame the review leaves out.
@@ -113,6 +117,8 @@ pub enum Pass {
     Zoom,
     /// The second model, before a pass.
     Confirm,
+    /// The second model again, on one image set, after it alone saw a defect.
+    Recheck,
 }
 
 /// Which disjoint image set an answer saw.

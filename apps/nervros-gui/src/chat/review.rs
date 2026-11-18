@@ -125,6 +125,7 @@ pub(crate) fn step_words(event: &ReviewEvent) -> String {
         Pass::Screening => format!("{band_title}, {set}"),
         Pass::Zoom => format!("Closer look at the {band}, {set}"),
         Pass::Confirm => format!("Second model confirms the {band}"),
+        Pass::Recheck => format!("Second model looks again at the {band}, {set}"),
     }
 }
 
