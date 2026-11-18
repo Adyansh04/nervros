@@ -42,12 +42,12 @@ fn tally(found: Option<usize>, inspected: usize, reviewed: usize) -> String {
     }
 }
 
-/// The number of the verdict pin an entity path draws: the viewer puts a marker layer's markers
-/// at `world/layers/<layer>/<namespace>/<id>`, and the review's pins are namespaces `verdict` and
-/// `verdict_text`.
+/// The object number of the review pin an entity path draws: the viewer puts a marker layer's
+/// markers at `world/layers/<layer>/<namespace>/<id>`; the review's pins are namespaces `verdict`
+/// and `verdict_text` (id k) and `defect` and `defect_text` (id 100 k + n).
 pub(crate) fn pin_number(path: &str) -> Option<usize> {
     let mut parts = path.trim_start_matches('/').split('/');
-    let (Some("world"), Some("layers"), Some(_), Some("verdict" | "verdict_text"), Some(k)) = (
+    let (Some("world"), Some("layers"), Some(_), Some(ns), Some(k)) = (
         parts.next(),
         parts.next(),
         parts.next(),
@@ -56,7 +56,13 @@ pub(crate) fn pin_number(path: &str) -> Option<usize> {
     ) else {
         return None;
     };
-    k.parse().ok()
+    let k: usize = k.parse().ok()?;
+    match ns {
+        "verdict" | "verdict_text" => Some(k),
+        // A defect's marker is numbered 100 k + n for object k.
+        "defect" | "defect_text" => Some(k / 100),
+        _ => None,
+    }
 }
 
 pub(crate) fn colour(v: Verdict) -> Color32 {
@@ -1187,6 +1193,7 @@ mod tests {
         assert_eq!(pin_number("world/layers/viewpoints/viewpoint/3"), None);
         assert_eq!(pin_number("world/objects/O3"), None);
         assert_eq!(pin_number("world/layers/verdicts/verdict"), None);
+        assert_eq!(pin_number("world/layers/verdicts/defect/301"), Some(3));
     }
 
     /// Draws the Review tab and an object's page from a reviewed run on disk, as PNGs to look at:

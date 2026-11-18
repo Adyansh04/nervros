@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use nervros_ros::{Publisher, RobotPort};
 use serde_json::{Value, json};
 
+use super::checklist::{Band, Checklist};
 use super::passes::{Decider, GeminiDecider};
 use super::rules::Verdict;
 use super::store::{ReviewEvent, Site, SiteObject, VerdictFile};
@@ -184,7 +185,8 @@ impl Shared {
         }
         if let Some((markers, verdicts)) = publishers.as_ref() {
             if let Some(p) = markers {
-                p.send(pins(&site, &self.map_frame));
+                let checklist = self.files.as_ref().ok().map(|f| &f.checklist);
+                p.send(pins(&site, &self.map_frame, checklist));
             }
             if let Some(p) = verdicts {
                 p.send(json!({ "data": serde_json::to_string(&site).unwrap_or_default() }));
@@ -198,12 +200,14 @@ impl Shared {
 }
 
 /// A pin per reviewed object in its verdict's colour, 0.4 m above its box, with its id and
-/// verdict as text; the first marker clears what an earlier set left.
-fn pins(site: &Site, frame: &str) -> Value {
+/// verdict as text, and a red marker per defect at its item's band height (a band, not a found
+/// spot: the answers cite frames, not pixels), numbered `100 k + n` for object `k`; the first
+/// marker clears what an earlier set left.
+fn pins(site: &Site, frame: &str, checklist: Option<&Checklist>) -> Value {
     let header = json!({ "frame_id": frame, "stamp": { "sec": 0, "nanosec": 0 } });
     let mut markers = vec![json!({ "header": header, "action": 3 })];
     for (k, o) in site.objects.iter().enumerate() {
-        let (Some([px, py, pz, _]), Some([_, _, height])) = (o.pose, o.size) else {
+        let (Some([px, py, pz, yaw]), Some([_, _, height])) = (o.pose, o.size) else {
             continue;
         };
         let top = pz + height / 2.0 + 0.4;
@@ -228,8 +232,53 @@ fn pins(site: &Site, frame: &str) -> Value {
             "color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 },
             "text": format!("{} {}", o.object, word(o.final_verdict)),
         }));
+        let (c, s) = (yaw.cos(), yaw.sin());
+        for (n, item) in o.defects.iter().enumerate() {
+            let Some(z) = checklist.and_then(|list| band_height(list, item, pz, height)) else {
+                continue;
+            };
+            // A quarter metre apart along the object's long side, so two defects do not overlap.
+            #[expect(clippy::cast_precision_loss, reason = "a handful of defects")]
+            let step = 0.25 * n as f64;
+            let at = json!({ "position": { "x": px + step * c, "y": py + step * s, "z": z },
+                             "orientation": { "x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0 } });
+            let above = json!({ "position": { "x": px + step * c, "y": py + step * s, "z": z + 0.2 },
+                                "orientation": { "x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0 } });
+            let defect_id = k
+                .checked_mul(100)
+                .and_then(|m| m.checked_add(n))
+                .and_then(|m| i32::try_from(m).ok())
+                .unwrap_or(i32::MAX);
+            markers.push(json!({
+                "header": header, "ns": "defect", "id": defect_id, "type": 2, "action": 0,
+                "pose": at, "scale": { "x": 0.18, "y": 0.18, "z": 0.18 },
+                "color": { "r": 0.949, "g": 0.376, "b": 0.365, "a": 1.0 },
+            }));
+            markers.push(json!({
+                "header": header, "ns": "defect_text", "id": defect_id, "type": 9, "action": 0,
+                "pose": above, "scale": { "x": 0.0, "y": 0.0, "z": 0.15 },
+                "color": { "r": 1.0, "g": 0.85, "b": 0.85, "a": 1.0 }, "text": item,
+            }));
+        }
     }
     json!({ "markers": markers })
+}
+
+/// The height of the middle of an item's first band on an object centred at `centre_z`, m.
+fn band_height(checklist: &Checklist, item: &str, centre_z: f64, height: f64) -> Option<f64> {
+    let band = *checklist
+        .items
+        .iter()
+        .find(|i| i.id == item)?
+        .bands
+        .first()?;
+    let (bottom, top) = (centre_z - height / 2.0, centre_z + height / 2.0);
+    let b = &checklist.bands;
+    Some(match band {
+        Band::Bottom => bottom + b.bottom_m.min(height) / 2.0,
+        Band::Top => top - b.top_m.min(height) / 2.0,
+        Band::Middle => f64::midpoint(bottom + b.bottom_m, top - b.top_m),
+    })
 }
 
 fn word(v: Verdict) -> &'static str {
@@ -515,6 +564,7 @@ mod tests {
             pose,
             size: Some([1.0, 0.6, 2.0]),
             overview: None,
+            defects: Vec::new(),
         };
         let site = Site {
             objects: vec![
@@ -524,7 +574,7 @@ mod tests {
             calls: 6,
             usd: 0.0,
         };
-        let msg = pins(&site, "map");
+        let msg = pins(&site, "map", None);
         let markers = msg["markers"].as_array().unwrap();
         assert_eq!(
             markers.len(),
@@ -537,5 +587,49 @@ mod tests {
         assert!((markers[1]["color"]["r"].as_f64().unwrap() - 0.949).abs() < 1e-9);
         assert_eq!(markers[2]["text"], "L2 FAIL");
         assert_eq!(line(&site.objects[0]), "L2: FAIL");
+    }
+
+    #[test]
+    fn defects_sit_at_their_bands_height_and_skip_unknown_items() {
+        let checklist: Checklist = toml::from_str(crate::review::checklist::tests::SMALL).unwrap();
+        let site = Site {
+            objects: vec![SiteObject {
+                object: "L2".to_owned(),
+                verdict: Verdict::Fail,
+                final_verdict: Verdict::Fail,
+                decided_by: None,
+                reasons: Vec::new(),
+                unmet: Vec::new(),
+                calls: 3,
+                usd: 0.0,
+                pose: Some([1.0, 2.0, 1.0, 0.0]),
+                size: Some([1.0, 0.6, 2.0]),
+                overview: None,
+                defects: vec![
+                    "feet".to_owned(),
+                    "spreaders".to_owned(),
+                    "nonsense".to_owned(),
+                ],
+            }],
+            calls: 3,
+            usd: 0.0,
+        };
+        let msg = pins(&site, "map", Some(&checklist));
+        let defects: Vec<&Value> = msg["markers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["ns"] == "defect")
+            .collect();
+        assert_eq!(
+            defects.len(),
+            2,
+            "feet and spreaders; an unknown item has no band"
+        );
+        // Box from z 0 to 2: the bottom band (0.4 m) centres at 0.2, the middle at 1.0.
+        assert_eq!(defects[0]["pose"]["position"]["z"], json!(0.2));
+        assert_eq!(defects[1]["pose"]["position"]["z"], json!(1.0));
+        assert_eq!(defects[1]["pose"]["position"]["x"], json!(1.25));
+        assert_eq!(defects[1]["id"], 1);
     }
 }

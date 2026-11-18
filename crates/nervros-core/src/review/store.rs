@@ -198,6 +198,9 @@ pub struct SiteObject {
     pub size: Option<[f64; 3]>,
     /// Its overview frame, relative to the run.
     pub overview: Option<String>,
+    /// The checklist items found defective, by id, to place them on the object.
+    #[serde(default)]
+    pub defects: Vec<String>,
 }
 
 /// `<run>/review/site.json`: every reviewed object of a run, `FAIL` first, then `NEEDS_REVIEW`,
@@ -242,6 +245,13 @@ impl Site {
                     pose: index.as_ref().and_then(|i| i.pose),
                     size: index.as_ref().and_then(|i| i.size),
                     overview,
+                    defects: v
+                        .outcome
+                        .criteria
+                        .iter()
+                        .filter(|c| c.state == super::rules::State::Defect)
+                        .map(|c| c.item.clone())
+                        .collect(),
                 }
             })
             .collect();

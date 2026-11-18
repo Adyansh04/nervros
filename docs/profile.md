@@ -683,7 +683,7 @@ verdicts = "/inspection/verdicts"        # optional: the run's verdicts as JSON,
   verdict comes only from them. Each call shows in the chat as it runs, the Review tab lists the
   newest run's objects, and an object's page shows why it is not a PASS, the checklist, the
   label and every frame by side and posture. The pins sit 0.4 m above each object in its
-  verdict's colour.
+  verdict's colour, with a red marker per defect at its checklist item's band height.
 - `nervros-cli review <run> [--object ID]` reviews a run's objects; `--replay` answers every call
   from its log without the network, and `--rules-only` re-runs only the rules. `--export [--lang
   de]` writes the protocol (`<run>/review/protocol-<lang>/`, a printable sheet per object) and
