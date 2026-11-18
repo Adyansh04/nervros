@@ -118,6 +118,8 @@ struct State {
     usd: f64,
     zooms: u32,
     started: Instant,
+    /// The logged calls' own time, which a replay reports as the review's.
+    replayed: std::time::Duration,
     findings: Vec<Finding>,
     types: Vec<TypeAnswer>,
     complete: bool,
@@ -161,6 +163,7 @@ impl Reviewer<'_> {
             usd: 0.0,
             zooms: 0,
             started: Instant::now(),
+            replayed: std::time::Duration::ZERO,
             findings: Vec::new(),
             types: Vec::new(),
             complete: true,
@@ -241,7 +244,11 @@ impl Reviewer<'_> {
             findings: st.findings.clone(),
             types: st.types.clone(),
         })?;
-        let seconds = st.started.elapsed().as_secs_f64();
+        let seconds = if self.replay {
+            st.replayed.as_secs_f64()
+        } else {
+            st.started.elapsed().as_secs_f64()
+        };
         let verdict = VerdictFile {
             object: object.to_owned(),
             outcome: outcome.clone(),
@@ -515,8 +522,9 @@ impl Reviewer<'_> {
         let outcome = if self.replay {
             match st.logs.get(&key) {
                 Some(old) => {
-                    // The original cost, so a replayed verdict matches the live one.
+                    // The original cost and time, so a replayed verdict matches the live one.
                     st.usd += old.usd;
+                    st.replayed += std::time::Duration::from_millis(old.ms);
                     log.model.clone_from(&old.model);
                     log.raw.clone_from(&old.raw);
                     check(&old.raw).or_else(|e| salvaged(&old.raw, &e))
