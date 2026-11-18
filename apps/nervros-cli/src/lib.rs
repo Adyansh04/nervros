@@ -17,6 +17,7 @@ mod mcp;
 #[cfg(feature = "ros")]
 mod record;
 mod records;
+mod review;
 #[cfg(feature = "ros")]
 mod robot;
 
@@ -107,6 +108,9 @@ enum Command {
         #[arg(long, conflicts_with = "robot")]
         live: bool,
     },
+    /// Review a run's objects against the profile's checklist ([review]): every object with an
+    /// image index, or one; --replay answers from the call logs, --rules-only re-runs the rules.
+    Review(review::Args),
     /// Print a session log as it happened: a `.ndjson` path, or `last`.
     Replay {
         /// The log.
@@ -348,6 +352,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Review(args) => review::review(&cli.profile, args).await,
         Command::Replay { log } => records::replay(&log),
         Command::Missions { id, limit } => records::missions(&cli.profile, id.as_deref(), limit),
         Command::Digest { hours } => records::digest(&cli.profile, hours),

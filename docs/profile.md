@@ -652,6 +652,33 @@ Each check has one test, and may have a `name` for the report and `not = true`:
   come after those.
 - Incidents are kept in the state directory too, the newest fifty.
 
+### `[review]`
+
+The review: vision models check an object's stored images against a checklist, and fixed rules
+turn their answers into PASS, FAIL or NEEDS_REVIEW. Nothing in it names a kind of object; the
+files below do.
+
+```toml
+[review]
+noun = "extinguisher"                    # the word the prompts and the window use
+runs = "/data/runs"                      # where runs are stored
+index = "evidence/{object}/index.json"   # an object's image index, relative to a run
+checklist = "review/checklist.toml"      # items, the bands they live in, the types
+rules = "review/rules.toml"              # votes, confidence, flags, limits per object
+prompts = "review/prompts"               # system.md and task.md
+register = "review/register.toml"        # optional: label codes to records and due dates
+```
+
+- The image index is written by whatever saved the images: per frame its camera, pose, the side
+  it shows, the object's box in pixels and the share of each height band in view.
+- Each call is one request with labelled crops, its reply bound to a JSON schema; `review` and
+  `review_confirm` are its roles in the [models file](models.md), and the two may not share a
+  model. A second model confirms before a PASS.
+- Everything lands in `<run>/review/<object>/`: the timeline, each call's log and crops, the
+  findings, the verdict and the operator's decisions.
+- `nervros-cli review <run> [--object ID]` reviews a run's objects; `--replay` answers every call
+  from its log without the network, and `--rules-only` re-runs only the rules.
+
 ### `[models]`
 
 `file`: the [models file](models.md).
