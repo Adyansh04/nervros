@@ -254,6 +254,97 @@ impl Llm {
         }
     }
 
+    /// One request to a decision model on Gemini's Decisions API: the shared `input` blocks and
+    /// a map of typed `questions`, as that API takes them. Returns its answer as sent and the
+    /// input tokens it billed (a decision model writes none). The key stays in this client.
+    ///
+    /// # Errors
+    ///
+    /// An unknown model, a provider that is not Gemini's, a missing key, a quota that refuses
+    /// the request, or a request that fails.
+    pub async fn decide(
+        &self,
+        model_id: &str,
+        input: serde_json::Value,
+        questions: serde_json::Value,
+    ) -> Result<(serde_json::Value, u64), LlmError> {
+        let fail = |provider: &str, message: String| LlmError::Client {
+            provider: provider.to_owned(),
+            message,
+        };
+        let config = self.router.config();
+        let model = config
+            .model(model_id)
+            .ok_or_else(|| fail("", format!("unknown model `{model_id}`")))?;
+        let provider = config
+            .provider_of(model)
+            .ok_or_else(|| fail(&model.provider, "unknown provider".to_owned()))?;
+        if provider.kind != ProviderKind::GeminiInteractions {
+            return Err(fail(
+                &provider.id,
+                "decisions need a Gemini provider".to_owned(),
+            ));
+        }
+        if let Some(why) = self.missing_keys.get(&provider.id) {
+            return Err(fail(&provider.id, why.clone()));
+        }
+        let key = self
+            .keys
+            .get(&provider.id)
+            .ok_or_else(|| fail(&provider.id, "decisions need a key".to_owned()))?;
+        let base = provider
+            .base_url
+            .as_deref()
+            .unwrap_or("https://generativelanguage.googleapis.com");
+        if !secure_or_local(base) {
+            return Err(fail(
+                &provider.id,
+                "a key is sent over https only".to_owned(),
+            ));
+        }
+        self.router
+            .take_request(model_id, SystemTime::now())
+            .map_err(|refused| fail(&provider.id, refused.to_string()))?;
+        let http = match self.http.get(&(provider.id.clone(), false)) {
+            Some(Ok(client)) => client.clone(),
+            Some(Err(why)) => return Err(fail(&provider.id, why.clone())),
+            None => http_client(provider, false)?,
+        };
+        let body =
+            serde_json::json!({ "model": model.model, "input": input, "questions": questions });
+        let response = http
+            .post(format!("{}/v1beta/decisions", base.trim_end_matches('/')))
+            .header("x-goog-api-key", key.expose_secret())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| fail(&provider.id, without_provider_body(&e.to_string())))?;
+        let status = response.status();
+        let answer: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| fail(&provider.id, e.to_string()))?;
+        if !status.is_success() {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                self.router
+                    .park(model_id, SystemTime::now(), Duration::from_mins(1));
+            }
+            let said = answer["error"]["message"].as_str().unwrap_or_default();
+            return Err(fail(&provider.id, format!("HTTP {status}: {said}")));
+        }
+        let tokens = answer["usage"]["total_input_tokens"].as_u64().unwrap_or(0);
+        self.router.record_spend(
+            model_id,
+            crate::providers::budget::Tokens {
+                input: tokens,
+                cached: 0,
+                cache_write: 0,
+                output: 0,
+            },
+        );
+        Ok((answer, tokens))
+    }
+
     /// Runs one prompt, trying the role's candidates in order.
     ///
     /// # Errors

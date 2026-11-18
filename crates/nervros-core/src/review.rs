@@ -60,6 +60,13 @@ pub struct ReviewConfig {
     /// The operator's name on decisions, asked once in the window when unset.
     #[serde(default)]
     pub operator: Option<String>,
+    /// A decision model (an id in the models file, on Gemini's Decisions API) that answers each
+    /// item as a probability beside the screening; none leaves it out.
+    #[serde(default)]
+    pub decider: Option<String>,
+    /// The detail it sees the photos at: `low`, `medium`, `high` or `ultra_high`.
+    #[serde(default = "default_resolution")]
+    pub decider_resolution: String,
 }
 
 /// A topic whose messages hold a list of objects, each with an id field.
@@ -79,6 +86,10 @@ pub struct ObjectsTopic {
 
 fn default_noun() -> String {
     "object".to_owned()
+}
+
+fn default_resolution() -> String {
+    "high".to_owned()
 }
 
 fn default_index() -> String {
@@ -287,6 +298,7 @@ impl ReviewFiles {
             replay,
             hashes: self.hashes.clone(),
             stop: None,
+            decider: None,
         }
     }
 }

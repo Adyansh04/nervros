@@ -6,12 +6,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use nervros_core::llm::Llm;
 use nervros_core::profile::Profile;
+use nervros_core::review::passes::{Decider, GeminiDecider};
 use nervros_core::review::store::{ReviewEvent, StepState, VerdictFile};
 use nervros_core::review::{ReviewConfig, ReviewFiles, protocol, today};
 
 /// `nervros-cli review`'s arguments.
 #[derive(Debug, clap::Args)]
-#[expect(clippy::struct_excessive_bools, reason = "clap flags, each choosing a mode")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap flags, each choosing a mode"
+)]
 pub struct Args {
     /// The run's folder.
     run: PathBuf,
@@ -104,7 +108,13 @@ pub async fn review(profile_path: &Path, args: Args) -> Result<()> {
         return Ok(());
     }
     let llm = Llm::new(super::router(profile_path)?);
-    let reviewer = files.reviewer(&config, &llm, today, mode == Mode::Replay);
+    let decider = config.decider.clone().map(|model| GeminiDecider {
+        llm: &llm,
+        model,
+        resolution: config.decider_resolution.clone(),
+    });
+    let mut reviewer = files.reviewer(&config, &llm, today, mode == Mode::Replay);
+    reviewer.decider = decider.as_ref().map(|d| d as &dyn Decider);
     for id in &objects {
         let verdict = reviewer.review_object(run, id, &print).await?;
         summary(&verdict);

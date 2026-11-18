@@ -53,6 +53,21 @@ pub struct RulesConfig {
     /// alone, each look a vote of its own.
     #[serde(default)]
     pub recheck_lone_defects: bool,
+    /// How a decision model's probabilities count; none leaves a decision model out.
+    #[serde(default)]
+    pub decide: Option<DecideRule>,
+}
+
+/// How a decision model's P(defect) becomes an answer: a defect vote at or above `defect_p`, an
+/// ok at or below `ok_p`, nothing between. Its oks never count toward a pass (they are not
+/// screening answers); its defect votes count like any other.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecideRule {
+    /// P(defect) from which an answer says defect.
+    pub defect_p: f64,
+    /// P(defect) up to which an answer says ok.
+    pub ok_p: f64,
 }
 
 /// A kind of frame the review leaves out.
@@ -119,6 +134,8 @@ pub enum Pass {
     Confirm,
     /// The second model again, on one image set, after it alone saw a defect.
     Recheck,
+    /// A decision model's probabilities, item by item.
+    Decide,
 }
 
 /// Which disjoint image set an answer saw.

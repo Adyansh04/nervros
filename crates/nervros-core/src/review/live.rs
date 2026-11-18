@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use nervros_ros::{Publisher, RobotPort};
 use serde_json::{Value, json};
 
+use super::passes::{Decider, GeminiDecider};
 use super::rules::Verdict;
 use super::store::{ReviewEvent, Site, SiteObject, VerdictFile};
 use super::{ReviewConfig, ReviewFiles, today};
@@ -126,8 +127,14 @@ impl Shared {
             ));
         }
         let _one = self.busy.lock().await;
+        let decider = self.config.decider.clone().map(|model| GeminiDecider {
+            llm: self.llm.as_ref(),
+            model,
+            resolution: self.config.decider_resolution.clone(),
+        });
         let mut reviewer = files.reviewer(&self.config, self.llm.as_ref(), today(), false);
         reviewer.stop = stop;
+        reviewer.decider = decider.as_ref().map(|d| d as &dyn Decider);
         let session = self.session.get().cloned();
         let emit = move |e: &ReviewEvent| {
             if let Some(s) = &session {

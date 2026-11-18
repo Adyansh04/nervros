@@ -4,6 +4,7 @@
 //! answers it again without the network; the rules, not the models, give the verdict.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -76,6 +77,128 @@ impl Asker for Llm {
     }
 }
 
+/// One question to a decision model: its key, the question, and what yes and no mean.
+#[derive(Debug, Clone)]
+pub struct Question {
+    /// The item's id, the answer's key.
+    pub id: String,
+    /// The question.
+    pub text: String,
+    /// What a yes means.
+    pub yes: String,
+    /// What a no means.
+    pub no: String,
+}
+
+/// A decision model's answer as sent, the model and its cost.
+#[derive(Debug, Clone)]
+pub struct Decided {
+    /// The answer, JSON as the API sent it, for the log and replay.
+    pub raw: String,
+    /// The model that answered.
+    pub model: String,
+    /// Its cost, US dollars.
+    pub usd: f64,
+    /// The input tokens it billed.
+    pub tokens: u64,
+}
+
+/// The review's way to a decision model: yes/no questions over a shared intro and images, a
+/// probability each.
+#[async_trait]
+pub trait Decider: Send + Sync {
+    /// Asks every question over `intro` and `images` at once.
+    async fn decide(
+        &self,
+        intro: &str,
+        images: Vec<Shot>,
+        questions: &[Question],
+    ) -> Result<Decided, String>;
+}
+
+/// A decision model on Gemini's Decisions API, through the model client and its quotas.
+pub struct GeminiDecider<'a> {
+    /// The models.
+    pub llm: &'a Llm,
+    /// The model's id in the models file.
+    pub model: String,
+    /// The detail the photos are seen at: `low`, `medium`, `high` or `ultra_high`.
+    pub resolution: String,
+}
+
+#[async_trait]
+impl Decider for GeminiDecider<'_> {
+    async fn decide(
+        &self,
+        intro: &str,
+        images: Vec<Shot>,
+        questions: &[Question],
+    ) -> Result<Decided, String> {
+        use base64::Engine as _;
+        let mut input = vec![serde_json::json!({ "type": "text", "text": intro })];
+        input.extend(images.iter().map(|s| {
+            serde_json::json!({
+                "type": "image",
+                "mime_type": "image/jpeg",
+                "resolution": self.resolution,
+                "data": base64::engine::general_purpose::STANDARD.encode(&s.image.bytes),
+            })
+        }));
+        let asked: serde_json::Map<String, serde_json::Value> = questions
+            .iter()
+            .map(|q| {
+                let question = serde_json::json!({
+                    "type": "noul",
+                    "instructions": q.text,
+                    "criteria": { "true_description": q.yes, "false_description": q.no },
+                });
+                (q.id.clone(), question)
+            })
+            .collect();
+        let (answer, tokens) = self
+            .llm
+            .decide(&self.model, input.into(), asked.into())
+            .await
+            .map_err(|e| e.to_string())?;
+        let usd = self
+            .llm
+            .router()
+            .config()
+            .model(&self.model)
+            .and_then(|m| m.price.as_ref())
+            .map_or(0.0, |p| {
+                p.cost(Tokens {
+                    input: tokens,
+                    cached: 0,
+                    cache_write: 0,
+                    output: 0,
+                })
+            });
+        Ok(Decided {
+            raw: answer.to_string(),
+            model: self.model.clone(),
+            usd,
+            tokens,
+        })
+    }
+}
+
+/// Each answer's probability of yes from a decision model's answer, by question key.
+///
+/// # Errors
+///
+/// When the answer is not JSON or holds no answers.
+pub fn probabilities(raw: &str) -> Result<Vec<(String, f64)>, String> {
+    let answer: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let answers = answer["answers"]
+        .as_object()
+        .ok_or_else(|| "the decision model sent no answers".to_owned())?;
+    Ok(answers
+        .iter()
+        .filter_map(|(id, a)| Some((id.clone(), a["noul"].as_f64()?)))
+        .collect())
+}
+
 /// Everything a review reads, loaded once.
 pub struct Reviewer<'a> {
     /// The profile's `[review]`.
@@ -99,6 +222,8 @@ pub struct Reviewer<'a> {
     /// Turns true to end the review before its next call; what it has not asked counts as
     /// unanswered.
     pub stop: Option<tokio::sync::watch::Receiver<bool>>,
+    /// A decision model asked beside each screening, when the rules give it a `decide` rule.
+    pub decider: Option<&'a dyn Decider>,
 }
 
 /// A call's images: the frames' crops, then any closer views, each with the frame it came from.
@@ -208,6 +333,8 @@ impl Reviewer<'_> {
                     if !items.is_empty() && !chosen.is_empty() {
                         self.screen(&mut st, on_event, set, band, &chosen, &items)
                             .await;
+                        self.decide(&mut st, on_event, set, band, &chosen, &items)
+                            .await;
                     }
                 }
             }
@@ -255,6 +382,192 @@ impl Reviewer<'_> {
             },
         );
         Ok(verdict)
+    }
+
+    /// The decision model's P(defect) for each item of a band in one image set: a defect
+    /// vote at or above the rule's `defect_p`, an ok at or below its `ok_p`, nothing between.
+    /// A failed or refused call adds nothing: the model is a voter beside the screening.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one call: ask or replay, log, answers, event"
+    )]
+    async fn decide(
+        &self,
+        st: &mut State,
+        on_event: &(dyn Fn(&ReviewEvent) + Sync),
+        set: ImageSet,
+        band: Band,
+        chosen: &[&Frame],
+        items: &[&Item],
+    ) {
+        let (Some(decider), Some(rule)) = (self.decider, self.rules.decide) else {
+            return;
+        };
+        if !self.within_limits(st) {
+            return;
+        }
+        st.n += 1;
+        let n = st.n;
+        let Ok(batch) = images(st, n, chosen, &[]) else {
+            return;
+        };
+        let noun = &self.config.noun;
+        let questions: Vec<Question> = items
+            .iter()
+            .map(|i| {
+                let defect_text = if i.defect_looks_like.is_empty() {
+                    i.en.clone()
+                } else {
+                    i.defect_looks_like.join("; ")
+                };
+                let sound_text = if i.ok_looks_like.is_empty() {
+                    "the part is present and sound".to_owned()
+                } else {
+                    i.ok_looks_like.join("; ")
+                };
+                Question {
+                    id: i.id.clone(),
+                    text: format!(
+                        "Does at least one photo show this {noun} defect: {defect_text}?"
+                    ),
+                    yes: format!("A photo clearly shows: {defect_text}."),
+                    no: format!(
+                        "The part looks sound ({sound_text}), or no photo shows it clearly."
+                    ),
+                }
+            })
+            .collect();
+        let intro = format!(
+            "Photos of one {noun}, taken by an inspection robot. Judge only this {noun}, not \
+             other objects."
+        );
+        let asked = questions.iter().fold(String::new(), |mut out, q| {
+            let _ = writeln!(out, "{}: {}", q.id, q.text);
+            out
+        });
+        let image_hashes: String = batch.shots.iter().map(|s| sha256(&s.image.bytes)).collect();
+        let key = sha256(format!("decide\n{intro}\n{asked}\n{image_hashes}").as_bytes());
+        let mut step = ReviewEvent::Step {
+            object: st.object.clone(),
+            n,
+            pass: Pass::Decide,
+            band: Some(band.name().to_owned()),
+            set,
+            model: None,
+            images: batch.steps.clone(),
+            state: StepState::Running,
+            lines: Vec::new(),
+        };
+        emit(st, on_event, &step);
+        let started = Instant::now();
+        let answered = if self.replay {
+            st.logs
+                .get(&key)
+                .map(|old| {
+                    st.usd += old.usd;
+                    st.replayed += std::time::Duration::from_millis(old.ms);
+                    Decided {
+                        raw: old.raw.clone(),
+                        model: old.model.clone(),
+                        usd: old.usd,
+                        tokens: old.input_tokens,
+                    }
+                })
+                .ok_or_else(|| "no logged answer for this call (replay)".to_owned())
+        } else {
+            decider
+                .decide(&intro, batch.shots.clone(), &questions)
+                .await
+        };
+        let p = answered
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|d| probabilities(&d.raw));
+        if !self.replay {
+            let got = answered.as_ref().ok();
+            if let Some(d) = got {
+                st.usd += d.usd;
+            }
+            let log = CallLog {
+                n,
+                key,
+                role: "decide".to_owned(),
+                pass: Pass::Decide,
+                set,
+                model: got.map(|d| d.model.clone()).unwrap_or_default(),
+                preamble_sha256: sha256(intro.as_bytes()),
+                prompt: asked,
+                images: batch
+                    .steps
+                    .iter()
+                    .cloned()
+                    .zip(batch.shots.iter().map(|s| sha256(&s.image.bytes)))
+                    .collect(),
+                raw: got.map(|d| d.raw.clone()).unwrap_or_default(),
+                reply: None,
+                error: p.as_ref().err().cloned(),
+                input_tokens: got.map_or(0, |d| d.tokens),
+                output_tokens: 0,
+                cached_tokens: 0,
+                usd: got.map_or(0.0, |d| d.usd),
+                ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            };
+            if let Err(e) = st.dir.call(&log) {
+                tracing::warn!(error = %e, "review call log not written");
+            }
+        }
+        let model = answered.map(|d| d.model).unwrap_or_default();
+        let lines = match &p {
+            Ok(p) => p
+                .iter()
+                .map(|(id, p)| format!("{id}: p(defect) {p:.2}"))
+                .collect(),
+            Err(e) => vec![e.clone()],
+        };
+        if let ReviewEvent::Step {
+            model: m,
+            state,
+            lines: l,
+            ..
+        } = &mut step
+        {
+            *m = (!model.is_empty()).then(|| model.clone());
+            *state = if p.is_ok() {
+                StepState::Done
+            } else {
+                StepState::Failed
+            };
+            *l = lines;
+        }
+        emit(st, on_event, &step);
+        let Ok(p) = p else {
+            return;
+        };
+        for (id, p) in p {
+            let (status, confidence) = if p >= rule.defect_p {
+                let sure = if p >= 0.9 {
+                    rules::Confidence::High
+                } else {
+                    rules::Confidence::Medium
+                };
+                (Status::Defect, sure)
+            } else if p <= rule.ok_p {
+                (Status::Ok, rules::Confidence::High)
+            } else {
+                continue;
+            };
+            st.findings.push(Finding {
+                item: id,
+                status,
+                confidence,
+                pass: Pass::Decide,
+                set,
+                model: model.clone(),
+                sides: batch.frames.iter().map(|f| f.side).collect(),
+                evidence: batch.frames.iter().map(|f| f.id.clone()).collect(),
+                observation: format!("the decision model gave p(defect) {p:.2}"),
+            });
+        }
     }
 
     /// The confirming model over every band, when nothing failed yet; then, with
@@ -989,6 +1302,86 @@ mod tests {
         }
     }
 
+    /// A decision model that gives the feet 0.95 and every other item 0.02; or fails.
+    struct Decides(bool);
+
+    #[async_trait]
+    impl Decider for Decides {
+        async fn decide(
+            &self,
+            _: &str,
+            _: Vec<Shot>,
+            questions: &[Question],
+        ) -> Result<Decided, String> {
+            if !self.0 {
+                return Err("asked during a replay".to_owned());
+            }
+            let answers: serde_json::Map<String, serde_json::Value> = questions
+                .iter()
+                .map(|q| {
+                    let p = if q.id == "feet" { 0.95 } else { 0.02 };
+                    (
+                        q.id.clone(),
+                        serde_json::json!({ "type": "noul", "noul": p }),
+                    )
+                })
+                .collect();
+            Ok(Decided {
+                raw: serde_json::json!({ "answers": answers }).to_string(),
+                model: "decider".to_owned(),
+                usd: 0.0,
+                tokens: 10,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_decision_models_defects_count_as_votes_and_replay() {
+        let run = std::env::temp_dir().join(format!("review-decide-{}", std::process::id()));
+        let (config, rules, prompts) = fixture(&run);
+        let checklist = small();
+        let on = RulesConfig {
+            decide: Some(rules::DecideRule {
+                defect_p: 0.8,
+                ok_p: 0.1,
+            }),
+            ..rules.clone()
+        };
+        let reviewer = Reviewer {
+            config: &config,
+            checklist: &checklist,
+            rules: &on,
+            prompts: &prompts,
+            register: None,
+            asker: &Fake,
+            today: "2026-11-18".to_owned(),
+            replay: false,
+            hashes: Vec::new(),
+            stop: None,
+            decider: Some(&Decides(true)),
+        };
+        let verdict = reviewer.review_object(&run, "L1", &|_| {}).await.unwrap();
+        let feet = |v: &VerdictFile| {
+            v.outcome
+                .criteria
+                .iter()
+                .find(|c| c.item == "feet")
+                .map(|c| c.state)
+        };
+        // Seen in set A and in set B: two votes, against the screening's oks.
+        assert_eq!(feet(&verdict), Some(rules::State::Defect));
+        assert_eq!(verdict.outcome.verdict, rules::Verdict::Fail);
+        let replay = Reviewer {
+            replay: true,
+            asker: &Refuse,
+            decider: Some(&Decides(false)),
+            ..reviewer
+        };
+        let again = replay.review_object(&run, "L1", &|_| {}).await.unwrap();
+        assert_eq!(again.outcome.criteria, verdict.outcome.criteria);
+        std::fs::remove_dir_all(run).unwrap();
+    }
+
     #[tokio::test]
     async fn a_defect_only_the_confirming_model_sees_is_looked_at_again_set_by_set() {
         let run = std::env::temp_dir().join(format!("review-recheck-{}", std::process::id()));
@@ -1013,6 +1406,7 @@ mod tests {
             replay: false,
             hashes: Vec::new(),
             stop: None,
+            decider: None,
         };
         let verdict = reviewer.review_object(&run, "L1", &|_| {}).await.unwrap();
         assert_eq!(feet(&verdict), Some(rules::State::Uncertain));
@@ -1055,6 +1449,7 @@ mod tests {
             replay: false,
             hashes: Vec::new(),
             stop: None,
+            decider: None,
         };
         let seen = std::sync::Mutex::new(0);
         let verdict = reviewer
