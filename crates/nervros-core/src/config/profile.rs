@@ -48,6 +48,8 @@ pub struct Profile {
     pub nav2: Option<crate::integrations::nav2::Nav2Config>,
     /// MoveIt, when the robot runs it.
     pub moveit: Option<crate::integrations::moveit::MoveItConfig>,
+    /// The review of stored images against a checklist, when the robot inspects things.
+    pub review: Option<crate::review::ReviewConfig>,
     /// The incident investigator: what it watches and the robot's playbooks.
     pub incidents: Option<IncidentConfig>,
     /// Tools declared by ROS name and type.

@@ -4,10 +4,14 @@
 //! the profile's `[review]` names, so a robot that inspects ladders and one that inspects fire
 //! extinguishers share this code.
 
+pub mod ask;
 pub mod checklist;
 pub mod index;
+pub mod passes;
 pub mod register;
 pub mod rules;
+pub mod select;
+pub mod store;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

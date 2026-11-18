@@ -1,0 +1,911 @@
+//! The review loop for one object: an overview per image set (the type), screening per height
+//! band and image set, the closer looks a model asks for, and a second model's confirmation when
+//! nothing failed. Each call is a fresh single-turn request with its crops, logged so `--replay`
+//! answers it again without the network; the rules, not the models, give the verdict.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use async_trait::async_trait;
+use image::codecs::jpeg::JpegEncoder;
+
+use super::ask::{self, Prompts, Reply};
+use super::checklist::{Band, Checklist, Item};
+use super::index::{Frame, ImageIndex};
+use super::register::Register;
+use super::rules::{self, Finding, ImageSet, Inputs, Pass, RulesConfig, Status, TypeAnswer};
+use super::select::{self, Rect};
+use super::store::{
+    CallLog, Findings, ObjectDir, ReviewEvent, StepImage, StepState, VerdictFile, sha256,
+};
+use super::{ReviewConfig, ReviewError};
+use crate::llm::{Answer, Ask, ImageFormat, ImageInput, Llm, Shot};
+use crate::providers::Role;
+use crate::providers::budget::Tokens;
+
+/// The review's one way to a model, so tests can script the answers.
+#[async_trait]
+pub trait Asker: Send + Sync {
+    /// Runs one call for `role`, the reply bound to `schema` where the provider can enforce it.
+    async fn ask(
+        &self,
+        role: Role,
+        preamble: &str,
+        prompt: &str,
+        images: Vec<Shot>,
+        schema: &schemars::Schema,
+    ) -> Result<Answer, String>;
+
+    /// What an answer cost, US dollars.
+    fn usd(&self, answer: &Answer) -> f64;
+}
+
+#[async_trait]
+impl Asker for Llm {
+    async fn ask(
+        &self,
+        role: Role,
+        preamble: &str,
+        prompt: &str,
+        images: Vec<Shot>,
+        schema: &schemars::Schema,
+    ) -> Result<Answer, String> {
+        let ask = Ask {
+            role,
+            preamble,
+            prompt,
+            images,
+            schema: Some(schema),
+        };
+        Llm::ask(self, ask).await.map_err(|e| e.to_string())
+    }
+
+    fn usd(&self, a: &Answer) -> f64 {
+        let tokens = Tokens {
+            input: a.input_tokens,
+            cached: a.cached_tokens,
+            cache_write: a.cache_write_tokens,
+            output: a.output_tokens,
+        };
+        self.router()
+            .config()
+            .model(&a.model)
+            .and_then(|m| m.price.as_ref())
+            .map_or(0.0, |p| p.cost(tokens))
+    }
+}
+
+/// Everything a review reads, loaded once.
+pub struct Reviewer<'a> {
+    /// The profile's `[review]`.
+    pub config: &'a ReviewConfig,
+    /// The checklist.
+    pub checklist: &'a Checklist,
+    /// The rules.
+    pub rules: &'a RulesConfig,
+    /// The prompt files.
+    pub prompts: &'a Prompts,
+    /// The register, if the site gave one.
+    pub register: Option<&'a Register>,
+    /// The way to the models.
+    pub asker: &'a dyn Asker,
+    /// The date the rules apply on.
+    pub today: String,
+    /// Answer from the call logs only, never the network.
+    pub replay: bool,
+    /// Hashes of the checklist, the rules and the prompts, for the verdict file.
+    pub hashes: Vec<(String, String)>,
+}
+
+/// A call's images: the frames' crops, then any closer views, each with the frame it came from.
+struct Sent<'f> {
+    shots: Vec<Shot>,
+    steps: Vec<StepImage>,
+    frames: Vec<&'f Frame>,
+    rects: Vec<Rect>,
+}
+
+/// One review's running state.
+struct State {
+    dir: ObjectDir,
+    folder: PathBuf,
+    object: String,
+    n: usize,
+    usd: f64,
+    zooms: u32,
+    started: Instant,
+    findings: Vec<Finding>,
+    types: Vec<TypeAnswer>,
+    complete: bool,
+    logs: BTreeMap<String, CallLog>,
+}
+
+impl Reviewer<'_> {
+    /// Reviews `object` of `run`, reporting each step to `on_event` and writing its files.
+    ///
+    /// # Errors
+    ///
+    /// When the image index cannot be read or the review's files cannot be written; a model
+    /// that fails is no error (its items count as unanswered).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the passes in order, read top to bottom"
+    )]
+    pub async fn review_object(
+        &self,
+        run: &Path,
+        object: &str,
+        on_event: &(dyn Fn(&ReviewEvent) + Sync),
+    ) -> Result<VerdictFile, ReviewError> {
+        let path = self.config.index_path(run, object);
+        let index = ImageIndex::load(&path)?;
+        let dir = ObjectDir::create(run, object)?;
+        dir.restart(self.replay)?;
+        let logs = if self.replay {
+            dir.calls()
+                .into_iter()
+                .map(|l| (l.key.clone(), l))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        let mut st = State {
+            dir,
+            folder: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            object: object.to_owned(),
+            n: 0,
+            usd: 0.0,
+            zooms: 0,
+            started: Instant::now(),
+            findings: Vec::new(),
+            types: Vec::new(),
+            complete: true,
+            logs,
+        };
+        emit(
+            &st,
+            on_event,
+            &ReviewEvent::Started {
+                object: object.to_owned(),
+                run: run.to_path_buf(),
+            },
+        );
+
+        let usable = select::usable(&index, self.rules);
+        let (a, b) = select::split(&usable);
+        for (set, frames) in [(ImageSet::A, &a), (ImageSet::B, &b)] {
+            let chosen = select::overview(frames, 3);
+            if !chosen.is_empty() {
+                self.call(
+                    &mut st,
+                    on_event,
+                    Pass::Overview,
+                    set,
+                    None,
+                    &chosen,
+                    &[],
+                    true,
+                )
+                .await;
+            }
+        }
+        let fails = index
+            .flags
+            .iter()
+            .any(|f| self.rules.fail_flags.contains(f));
+        if !fails {
+            for band in Band::ALL {
+                let items: Vec<&Item> = self.checklist.asked_in(band).collect();
+                for (set, frames) in [(ImageSet::A, &a), (ImageSet::B, &b)] {
+                    let chosen = select::for_band(frames, band, 4);
+                    if !items.is_empty() && !chosen.is_empty() {
+                        self.screen(&mut st, on_event, set, band, &chosen, &items)
+                            .await;
+                    }
+                }
+            }
+            let interim = self.evaluate(&index, &st, &[]);
+            if interim.reasons.is_empty() {
+                let kind = interim.agreed_type.as_deref();
+                for band in Band::ALL {
+                    let items: Vec<&Item> = self
+                        .checklist
+                        .asked_in(band)
+                        .filter(|i| i.mandatory && i.applies(kind))
+                        .collect();
+                    let chosen = select::for_band(&usable, band, 6);
+                    if !items.is_empty() && !chosen.is_empty() {
+                        self.call(
+                            &mut st,
+                            on_event,
+                            Pass::Confirm,
+                            ImageSet::All,
+                            Some(band),
+                            &chosen,
+                            &items,
+                            true,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
+        let decisions = st.dir.decisions();
+        let outcome = self.evaluate(&index, &st, &decisions);
+        st.dir.findings(&Findings {
+            findings: st.findings.clone(),
+            types: st.types.clone(),
+        })?;
+        let seconds = st.started.elapsed().as_secs_f64();
+        let verdict = VerdictFile {
+            object: object.to_owned(),
+            outcome: outcome.clone(),
+            calls: st.n,
+            usd: st.usd,
+            seconds,
+            today: self.today.clone(),
+            hashes: self.hashes.clone(),
+        };
+        st.dir.verdict(&verdict)?;
+        emit(
+            &st,
+            on_event,
+            &ReviewEvent::Verdict {
+                object: object.to_owned(),
+                outcome: Box::new(outcome),
+            },
+        );
+        emit(
+            &st,
+            on_event,
+            &ReviewEvent::Finished {
+                object: object.to_owned(),
+                calls: st.n,
+                usd: st.usd,
+                seconds,
+            },
+        );
+        Ok(verdict)
+    }
+
+    fn evaluate(
+        &self,
+        index: &ImageIndex,
+        st: &State,
+        decisions: &[rules::Decision],
+    ) -> rules::Outcome {
+        rules::evaluate(&Inputs {
+            checklist: self.checklist,
+            rules: self.rules,
+            flags: &index.flags,
+            type_hint: &index.type_hint,
+            types: &st.types,
+            findings: &st.findings,
+            codes: &index.codes,
+            register: self.register,
+            decisions,
+            today: &self.today,
+            complete: st.complete,
+        })
+    }
+
+    /// A screening call and the closer looks its replies ask for.
+    async fn screen(
+        &self,
+        st: &mut State,
+        on_event: &(dyn Fn(&ReviewEvent) + Sync),
+        set: ImageSet,
+        band: Band,
+        chosen: &[&Frame],
+        items: &[&Item],
+    ) {
+        let Some(mut reply) = self
+            .call(
+                st,
+                on_event,
+                Pass::Screening,
+                set,
+                Some(band),
+                chosen,
+                items,
+                false,
+            )
+            .await
+        else {
+            return;
+        };
+        let mut turns = 0;
+        while !reply.0.look_closer.is_empty()
+            && turns < self.rules.max_zoom_turns
+            && st.zooms < self.rules.max_zoom_per_object
+        {
+            turns += 1;
+            st.zooms += 1;
+            let mut closer = Vec::new();
+            for look in reply.0.look_closer.iter().take(3) {
+                let Some(i) = reply.1.steps.iter().position(|s| s.letter == look.image) else {
+                    continue;
+                };
+                let frame = reply.1.frames[i];
+                let rect = select::zoom_rect(
+                    reply.1.rects[i],
+                    look.bbox,
+                    1.5,
+                    256.0,
+                    frame.intrinsics.width,
+                    frame.intrinsics.height,
+                );
+                emit(
+                    st,
+                    on_event,
+                    &ReviewEvent::Zoom {
+                        object: st.object.clone(),
+                        image: look.image.clone(),
+                        bbox: look.bbox,
+                        why: look.why.clone(),
+                    },
+                );
+                closer.push((
+                    frame,
+                    rect,
+                    format!("closer view of image {} ({})", look.image, look.why),
+                ));
+            }
+            if closer.is_empty() {
+                break;
+            }
+            let note = format!(
+                "\n\nYour previous answer was:\n{}\nThe last images are the closer views you asked for. Answer every check again.",
+                serde_json::to_string(&reply.0).unwrap_or_default()
+            );
+            match self
+                .send(
+                    st,
+                    on_event,
+                    Pass::Zoom,
+                    set,
+                    Some(band),
+                    chosen,
+                    &closer,
+                    items,
+                    false,
+                    &note,
+                )
+                .await
+            {
+                Some(next) => reply = next,
+                None => break,
+            }
+        }
+    }
+
+    /// One call with no closer views.
+    #[expect(clippy::too_many_arguments, reason = "one call's whole description")]
+    async fn call<'f>(
+        &self,
+        st: &mut State,
+        on_event: &(dyn Fn(&ReviewEvent) + Sync),
+        pass: Pass,
+        set: ImageSet,
+        band: Option<Band>,
+        chosen: &[&'f Frame],
+        items: &[&Item],
+        kinds: bool,
+    ) -> Option<(Reply, Sent<'f>)> {
+        self.send(st, on_event, pass, set, band, chosen, &[], items, kinds, "")
+            .await
+    }
+
+    /// Sends one call (retrying once with the reason when the reply does not pass its checks),
+    /// logs it and turns its answers into findings.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "one call's whole description and its log"
+    )]
+    async fn send<'f>(
+        &self,
+        st: &mut State,
+        on_event: &(dyn Fn(&ReviewEvent) + Sync),
+        pass: Pass,
+        set: ImageSet,
+        band: Option<Band>,
+        chosen: &[&'f Frame],
+        closer: &[(&'f Frame, Rect, String)],
+        items: &[&Item],
+        kinds: bool,
+        note: &str,
+    ) -> Option<(Reply, Sent<'f>)> {
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        if !self.within_limits(st) {
+            st.complete = false;
+            unanswered(st, &ids, pass, set, "a limit of the review was reached");
+            return None;
+        }
+        st.n += 1;
+        let n = st.n;
+        let batch = match images(st, n, chosen, closer) {
+            Ok(batch) => batch,
+            Err(e) => {
+                unanswered(st, &ids, pass, set, &e);
+                return None;
+            }
+        };
+        let mut list = ask::items_text(items);
+        if kinds {
+            list += &ask::types_text(self.checklist);
+        }
+        let preamble = self.prompts.preamble(&self.config.noun, &list);
+        let pass_text = format!("{pass:?}").to_lowercase();
+        let band_text =
+            band.map_or_else(String::new, |b| format!("Look at its {} part.", b.name()));
+        let prompt = self
+            .prompts
+            .task(&self.config.noun, &st.object, &pass_text, &band_text)
+            + note;
+        let role = if pass == Pass::Confirm {
+            Role::ReviewConfirm
+        } else {
+            Role::Review
+        };
+        let image_hashes: String = batch.shots.iter().map(|s| sha256(&s.image.bytes)).collect();
+        let key =
+            sha256(format!("{}\n{preamble}\n{prompt}\n{image_hashes}", role.name()).as_bytes());
+        let mut step = ReviewEvent::Step {
+            object: st.object.clone(),
+            n,
+            pass,
+            band: band.map(|b| b.name().to_owned()),
+            set,
+            model: None,
+            images: batch.steps.clone(),
+            state: StepState::Running,
+            lines: Vec::new(),
+        };
+        emit(st, on_event, &step);
+        let letters: Vec<String> = batch.steps.iter().map(|s| s.letter.clone()).collect();
+        let kind_ids: Vec<&str> = self.checklist.types.iter().map(|t| t.id.as_str()).collect();
+        let check = |text: &str| {
+            ask::parse(text).and_then(|r| {
+                ask::validate(&r, &ids, &letters, kinds.then_some(kind_ids.as_slice())).map(|()| r)
+            })
+        };
+        let started = Instant::now();
+        let mut log = CallLog {
+            n,
+            key: key.clone(),
+            role: role.name().to_owned(),
+            pass,
+            set,
+            model: String::new(),
+            preamble_sha256: sha256(preamble.as_bytes()),
+            prompt: prompt.clone(),
+            images: batch
+                .steps
+                .iter()
+                .cloned()
+                .zip(batch.shots.iter().map(|s| sha256(&s.image.bytes)))
+                .collect(),
+            raw: String::new(),
+            reply: None,
+            error: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            usd: 0.0,
+            ms: 0,
+        };
+        let outcome = if self.replay {
+            match st.logs.get(&key) {
+                Some(old) => {
+                    // The original cost, so a replayed verdict matches the live one.
+                    st.usd += old.usd;
+                    log.model.clone_from(&old.model);
+                    log.raw.clone_from(&old.raw);
+                    check(&old.raw)
+                }
+                None => Err("no logged answer for this call (replay)".to_owned()),
+            }
+        } else {
+            let mut result = Err("not asked".to_owned());
+            for attempt in 0..2 {
+                let text = if attempt == 0 {
+                    prompt.clone()
+                } else {
+                    format!(
+                        "{prompt}\n\nYour last answer was not usable: {}. Answer again in the JSON format.",
+                        result.as_ref().err().map_or("", String::as_str)
+                    )
+                };
+                let shots = batch.shots.clone();
+                match self
+                    .asker
+                    .ask(role, &preamble, &text, shots, &ask::schema())
+                    .await
+                {
+                    Ok(answer) => {
+                        let usd = self.asker.usd(&answer);
+                        st.usd += usd;
+                        log.usd += usd;
+                        log.model.clone_from(&answer.model);
+                        log.input_tokens += answer.input_tokens;
+                        log.output_tokens += answer.output_tokens;
+                        log.cached_tokens += answer.cached_tokens;
+                        log.raw.clone_from(&answer.text);
+                        result = check(&answer.text);
+                        if result.is_ok() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            result
+        };
+        log.ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let model = log.model.clone();
+        let parsed = match outcome {
+            Ok(reply) => {
+                log.reply = Some(reply.clone());
+                Some(reply)
+            }
+            Err(e) => {
+                log.error = Some(e.clone());
+                unanswered(st, &ids, pass, set, &e);
+                None
+            }
+        };
+        // A replay leaves the original logs as they are.
+        if !self.replay
+            && let Err(e) = st.dir.call(&log)
+        {
+            tracing::warn!(error = %e, "review call log not written");
+        }
+        let lines = match &parsed {
+            Some(reply) => reply
+                .items
+                .iter()
+                .map(|a| {
+                    format!(
+                        "{}: {:?} ({:?}) {}",
+                        a.item, a.status, a.confidence, a.observation
+                    )
+                    .to_lowercase()
+                })
+                .chain((!reply.kind.is_empty()).then(|| format!("type: {}", reply.kind)))
+                .collect(),
+            None => vec![log.error.clone().unwrap_or_default()],
+        };
+        if let ReviewEvent::Step {
+            model: m,
+            state,
+            lines: l,
+            ..
+        } = &mut step
+        {
+            *m = (!model.is_empty()).then(|| model.clone());
+            *state = if parsed.is_some() {
+                StepState::Done
+            } else {
+                StepState::Failed
+            };
+            *l = lines;
+        }
+        emit(st, on_event, &step);
+        let reply = parsed?;
+        if kinds && !reply.kind.is_empty() {
+            st.types.push(TypeAnswer {
+                pass,
+                set,
+                kind: reply.kind.clone(),
+            });
+        }
+        for a in &reply.items {
+            let cited: Vec<&Frame> = a
+                .images
+                .iter()
+                .filter_map(|l| letters.iter().position(|s| s == l).map(|i| batch.frames[i]))
+                .collect();
+            let seen = if cited.is_empty() {
+                batch.frames.clone()
+            } else {
+                cited
+            };
+            st.findings.push(Finding {
+                item: a.item.clone(),
+                status: a.status.into(),
+                confidence: a.confidence,
+                pass,
+                set,
+                model: model.clone(),
+                sides: seen.iter().map(|f| f.side).collect(),
+                evidence: seen.iter().map(|f| f.id.clone()).collect(),
+                observation: a.observation.clone(),
+            });
+        }
+        Some((reply, batch))
+    }
+
+    fn within_limits(&self, st: &State) -> bool {
+        usize::try_from(self.rules.max_calls_per_object).is_ok_and(|max| st.n < max)
+            && st.usd < self.rules.max_usd_per_object
+            && st.started.elapsed().as_secs() < self.rules.object_timeout_s
+    }
+}
+
+fn emit(st: &State, on_event: &(dyn Fn(&ReviewEvent) + Sync), event: &ReviewEvent) {
+    if let Err(e) = st.dir.event(event) {
+        tracing::warn!(error = %e, "review timeline not written");
+    }
+    on_event(event);
+}
+
+/// Records the asked items as unanswered by this pass and set.
+fn unanswered(st: &mut State, ids: &[&str], pass: Pass, set: ImageSet, why: &str) {
+    for id in ids {
+        st.findings.push(Finding {
+            item: (*id).to_owned(),
+            status: Status::NoAnswer,
+            confidence: rules::Confidence::Low,
+            pass,
+            set,
+            model: String::new(),
+            sides: std::collections::BTreeSet::new(),
+            evidence: Vec::new(),
+            observation: why.to_owned(),
+        });
+    }
+}
+
+/// Cuts and saves the crops of a call: each frame's object box, then the closer views.
+fn images<'f>(
+    st: &State,
+    n: usize,
+    chosen: &[&'f Frame],
+    closer: &[(&'f Frame, Rect, String)],
+) -> Result<Sent<'f>, String> {
+    let mut batch = Sent {
+        shots: Vec::new(),
+        steps: Vec::new(),
+        frames: Vec::new(),
+        rects: Vec::new(),
+    };
+    let all = chosen
+        .iter()
+        .map(|f| {
+            (
+                *f,
+                select::crop_rect(f, 0.15),
+                format!("{} side, {}, {}", f.side.name(), f.posture, f.camera),
+            )
+        })
+        .chain(closer.iter().cloned());
+    for (k, (frame, rect, what)) in all.enumerate() {
+        let letter = char::from(b'A' + u8::try_from(k % 26).unwrap_or(0)).to_string();
+        let source = st.folder.join(&frame.file);
+        let full = image::open(&source)
+            .map_err(|e| format!("{}: {e}", source.display()))?
+            .to_rgb8();
+        let crop = image::imageops::crop_imm(&full, rect.0, rect.1, rect.2, rect.3).to_image();
+        let mut bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut bytes, 90)
+            .encode_image(&crop)
+            .map_err(|e| e.to_string())?;
+        let file = st.dir.crop(n, &letter, &bytes).map_err(|e| e.to_string())?;
+        let label = format!("Image {letter}: {what}");
+        batch.shots.push(Shot {
+            label: label.clone(),
+            image: ImageInput {
+                bytes,
+                format: ImageFormat::Jpeg,
+            },
+        });
+        batch.steps.push(StepImage {
+            letter,
+            evidence: frame.id.clone(),
+            file,
+            rect,
+            label,
+        });
+        batch.frames.push(frame);
+        batch.rects.push(rect);
+    }
+    Ok(batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::checklist::tests::small;
+    use super::super::index::{Side, tests::frame};
+    use super::*;
+
+    /// Answers every listed check ok with high confidence from every image sent, type `step`.
+    struct Fake;
+
+    #[async_trait]
+    impl Asker for Fake {
+        async fn ask(
+            &self,
+            _: Role,
+            preamble: &str,
+            _: &str,
+            shots: Vec<Shot>,
+            _: &schemars::Schema,
+        ) -> Result<Answer, String> {
+            let letters: Vec<String> = shots
+                .iter()
+                .filter_map(|s| {
+                    s.label
+                        .strip_prefix("Image ")?
+                        .split(':')
+                        .next()
+                        .map(|l| format!("\"{l}\""))
+                })
+                .collect();
+            let cited = letters.join(",");
+            let items: Vec<String> = preamble
+                .lines()
+                .filter_map(|l| l.strip_prefix("- "))
+                .filter_map(|l| l.split(':').next())
+                .filter(|id| *id != "kind")
+                .map(|id| format!(r#"{{"item":"{id}","observation":"fine","status":"ok","defect_kind":"none","confidence":"high","images":[{cited}],"region":null}}"#))
+                .collect();
+            Ok(Answer {
+                text: format!(
+                    r#"{{"images":[],"items":[{}],"look_closer":[],"kind":"step"}}"#,
+                    items.join(",")
+                ),
+                model: "fake".to_owned(),
+                input_tokens: 10,
+                output_tokens: 5,
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+            })
+        }
+
+        fn usd(&self, _: &Answer) -> f64 {
+            0.0
+        }
+    }
+
+    /// Fails every call: a replay must never ask.
+    struct Refuse;
+
+    #[async_trait]
+    impl Asker for Refuse {
+        async fn ask(
+            &self,
+            _: Role,
+            _: &str,
+            _: &str,
+            _: Vec<Shot>,
+            _: &schemars::Schema,
+        ) -> Result<Answer, String> {
+            Err("asked during a replay".to_owned())
+        }
+
+        fn usd(&self, _: &Answer) -> f64 {
+            0.0
+        }
+    }
+
+    /// Writes an index of eight blank frames of `L1`, two cameras on each of four sides.
+    fn four_sided_index(run: &Path) {
+        let folder = run.join("evidence/L1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut frames = Vec::new();
+        for (k, side) in [Side::Front, Side::Left, Side::Back, Side::Right]
+            .into_iter()
+            .enumerate()
+        {
+            for camera in ["front_depth", "front_optical"] {
+                let mut f = frame(&format!("L1-{k}{camera}"), side, "neutral");
+                camera.clone_into(&mut f.camera);
+                f.intrinsics.width = 64;
+                f.intrinsics.height = 48;
+                f.box_px = Some([8.0, 4.0, 56.0, 44.0]);
+                image::RgbImage::new(64, 48)
+                    .save(folder.join(&f.file))
+                    .unwrap();
+                frames.push(f);
+            }
+        }
+        let index = ImageIndex {
+            object: "L1".to_owned(),
+            type_hint: String::new(),
+            pose: None,
+            size: None,
+            flags: Vec::new(),
+            model: None,
+            frames,
+            codes: Vec::new(),
+        };
+        std::fs::write(
+            folder.join("index.json"),
+            serde_json::to_string(&index).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sound_object_is_screened_confirmed_and_held_back_only_by_its_label() {
+        let run = std::env::temp_dir().join(format!("review-passes-{}", std::process::id()));
+        four_sided_index(&run);
+        let prompts_dir = run.join("prompts");
+        std::fs::create_dir_all(&prompts_dir).unwrap();
+        std::fs::write(prompts_dir.join("system.md"), "Inspect a {noun}.\n{items}").unwrap();
+        std::fs::write(
+            prompts_dir.join("task.md"),
+            "The {noun} {object} ({pass}). {band}",
+        )
+        .unwrap();
+        let config: ReviewConfig = toml::from_str(&format!(
+            "noun = \"ladder\"\nruns = \"{}\"\nchecklist = \"c\"\nrules = \"r\"\nprompts = \"{}\"",
+            run.display(),
+            prompts_dir.display()
+        ))
+        .unwrap();
+        let rules: RulesConfig = toml::from_str(
+            "min_defect_votes = 2\nmin_ok_answers = 2\nok_confidence = \"high\"\nconfirm_required = true\noperator_may_pass = true\nmax_zoom_turns = 3\nmax_zoom_per_object = 8\nmax_calls_per_object = 20\nmax_usd_per_object = 0.5\ncall_timeout_s = 60\nobject_timeout_s = 300",
+        )
+        .unwrap();
+        let checklist = small();
+        let prompts = Prompts::load(&prompts_dir).unwrap();
+        let reviewer = Reviewer {
+            config: &config,
+            checklist: &checklist,
+            rules: &rules,
+            prompts: &prompts,
+            register: None,
+            asker: &Fake,
+            today: "2026-11-18".to_owned(),
+            replay: false,
+            hashes: Vec::new(),
+        };
+        let seen = std::sync::Mutex::new(0);
+        let verdict = reviewer
+            .review_object(&run, "L1", &|_| *seen.lock().unwrap() += 1)
+            .await
+            .unwrap();
+        let o = &verdict.outcome;
+        assert_eq!(o.agreed_type.as_deref(), Some("step"));
+        assert!(
+            o.criteria
+                .iter()
+                .filter(|c| c.item != "edges")
+                .all(|c| c.state == rules::State::Ok),
+            "{o:#?}"
+        );
+        assert_eq!(o.verdict, rules::Verdict::NeedsReview);
+        assert_eq!(
+            o.unmet.iter().map(|u| u.key.as_str()).collect::<Vec<_>>(),
+            ["label_present", "label_in_date"]
+        );
+        assert!(*seen.lock().unwrap() > 4);
+        assert!(run.join("review/L1/verdict.json").exists());
+
+        // The same review again from its own logs, without asking.
+        let calls = std::fs::read_dir(run.join("review/L1/calls"))
+            .unwrap()
+            .count();
+        let replay = Reviewer {
+            replay: true,
+            asker: &Refuse,
+            ..reviewer
+        };
+        let again = replay.review_object(&run, "L1", &|_| {}).await.unwrap();
+        assert_eq!(again.outcome.criteria, verdict.outcome.criteria);
+        assert_eq!(again.outcome.verdict, verdict.outcome.verdict);
+        assert_eq!(again.calls, verdict.calls);
+        let after = std::fs::read_dir(run.join("review/L1/calls"))
+            .unwrap()
+            .count();
+        assert_eq!(after, calls);
+        std::fs::remove_dir_all(run).unwrap();
+    }
+}
