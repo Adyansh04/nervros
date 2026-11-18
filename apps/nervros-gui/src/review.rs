@@ -13,7 +13,9 @@ use nervros_core::review::index::{Frame, ImageIndex};
 use nervros_core::review::protocol::{self, Lang};
 use nervros_core::review::rules::{Criterion, State, Verdict};
 use nervros_core::review::rules::{Decision, DecisionKind};
-use nervros_core::review::store::{ObjectDir, ReviewEvent, Site, StepState, VerdictFile};
+use nervros_core::review::store::{
+    ObjectDir, ReviewEvent, Site, SiteObject, StepState, VerdictFile,
+};
 use nervros_core::review::{ReviewConfig, ReviewFiles};
 use nervros_ros::RobotPort;
 use rerun::external::egui;
@@ -180,6 +182,10 @@ struct Page {
 pub struct ReviewView {
     config: ReviewConfig,
     run: Option<PathBuf>,
+    /// Every run, newest first, for the picker.
+    runs: Vec<PathBuf>,
+    /// A run the operator picked; none follows the newest.
+    picked: Option<PathBuf>,
     /// The objects with an image index, reviewed or not.
     objects: Vec<String>,
     site: Site,
@@ -239,6 +245,8 @@ impl ReviewView {
             exported: None,
             config,
             run: None,
+            runs: Vec::new(),
+            picked: None,
             objects: Vec::new(),
             site: Site::default(),
             error: None,
@@ -277,19 +285,22 @@ impl ReviewView {
             return;
         }
         self.read = Some(Instant::now());
-        let newest = std::fs::read_dir(&self.config.runs)
+        let runs = std::fs::read_dir(&self.config.runs)
             .map_err(|e| format!("{}: {e}", self.config.runs.display()))
             .map(|dir| {
-                dir.flatten()
+                let mut runs: Vec<_> = dir
+                    .flatten()
                     .filter(|e| e.path().is_dir())
                     .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-                    .max_by_key(|(at, _)| *at)
-                    .map(|(_, p)| p)
+                    .collect();
+                runs.sort_by_key(|r| std::cmp::Reverse(r.0));
+                runs.into_iter().map(|(_, p)| p).collect::<Vec<_>>()
             });
-        match newest {
-            Ok(run) => {
+        match runs {
+            Ok(runs) => {
                 self.error = None;
-                self.run = run;
+                self.run = self.picked.clone().or_else(|| runs.first().cloned());
+                self.runs = runs;
             }
             Err(e) => self.error = Some(e),
         }
@@ -338,6 +349,19 @@ impl ReviewView {
         }
     }
 
+    /// The picked run's name while one is picked, for the top bar's chip.
+    pub fn recorded(&self) -> Option<String> {
+        let run = self.picked.as_ref()?;
+        Some(run.file_name()?.to_string_lossy().into_owned())
+    }
+
+    /// Follows the newest run again.
+    pub fn follow_newest(&mut self) {
+        self.picked = None;
+        self.page = None;
+        self.refresh(true);
+    }
+
     /// Whether a page is open.
     pub fn is_open(&self) -> bool {
         self.page.is_some()
@@ -361,19 +385,33 @@ impl ReviewView {
             return;
         };
         theme::section(ui, "Run");
-        ui.label(
-            RichText::new(
-                run.file_name()
-                    .map_or_else(String::new, |n| n.to_string_lossy().into()),
-            )
-            .strong(),
-        );
+        let name = |p: &Path| {
+            p.file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into())
+        };
+        let mut picked = self.picked.clone();
+        egui::ComboBox::from_id_salt("review_run")
+            .selected_text(match &picked {
+                Some(p) => format!("{} (recorded)", name(p)),
+                None => format!("{} (newest)", name(run)),
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut picked, None, "The newest run");
+                for r in &self.runs {
+                    ui.selectable_value(&mut picked, Some(r.clone()), name(r));
+                }
+            });
+        if picked != self.picked {
+            self.picked = picked;
+            self.page = None;
+            self.refresh(true);
+        }
         ui.add_space(8.0);
         self.progress(ui);
         ui.add_space(10.0);
+        let mut open = self.waiting(ui);
         theme::section(ui, &format!("{noun}s"));
         ui.add_space(2.0);
-        let mut open = None;
         let reviewed: BTreeMap<&str, usize> = self
             .site
             .objects
@@ -427,6 +465,48 @@ impl ReviewView {
         if let Some(id) = open {
             self.open(&id);
         }
+    }
+
+    /// The queue across objects: each `NEEDS_REVIEW` one with how many questions wait and the first,
+    /// opening its page where the operator answers them; none shown when nothing waits. Returns
+    /// the object to open.
+    fn waiting(&self, ui: &mut egui::Ui) -> Option<String> {
+        let waiting: Vec<&SiteObject> = self
+            .site
+            .objects
+            .iter()
+            .filter(|o| o.final_verdict == Verdict::NeedsReview && !o.unmet.is_empty())
+            .collect();
+        if waiting.is_empty() {
+            return None;
+        }
+        let questions: usize = waiting.iter().map(|o| o.unmet.len()).sum();
+        theme::section(ui, &format!("Needs your eyes: {questions} questions"));
+        ui.add_space(2.0);
+        let mut open = None;
+        for o in waiting {
+            theme::row(
+                ui,
+                |ui| {
+                    if ui.add(ReButton::new("Answer").small()).clicked() {
+                        open = Some(o.object.clone());
+                    }
+                },
+                |ui| {
+                    ui.label(RichText::new(format!("{} · {}", o.object, o.unmet.len())).strong());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(o.unmet.first().map_or("", String::as_str))
+                                .size(12.5)
+                                .color(theme::DIM),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+        }
+        ui.add_space(10.0);
+        open
     }
 
     /// Writes the run's protocol in German or English, and says where it went.

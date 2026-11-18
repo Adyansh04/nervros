@@ -190,6 +190,20 @@ impl Gui {
         if let Some((text, warn)) = spend_chip(&self.agent.llm.router().spend()) {
             chip(ui, if warn { theme::WARN } else { theme::SUCCESS }, text);
         }
+        if let Some(name) = self
+            .review
+            .as_ref()
+            .and_then(crate::review::ReviewView::recorded)
+        {
+            let back = ReButton::new(format!("Recorded run {name} · back to the newest"))
+                .small()
+                .blue();
+            if ui.add(back).clicked()
+                && let Some(review) = &mut self.review
+            {
+                review.follow_newest();
+            }
+        }
         if let Some(at) = self.viewing {
             let secs = nervros_core::unix_secs(at);
             let back = ReButton::new(format!(
