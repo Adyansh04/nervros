@@ -96,6 +96,9 @@ pub struct Reviewer<'a> {
     pub replay: bool,
     /// Hashes of the checklist, the rules and the prompts, for the verdict file.
     pub hashes: Vec<(String, String)>,
+    /// Turns true to end the review before its next call; what it has not asked counts as
+    /// unanswered.
+    pub stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// A call's images: the frames' crops, then any closer views, each with the frame it came from.
@@ -421,7 +424,12 @@ impl Reviewer<'_> {
         let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
         if !self.within_limits(st) {
             st.complete = false;
-            unanswered(st, &ids, pass, set, "a limit of the review was reached");
+            let why = if self.stop.as_ref().is_some_and(|s| *s.borrow()) {
+                "the review was stopped"
+            } else {
+                "a limit of the review was reached"
+            };
+            unanswered(st, &ids, pass, set, why);
             return None;
         }
         st.n += 1;
@@ -467,10 +475,17 @@ impl Reviewer<'_> {
         emit(st, on_event, &step);
         let letters: Vec<String> = batch.steps.iter().map(|s| s.letter.clone()).collect();
         let kind_ids: Vec<&str> = self.checklist.types.iter().map(|t| t.id.as_str()).collect();
+        let kinds_asked = kinds.then_some(kind_ids.as_slice());
         let check = |text: &str| {
-            ask::parse(text).and_then(|r| {
-                ask::validate(&r, &ids, &letters, kinds.then_some(kind_ids.as_slice())).map(|()| r)
-            })
+            ask::parse(text)
+                .and_then(|r| ask::validate(&r, &ids, &letters, kinds_asked).map(|()| r))
+        };
+        // The last answer's usable part, once asking again did not mend it.
+        let salvaged = |text: &str, why: &str| {
+            ask::parse(text)
+                .ok()
+                .and_then(|r| ask::salvage(r, &ids, &letters, kinds_asked))
+                .ok_or_else(|| why.to_owned())
         };
         let started = Instant::now();
         let mut log = CallLog {
@@ -504,7 +519,7 @@ impl Reviewer<'_> {
                     st.usd += old.usd;
                     log.model.clone_from(&old.model);
                     log.raw.clone_from(&old.raw);
-                    check(&old.raw)
+                    check(&old.raw).or_else(|e| salvaged(&old.raw, &e))
                 }
                 None => Err("no logged answer for this call (replay)".to_owned()),
             }
@@ -545,7 +560,16 @@ impl Reviewer<'_> {
                     }
                 }
             }
-            result
+            match result {
+                Err(e) if !log.raw.is_empty() => {
+                    let kept = salvaged(&log.raw, &e);
+                    if kept.is_ok() {
+                        log.error = Some(format!("kept the usable part: {e}"));
+                    }
+                    kept
+                }
+                other => other,
+            }
         };
         log.ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let model = log.model.clone();
@@ -598,6 +622,12 @@ impl Reviewer<'_> {
         }
         emit(st, on_event, &step);
         let reply = parsed?;
+        let missing: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| !reply.items.iter().any(|a| a.item == *id))
+            .collect();
+        unanswered(st, &missing, pass, set, "the model left it out");
         if kinds && !reply.kind.is_empty() {
             st.types.push(TypeAnswer {
                 pass,
@@ -632,7 +662,8 @@ impl Reviewer<'_> {
     }
 
     fn within_limits(&self, st: &State) -> bool {
-        usize::try_from(self.rules.max_calls_per_object).is_ok_and(|max| st.n < max)
+        !self.stop.as_ref().is_some_and(|s| *s.borrow())
+            && usize::try_from(self.rules.max_calls_per_object).is_ok_and(|max| st.n < max)
             && st.usd < self.rules.max_usd_per_object
             && st.started.elapsed().as_secs() < self.rules.object_timeout_s
     }
@@ -866,6 +897,7 @@ mod tests {
             today: "2026-11-18".to_owned(),
             replay: false,
             hashes: Vec::new(),
+            stop: None,
         };
         let seen = std::sync::Mutex::new(0);
         let verdict = reviewer

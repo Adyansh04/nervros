@@ -6,17 +6,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use nervros_core::llm::Llm;
 use nervros_core::profile::Profile;
-use nervros_core::review::ask::Prompts;
-use nervros_core::review::checklist::Checklist;
-use nervros_core::review::index::ImageIndex;
-use nervros_core::review::passes::Reviewer;
-use nervros_core::review::register::Register;
-use nervros_core::review::rules::{self, Inputs, RulesConfig};
-use nervros_core::review::store::{ObjectDir, ReviewEvent, StepState, VerdictFile, sha256};
-use nervros_core::review::{ReviewConfig, today};
+use nervros_core::review::store::{ReviewEvent, StepState, VerdictFile};
+use nervros_core::review::{ReviewConfig, ReviewFiles, protocol, today};
 
 /// `nervros-cli review`'s arguments.
 #[derive(Debug, clap::Args)]
+#[expect(clippy::struct_excessive_bools, reason = "clap flags, each choosing a mode")]
 pub struct Args {
     /// The run's folder.
     run: PathBuf,
@@ -32,6 +27,15 @@ pub struct Args {
     /// The date the rules apply on, YYYY-MM-DD (default today).
     #[arg(long)]
     today: Option<String>,
+    /// Write the run's protocol (HTML, a sheet per object) instead of reviewing.
+    #[arg(long, conflicts_with_all = ["replay", "rules_only", "verify"])]
+    export: bool,
+    /// The protocol's language: de or en.
+    #[arg(long, default_value = "en", value_parser = ["de", "en"])]
+    lang: String,
+    /// Check the run's evidence against the list the last export sealed.
+    #[arg(long, conflicts_with_all = ["replay", "rules_only"])]
+    verify: bool,
 }
 
 /// What to do.
@@ -67,82 +71,40 @@ pub async fn review(profile_path: &Path, args: Args) -> Result<()> {
         .clone()
         .context("the profile has no [review]")?
         .resolved(dir);
-    let checklist = Checklist::load(&config.checklist)?;
-    let rules_text = std::fs::read_to_string(&config.rules)
-        .with_context(|| format!("reading {}", config.rules.display()))?;
-    let rules: RulesConfig =
-        toml::from_str(&rules_text).with_context(|| format!("{}", config.rules.display()))?;
-    let prompts = Prompts::load(&config.prompts)?;
-    let register = config.register.as_deref().map(Register::load).transpose()?;
-    let hashes = [
-        &config.checklist,
-        &config.rules,
-        &config.prompts.join("system.md"),
-    ]
-    .into_iter()
-    .map(|p| {
-        let bytes = std::fs::read(p).unwrap_or_default();
-        (p.display().to_string(), sha256(&bytes))
-    })
-    .collect();
+    let files = ReviewFiles::load(&config)?;
+    if args.verify {
+        let changed = protocol::verify(run, &config)?;
+        if changed.is_empty() {
+            println!("the evidence is as the protocol sealed it");
+            return Ok(());
+        }
+        for f in &changed {
+            println!("changed: {f}");
+        }
+        bail!("{} file(s) differ from the sealed list", changed.len());
+    }
+    if args.export {
+        let lang = protocol::Lang::parse(&args.lang).context("--lang is de or en")?;
+        let page = protocol::export(run, &config, &files, lang)?;
+        println!("{}", page.display());
+        return Ok(());
+    }
     let today = date.unwrap_or_else(today);
     let objects = match object {
         Some(id) => vec![id.to_owned()],
-        None => objects(&config, run),
+        None => config.objects(run),
     };
     if objects.is_empty() {
         bail!("{} holds no image index ({})", run.display(), config.index);
     }
     if mode == Mode::RulesOnly {
         for id in &objects {
-            let index = ImageIndex::load(&config.index_path(run, id))?;
-            let dir = ObjectDir::create(run, id)?;
-            let found = dir
-                .read_findings()
-                .with_context(|| format!("{id} has no findings yet"))?;
-            let decisions = dir.decisions();
-            let outcome = rules::evaluate(&Inputs {
-                checklist: &checklist,
-                rules: &rules,
-                flags: &index.flags,
-                type_hint: &index.type_hint,
-                types: &found.types,
-                findings: &found.findings,
-                codes: &index.codes,
-                register: register.as_ref(),
-                decisions: &decisions,
-                today: &today,
-                complete: !found
-                    .findings
-                    .iter()
-                    .any(|f| f.status == rules::Status::NoAnswer),
-            });
-            let verdict = VerdictFile {
-                object: id.clone(),
-                outcome,
-                calls: 0,
-                usd: 0.0,
-                seconds: 0.0,
-                today: today.clone(),
-                hashes: Vec::clone(&hashes),
-            };
-            dir.verdict(&verdict)?;
-            summary(&verdict);
+            summary(&files.reevaluate(&config, run, id, Some(&today))?);
         }
         return Ok(());
     }
     let llm = Llm::new(super::router(profile_path)?);
-    let reviewer = Reviewer {
-        config: &config,
-        checklist: &checklist,
-        rules: &rules,
-        prompts: &prompts,
-        register: register.as_ref(),
-        asker: &llm,
-        today,
-        replay: mode == Mode::Replay,
-        hashes,
-    };
+    let reviewer = files.reviewer(&config, &llm, today, mode == Mode::Replay);
     for id in &objects {
         let verdict = reviewer.review_object(run, id, &print).await?;
         summary(&verdict);
@@ -150,25 +112,8 @@ pub async fn review(profile_path: &Path, args: Args) -> Result<()> {
     Ok(())
 }
 
-/// The objects of a run that have an image index, by id.
-fn objects(config: &ReviewConfig, run: &Path) -> Vec<String> {
-    let Some((before, _)) = config.index.split_once("{object}") else {
-        return Vec::new();
-    };
-    let parent: PathBuf = run.join(before);
-    let mut ids: Vec<String> = std::fs::read_dir(&parent)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-        .filter(|id| config.index_path(run, id).exists())
-        .collect();
-    ids.sort_by_key(|id| (id.len(), id.clone()));
-    ids
-}
-
 /// One line per finished step, as the chat card shows it.
-fn print(event: &ReviewEvent) {
+pub(crate) fn print(event: &ReviewEvent) {
     if let ReviewEvent::Step {
         object,
         n,
@@ -185,8 +130,9 @@ fn print(event: &ReviewEvent) {
         let band = band.as_deref().unwrap_or("all");
         let model = model.as_deref().unwrap_or("none");
         println!("{object} #{n} {pass:?} {band} {set:?} [{model}] {state:?}");
+        // A model's words, made safe to print as the chat's are.
         for line in lines {
-            println!("    {line}");
+            println!("    {}", crate::printable(line, "\n      "));
         }
     }
 }

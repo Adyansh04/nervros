@@ -1,0 +1,534 @@
+//! The review in the agent: the `review_object` and `review_status` tools, the `ReviewObject`
+//! mission step, an [`Event::Review`] for every step, the run's `site.json`, and the verdict
+//! pins (`[review] markers`) and the verdicts as JSON (`[review] verdicts`), both latched.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nervros_ros::{Publisher, RobotPort};
+use serde_json::{Value, json};
+
+use super::rules::Verdict;
+use super::store::{ReviewEvent, Site, SiteObject, VerdictFile};
+use super::{ReviewConfig, ReviewFiles, today};
+use crate::integrations::{Control, Integration, NativeSkill};
+use crate::llm::Llm;
+use crate::session::{Event, SessionHandle};
+use crate::tools::{Risk, Tool, ToolOutcome, ToolSpec};
+
+/// The review, started when the profile has `[review]`.
+pub struct Review {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for Review {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Review")
+            .field("runs", &self.shared.config.runs)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Shared {
+    config: ReviewConfig,
+    files: Result<ReviewFiles, String>,
+    llm: Arc<Llm>,
+    robot: Arc<dyn RobotPort>,
+    map_frame: String,
+    session: OnceLock<SessionHandle>,
+    /// One review at a time: they share the models' quotas.
+    busy: tokio::sync::Mutex<()>,
+    /// The newest run's summary, as last written.
+    site: Mutex<Site>,
+    /// The pins' and the verdicts' publishers, once made.
+    publishers: tokio::sync::Mutex<Option<(Option<Publisher>, Option<Publisher>)>>,
+}
+
+impl Review {
+    /// The review of `config` (paths relative to `profile_dir`), asking `llm`, publishing on
+    /// `robot`. A review file that does not load leaves its tools answering why.
+    #[must_use]
+    pub fn start(
+        config: &ReviewConfig,
+        profile_dir: &std::path::Path,
+        llm: Arc<Llm>,
+        robot: Arc<dyn RobotPort>,
+        map_frame: &str,
+    ) -> Arc<Self> {
+        let config = config.clone().resolved(profile_dir);
+        let files = ReviewFiles::load(&config).map_err(|e| e.to_string());
+        if let Err(e) = &files {
+            tracing::warn!(error = %e, "the review's files did not load");
+        }
+        let shared = Arc::new(Shared {
+            config,
+            files,
+            llm,
+            robot,
+            map_frame: map_frame.to_owned(),
+            session: OnceLock::new(),
+            busy: tokio::sync::Mutex::new(()),
+            site: Mutex::new(Site::default()),
+            publishers: tokio::sync::Mutex::new(None),
+        });
+        // Detached: it publishes the newest run's pins once, so a recorded run shows them.
+        let first = Arc::clone(&shared);
+        tokio::spawn(async move {
+            if let Ok(run) = first.run_dir(None) {
+                first.publish(&run).await;
+            }
+        });
+        Arc::new(Self { shared })
+    }
+}
+
+impl Shared {
+    /// A run's folder: `name` under the runs folder, or the newest run.
+    fn run_dir(&self, name: Option<&str>) -> Result<PathBuf, String> {
+        if let Some(name) = name {
+            if !super::safe_id(name) {
+                return Err(format!("`{name}` is not a run's folder name"));
+            }
+            let dir = self.config.runs.join(name);
+            return if dir.is_dir() {
+                Ok(dir)
+            } else {
+                Err(format!("no run `{name}` in {}", self.config.runs.display()))
+            };
+        }
+        std::fs::read_dir(&self.config.runs)
+            .map_err(|e| format!("{}: {e}", self.config.runs.display()))?
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .max_by_key(|(modified, _)| *modified)
+            .map(|(_, dir)| dir)
+            .ok_or_else(|| format!("no run in {}", self.config.runs.display()))
+    }
+
+    /// Reviews `object` of `run`, reporting each step to the session, then rewrites the run's
+    /// summary and pins.
+    async fn review(
+        &self,
+        run: &std::path::Path,
+        object: &str,
+        stop: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<VerdictFile, String> {
+        let files = self.files.as_ref().map_err(Clone::clone)?;
+        if !self.config.index_path(run, object).exists() {
+            return Err(format!(
+                "{object} has no image index in {}: inspect it first",
+                run.display()
+            ));
+        }
+        let _one = self.busy.lock().await;
+        let mut reviewer = files.reviewer(&self.config, self.llm.as_ref(), today(), false);
+        reviewer.stop = stop;
+        let session = self.session.get().cloned();
+        let emit = move |e: &ReviewEvent| {
+            if let Some(s) = &session {
+                s.emit(Event::Review {
+                    event: Box::new(e.clone()),
+                });
+            }
+        };
+        let verdict = reviewer
+            .review_object(run, object, &emit)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.publish(run).await;
+        Ok(verdict)
+    }
+
+    /// Rewrites `site.json` from the run's verdicts and publishes the pins and the verdicts.
+    async fn publish(&self, run: &std::path::Path) {
+        let site = Site::gather(run, |id| self.config.index_path(run, id));
+        if let Err(e) = site.write(run) {
+            tracing::warn!(error = %e, "the review's site summary was not written");
+        }
+        *crate::lock(&self.site) = site.clone();
+        let mut publishers = self.publishers.lock().await;
+        if publishers.is_none() {
+            let make = |topic: Option<&String>, ty: &'static str| {
+                let robot = Arc::clone(&self.robot);
+                let topic = topic.cloned();
+                async move {
+                    robot
+                        .latched_publisher(topic.as_deref()?, ty)
+                        .await
+                        .inspect_err(
+                            |e| tracing::warn!(error = %e, "a review topic is not published"),
+                        )
+                        .ok()
+                }
+            };
+            *publishers = Some((
+                make(
+                    self.config.markers.as_ref(),
+                    "visualization_msgs/msg/MarkerArray",
+                )
+                .await,
+                make(self.config.verdicts.as_ref(), "std_msgs/msg/String").await,
+            ));
+        }
+        if let Some((markers, verdicts)) = publishers.as_ref() {
+            if let Some(p) = markers {
+                p.send(pins(&site, &self.map_frame));
+            }
+            if let Some(p) = verdicts {
+                p.send(json!({ "data": serde_json::to_string(&site).unwrap_or_default() }));
+            }
+        }
+    }
+
+    fn noun(&self) -> &str {
+        &self.config.noun
+    }
+}
+
+/// A pin per reviewed object in its verdict's colour, 0.4 m above its box, with its id and
+/// verdict as text; the first marker clears what an earlier set left.
+fn pins(site: &Site, frame: &str) -> Value {
+    let header = json!({ "frame_id": frame, "stamp": { "sec": 0, "nanosec": 0 } });
+    let mut markers = vec![json!({ "header": header, "action": 3 })];
+    for (k, o) in site.objects.iter().enumerate() {
+        let (Some([px, py, pz, _]), Some([_, _, height])) = (o.pose, o.size) else {
+            continue;
+        };
+        let top = pz + height / 2.0 + 0.4;
+        let (red, green, blue) = match o.final_verdict {
+            Verdict::Pass => (0.243, 0.780, 0.541),
+            Verdict::Fail => (0.949, 0.376, 0.365),
+            Verdict::NeedsReview => (0.953, 0.651, 0.169),
+        };
+        let at = |height_m: f64| {
+            json!({ "position": { "x": px, "y": py, "z": height_m },
+                    "orientation": { "x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0 } })
+        };
+        let id = i32::try_from(k).unwrap_or(i32::MAX);
+        markers.push(json!({
+            "header": header, "ns": "verdict", "id": id, "type": 2, "action": 0, "pose": at(top),
+            "scale": { "x": 0.25, "y": 0.25, "z": 0.25 },
+            "color": { "r": red, "g": green, "b": blue, "a": 1.0 },
+        }));
+        markers.push(json!({
+            "header": header, "ns": "verdict_text", "id": id, "type": 9, "action": 0,
+            "pose": at(top + 0.3), "scale": { "x": 0.0, "y": 0.0, "z": 0.2 },
+            "color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 },
+            "text": format!("{} {}", o.object, word(o.final_verdict)),
+        }));
+    }
+    json!({ "markers": markers })
+}
+
+fn word(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Pass => "PASS",
+        Verdict::Fail => "FAIL",
+        Verdict::NeedsReview => "NEEDS_REVIEW",
+    }
+}
+
+/// A verdict as the model reads it.
+fn summary(v: &VerdictFile) -> Value {
+    let o = &v.outcome;
+    json!({
+        "object": v.object,
+        "verdict": word(o.verdict),
+        "final": word(o.final_verdict),
+        "decided_by": o.decided_by,
+        "fails_because": o.reasons,
+        "pass_lacks": o.unmet.iter().map(|u| &u.sentence).collect::<Vec<_>>(),
+        "calls": v.calls,
+        "usd": v.usd,
+    })
+}
+
+fn line(o: &SiteObject) -> String {
+    let why = o.reasons.first().or_else(|| o.unmet.first());
+    match why {
+        Some(why) => format!("{}: {} ({why})", o.object, word(o.final_verdict)),
+        None => format!("{}: {}", o.object, word(o.final_verdict)),
+    }
+}
+
+fn object_arg(args: &Value) -> Result<&str, String> {
+    args.get("object")
+        .and_then(Value::as_str)
+        .filter(|id| super::safe_id(id))
+        .ok_or_else(|| "`object` must be an id such as L3".to_owned())
+}
+
+/// `review_object`.
+struct ReviewTool {
+    shared: Arc<Shared>,
+    spec: ToolSpec,
+}
+
+#[async_trait]
+impl Tool for ReviewTool {
+    fn spec(&self) -> Cow<'_, ToolSpec> {
+        Cow::Borrowed(&self.spec)
+    }
+
+    async fn call(&self, args: Value) -> ToolOutcome {
+        let object = match object_arg(&args) {
+            Ok(id) => id,
+            Err(e) => return ToolOutcome::failed(e),
+        };
+        let run = args.get("run").and_then(Value::as_str);
+        let reviewed = match self.shared.run_dir(run) {
+            Ok(dir) => self.shared.review(&dir, object, None).await,
+            Err(e) => Err(e),
+        };
+        match reviewed {
+            Ok(v) => {
+                let site = crate::lock(&self.shared.site).clone();
+                let message = site
+                    .objects
+                    .iter()
+                    .find(|o| o.object == v.object)
+                    .map_or_else(|| word(v.outcome.final_verdict).to_owned(), line);
+                let mut out = ToolOutcome::ok(summary(&v));
+                out.message = message;
+                out
+            }
+            Err(e) => ToolOutcome::failed(e),
+        }
+    }
+}
+
+/// `review_status`.
+struct StatusTool {
+    shared: Arc<Shared>,
+    spec: ToolSpec,
+}
+
+#[async_trait]
+impl Tool for StatusTool {
+    fn spec(&self) -> Cow<'_, ToolSpec> {
+        Cow::Borrowed(&self.spec)
+    }
+
+    async fn call(&self, args: Value) -> ToolOutcome {
+        let run = match self.shared.run_dir(args.get("run").and_then(Value::as_str)) {
+            Ok(dir) => dir,
+            Err(e) => return ToolOutcome::failed(e),
+        };
+        let config = &self.shared.config;
+        let site = Site::gather(&run, |id| config.index_path(&run, id));
+        let wanted = args.get("object").and_then(Value::as_str);
+        let objects: Vec<&SiteObject> = site
+            .objects
+            .iter()
+            .filter(|o| wanted.is_none_or(|w| w == o.object))
+            .collect();
+        if let (Some(w), true) = (wanted, objects.is_empty()) {
+            return ToolOutcome::ok(json!({ "object": w, "verdict": "not reviewed yet" }));
+        }
+        let mut out = ToolOutcome::ok(json!({
+            "run": run.file_name().map(|n| n.to_string_lossy().into_owned()),
+            "objects": objects,
+            "calls": site.calls,
+            "usd": site.usd,
+        }));
+        out.message = objects
+            .iter()
+            .map(|o| line(o))
+            .collect::<Vec<_>>()
+            .join("; ");
+        out
+    }
+}
+
+/// `ReviewObject`, the mission step.
+struct ReviewStep {
+    shared: Arc<Shared>,
+}
+
+#[async_trait]
+impl NativeSkill for ReviewStep {
+    fn skill(&self) -> Value {
+        let noun = self.shared.noun();
+        let max = self
+            .shared
+            .files
+            .as_ref()
+            .map_or(600, |f| f.rules.object_timeout_s)
+            + 60;
+        json!({
+            "name": "ReviewObject",
+            "description": format!(
+                "Review an inspected {noun}'s photos against the checklist and give its verdict \
+                 (PASS, FAIL or NEEDS_REVIEW) with the reasons. Run it after the {noun}'s \
+                 inspection views; it does not move the robot."
+            ),
+            "args": [{ "name": "object", "type": "string",
+                       "description": format!("The {noun}'s id, such as L3.") }],
+            "outputs": [{ "name": "verdict", "type": "string",
+                          "description": "PASS, FAIL or NEEDS_REVIEW." }],
+            "requires": [], "effects": [], "resources": [], "risk": "observe",
+            "idempotent": true, "max_duration_s": max, "template": "ReviewObject",
+            "native": "Review",
+        })
+    }
+
+    async fn run(
+        &self,
+        args: &BTreeMap<String, String>,
+        ctl: &Control,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let object = args
+            .get("object")
+            .filter(|id| super::safe_id(id))
+            .ok_or_else(|| "`object` must be an id such as L3".to_owned())?;
+        let run = self.shared.run_dir(None)?;
+        let verdict = self
+            .shared
+            .review(&run, object, Some(ctl.stop.clone()))
+            .await?;
+        Ok(BTreeMap::from([(
+            "verdict".to_owned(),
+            word(verdict.outcome.final_verdict).to_owned(),
+        )]))
+    }
+}
+
+#[async_trait]
+impl Integration for Review {
+    fn id(&self) -> &'static str {
+        "review"
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        let noun = self.shared.noun();
+        let timeout = self
+            .shared
+            .files
+            .as_ref()
+            .map_or(600, |f| f.rules.object_timeout_s)
+            + 30;
+        let mut review = ToolSpec::new(
+            "review_object",
+            &format!(
+                "Review a {noun}'s stored photos against the checklist with vision models and \
+                 give its verdict, PASS, FAIL or NEEDS_REVIEW, with the reasons. Use it once the \
+                 {noun}'s inspection views are taken. A verdict comes only from this tool or \
+                 review_status, never from your own reading of the photos."
+            ),
+            json!({
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string", "description": format!("The {noun}'s id, such as L3.") },
+                    "run": { "type": "string", "description": "A run's folder name; the newest run when left out." },
+                },
+                "required": ["object"],
+            }),
+            Risk::Observe,
+        );
+        review.timeout = Duration::from_secs(timeout);
+        let status = ToolSpec::new(
+            "review_status",
+            &format!(
+                "The verdicts given so far in the newest run (or a named one): per {noun} its \
+                 verdict, why it fails or what a pass still lacks, and the cost. With an \
+                 object id, that one only."
+            ),
+            json!({
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string", "description": format!("A {noun}'s id, such as L3.") },
+                    "run": { "type": "string", "description": "A run's folder name; the newest run when left out." },
+                },
+            }),
+            Risk::Observe,
+        );
+        vec![
+            Arc::new(ReviewTool {
+                shared: Arc::clone(&self.shared),
+                spec: review,
+            }),
+            Arc::new(StatusTool {
+                shared: Arc::clone(&self.shared),
+                spec: status,
+            }),
+        ]
+    }
+
+    fn status(&self) -> Vec<String> {
+        if let Err(e) = &self.shared.files {
+            return vec![format!("Review: off ({e})")];
+        }
+        let site = crate::lock(&self.shared.site);
+        let count = |v: Verdict| site.objects.iter().filter(|o| o.final_verdict == v).count();
+        vec![format!(
+            "Review: {} {}s reviewed, {} FAIL, {} NEEDS_REVIEW, {} PASS",
+            site.objects.len(),
+            self.shared.noun(),
+            count(Verdict::Fail),
+            count(Verdict::NeedsReview),
+            count(Verdict::Pass),
+        )]
+    }
+
+    async fn stop(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn attach(&self, session: &SessionHandle) {
+        let _ = self.shared.session.set(session.clone());
+    }
+
+    fn natives(&self) -> Vec<Arc<dyn NativeSkill>> {
+        vec![Arc::new(ReviewStep {
+            shared: Arc::clone(&self.shared),
+        })]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pins_take_the_verdicts_colour_and_skip_objects_without_a_pose() {
+        let object = |id: &str, v: Verdict, pose: Option<[f64; 4]>| SiteObject {
+            object: id.to_owned(),
+            verdict: v,
+            final_verdict: v,
+            decided_by: None,
+            reasons: Vec::new(),
+            unmet: Vec::new(),
+            calls: 3,
+            usd: 0.0,
+            pose,
+            size: Some([1.0, 0.6, 2.0]),
+            overview: None,
+        };
+        let site = Site {
+            objects: vec![
+                object("L2", Verdict::Fail, Some([1.0, 2.0, 1.0, 0.0])),
+                object("L5", Verdict::Pass, None),
+            ],
+            calls: 6,
+            usd: 0.0,
+        };
+        let msg = pins(&site, "map");
+        let markers = msg["markers"].as_array().unwrap();
+        assert_eq!(
+            markers.len(),
+            3,
+            "a clear, then the sphere and the text of L2"
+        );
+        assert_eq!(markers[0]["action"], 3);
+        assert_eq!(markers[1]["ns"], "verdict");
+        assert!((markers[1]["pose"]["position"]["z"].as_f64().unwrap() - 2.4).abs() < 1e-9);
+        assert!((markers[1]["color"]["r"].as_f64().unwrap() - 0.949).abs() < 1e-9);
+        assert_eq!(markers[2]["text"], "L2 FAIL");
+        assert_eq!(line(&site.objects[0]), "L2: FAIL");
+    }
+}

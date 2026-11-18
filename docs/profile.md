@@ -667,6 +667,9 @@ checklist = "review/checklist.toml"      # items, the bands they live in, the ty
 rules = "review/rules.toml"              # votes, confidence, flags, limits per object
 prompts = "review/prompts"               # system.md and task.md
 register = "review/register.toml"        # optional: label codes to records and due dates
+protocol = "review/protocol.toml"        # optional: the exported sheet's texts, de and en
+markers = "/inspection/markers"          # optional: verdict pins, a latched MarkerArray
+verdicts = "/inspection/verdicts"        # optional: the run's verdicts as JSON, latched
 ```
 
 - The image index is written by whatever saved the images: per frame its camera, pose, the side
@@ -676,8 +679,15 @@ register = "review/register.toml"        # optional: label codes to records and 
   model. A second model confirms before a PASS.
 - Everything lands in `<run>/review/<object>/`: the timeline, each call's log and crops, the
   findings, the verdict and the operator's decisions.
+- The agent gets `review_object` and `review_status`, and missions the `ReviewObject` step; a
+  verdict comes only from them. Each call shows in the chat as it runs, the Review tab lists the
+  newest run's objects, and an object's page shows why it is not a PASS, the checklist, the
+  label and every frame by side and posture. The pins sit 0.4 m above each object in its
+  verdict's colour.
 - `nervros-cli review <run> [--object ID]` reviews a run's objects; `--replay` answers every call
-  from its log without the network, and `--rules-only` re-runs only the rules.
+  from its log without the network, and `--rules-only` re-runs only the rules. `--export [--lang
+  de]` writes the protocol (`<run>/review/protocol-<lang>/`, a printable sheet per object) and
+  seals the evidence in `review/evidence.sha256`; `--verify` names any file changed since.
 
 ### `[models]`
 

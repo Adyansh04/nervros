@@ -417,6 +417,11 @@ pub enum Event {
         /// The incident as it was kept.
         incident: crate::incident::Incident,
     },
+    /// A step of an object's review, its verdict, or its end.
+    Review {
+        /// What happened.
+        event: Box<crate::review::store::ReviewEvent>,
+    },
 }
 
 impl From<&crate::tools::ImageArtifact> for Event {

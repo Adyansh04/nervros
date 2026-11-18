@@ -11,7 +11,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::ReviewError;
 use super::ask::Reply;
-use super::rules::{Decision, Finding, ImageSet, Outcome, Pass, TypeAnswer};
+use super::rules::{Decision, Finding, ImageSet, Outcome, Pass, TypeAnswer, Verdict};
 use crate::write_atomic;
 
 /// An image as a step sent it.
@@ -172,6 +172,107 @@ pub struct VerdictFile {
     pub hashes: Vec<(String, String)>,
 }
 
+/// One reviewed object, as the run's `site.json` lists it.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct SiteObject {
+    /// The object's id.
+    pub object: String,
+    /// The robot's verdict.
+    pub verdict: Verdict,
+    /// With the operator's decisions.
+    #[serde(rename = "final")]
+    pub final_verdict: Verdict,
+    /// Who decided, when an operator did.
+    pub decided_by: Option<String>,
+    /// Why it fails.
+    pub reasons: Vec<String>,
+    /// What a pass still lacks, in sentences.
+    pub unmet: Vec<String>,
+    /// Model calls made.
+    pub calls: usize,
+    /// Their cost, US dollars.
+    pub usd: f64,
+    /// Its box's centre and heading in the map, from its image index: x, y, z (m), yaw (rad).
+    pub pose: Option<[f64; 4]>,
+    /// Its box's length, width and height, m.
+    pub size: Option<[f64; 3]>,
+    /// Its overview frame, relative to the run.
+    pub overview: Option<String>,
+}
+
+/// `<run>/review/site.json`: every reviewed object of a run, `FAIL` first, then `NEEDS_REVIEW`,
+/// then `PASS`, each by id.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct Site {
+    /// The objects.
+    pub objects: Vec<SiteObject>,
+    /// Model calls made, all objects.
+    pub calls: usize,
+    /// Their cost, US dollars.
+    pub usd: f64,
+}
+
+impl Site {
+    /// Gathers the verdicts under `<run>/review/`, with each object's pose from its image index
+    /// (`index_of` gives an object's index file).
+    #[must_use]
+    pub fn gather(run: &Path, index_of: impl Fn(&str) -> PathBuf) -> Self {
+        let mut objects: Vec<SiteObject> = std::fs::read_dir(run.join("review"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path().join("verdict.json")).ok())
+            .filter_map(|t| serde_json::from_str::<VerdictFile>(&t).ok())
+            .map(|v| {
+                let index = super::index::ImageIndex::load(&index_of(&v.object)).ok();
+                let overview = index.as_ref().and_then(|i| {
+                    let frame = i.frames.iter().find(|f| f.overview)?;
+                    let folder = index_of(&v.object).parent()?.join(&frame.file);
+                    Some(folder.strip_prefix(run).ok()?.display().to_string())
+                });
+                SiteObject {
+                    object: v.object.clone(),
+                    verdict: v.outcome.verdict,
+                    final_verdict: v.outcome.final_verdict,
+                    decided_by: v.outcome.decided_by.clone(),
+                    reasons: v.outcome.reasons.clone(),
+                    unmet: v.outcome.unmet.iter().map(|u| u.sentence.clone()).collect(),
+                    calls: v.calls,
+                    usd: v.usd,
+                    pose: index.as_ref().and_then(|i| i.pose),
+                    size: index.as_ref().and_then(|i| i.size),
+                    overview,
+                }
+            })
+            .collect();
+        let rank = |v: Verdict| match v {
+            Verdict::Fail => 0,
+            Verdict::NeedsReview => 1,
+            Verdict::Pass => 2,
+        };
+        objects.sort_by_key(|o| (rank(o.final_verdict), o.object.len(), o.object.clone()));
+        Self {
+            calls: objects.iter().map(|o| o.calls).sum(),
+            usd: objects.iter().map(|o| o.usd).sum(),
+            objects,
+        }
+    }
+
+    /// Writes it as `<run>/review/site.json`.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be written.
+    pub fn write(&self, run: &Path) -> Result<(), ReviewError> {
+        let path = run.join("review").join("site.json");
+        let text = serde_json::to_vec_pretty(self).map_err(|e| ReviewError::Parse {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        write_atomic(&path, &text).map_err(|e| io(&path, e))
+    }
+}
+
 /// An object's review folder.
 #[derive(Debug, Clone)]
 pub struct ObjectDir {
@@ -263,6 +364,23 @@ impl ObjectDir {
             .open(&path)
             .and_then(|mut f| f.write_all(line.as_bytes()))
             .map_err(|e| io(&path, e))
+    }
+
+    /// The timeline's events, oldest first; lines that do not parse are left out.
+    #[must_use]
+    pub fn timeline(&self) -> Vec<ReviewEvent> {
+        std::fs::read_to_string(self.dir.join("timeline.ndjson"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    /// The object's review folder in `run`, if it has one; nothing is created.
+    #[must_use]
+    pub fn open(run: &Path, object: &str) -> Option<Self> {
+        let dir = run.join("review").join(object);
+        dir.is_dir().then_some(Self { dir })
     }
 
     /// Writes a crop and returns its path relative to the folder.
@@ -362,6 +480,8 @@ mod tests {
         dir.event(&started).unwrap();
         let text = std::fs::read_to_string(dir.path().join("timeline.ndjson")).unwrap();
         assert_eq!(text.lines().count(), 2);
+        assert_eq!(dir.timeline(), [started.clone(), started.clone()]);
+        assert!(ObjectDir::open(&run, "L3").is_some() && ObjectDir::open(&run, "L4").is_none());
         assert!(text.contains("\"event\":\"started\""));
         dir.restart(false).unwrap();
         assert!(!dir.path().join("timeline.ndjson").exists());

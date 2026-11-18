@@ -1,0 +1,581 @@
+//! The exported protocol: per object a printable HTML sheet laid out after a control sheet (the
+//! head, the checklist with "in order", "not in order" and "not checked", the label, the result,
+//! what the robot does not check, the evidence), a site page listing every object, and
+//! `review/evidence.sha256`, the hash of every file the verdicts rest on, whose own hash each page
+//! prints so that a change after export shows ([`verify`]). It is tamper evidence, not a
+//! signature. Texts come from the profile's `[review] protocol` file, item texts from the
+//! checklist.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use super::index::ImageIndex;
+use super::rules::{Criterion, State, Verdict};
+use super::store::{Site, VerdictFile, sha256};
+use super::{ReviewConfig, ReviewError, ReviewFiles, read_toml};
+use crate::write_atomic;
+
+/// The language of the sheets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    /// German, as the control sheet is published.
+    De,
+    /// English.
+    En,
+}
+
+impl Lang {
+    /// From `de` or `en`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "de" => Some(Self::De),
+            "en" => Some(Self::En),
+            _ => None,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::De => "de",
+            Self::En => "en",
+        }
+    }
+}
+
+/// The sheet's texts in one language; a text the file leaves out is the English one.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Texts {
+    /// The sheet's title.
+    pub title: String,
+    /// The site page's title.
+    pub site_title: String,
+    /// Who runs the site, printed in each head.
+    pub company: String,
+    /// Head labels.
+    pub type_label: String,
+    /// Head labels.
+    pub place: String,
+    /// Head labels.
+    pub date: String,
+    /// Head labels.
+    pub inspector: String,
+    /// The inspector when no operator decided anything.
+    pub robot: String,
+    /// Column heads.
+    pub number: String,
+    /// Column heads.
+    pub check: String,
+    /// Column heads.
+    pub in_order: String,
+    /// Column heads.
+    pub not_in_order: String,
+    /// Column heads.
+    pub not_checked: String,
+    /// Column heads.
+    pub remark: String,
+    /// Section titles.
+    pub label: String,
+    /// Section titles.
+    pub result: String,
+    /// Section titles.
+    pub not_inspected: String,
+    /// Section titles.
+    pub evidence: String,
+    /// The label's due date.
+    pub next_due: String,
+    /// The verdicts.
+    pub pass: String,
+    /// The verdicts.
+    pub fail: String,
+    /// The verdicts.
+    pub needs_review: String,
+    /// Before the evidence list's hash.
+    pub footer: String,
+}
+
+impl Default for Texts {
+    fn default() -> Self {
+        let s = str::to_owned;
+        Self {
+            title: s("Inspection sheet for ladders and steps"),
+            site_title: s("Site inspection"),
+            company: String::new(),
+            type_label: s("Type"),
+            place: s("Place in the map"),
+            date: s("Inspected on"),
+            inspector: s("Inspected by"),
+            robot: s("the robot"),
+            number: s("No."),
+            check: s("Check"),
+            in_order: s("in order"),
+            not_in_order: s("not in order"),
+            not_checked: s("not checked"),
+            remark: s("Remark"),
+            label: s("Label"),
+            result: s("Result"),
+            not_inspected: s("Not checked by the robot: check by hand"),
+            evidence: s("Evidence"),
+            next_due: s("Next inspection due"),
+            pass: s("PASS"),
+            fail: s("FAIL"),
+            needs_review: s("NEEDS REVIEW"),
+            footer: s("Written from the stored evidence. SHA-256 of the evidence list:"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtocolFile {
+    #[serde(default)]
+    de: Option<Texts>,
+    #[serde(default)]
+    en: Option<Texts>,
+}
+
+impl Texts {
+    /// The texts of `lang` from the profile's protocol file, if it names one.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read or parsed.
+    pub fn load(config: &ReviewConfig, lang: Lang) -> Result<Self, ReviewError> {
+        let Some(path) = &config.protocol else {
+            return Ok(Self::default());
+        };
+        let file: ProtocolFile = read_toml(path)?;
+        Ok(match lang {
+            Lang::De => file.de,
+            Lang::En => file.en,
+        }
+        .unwrap_or_default())
+    }
+
+    fn verdict(&self, v: Verdict) -> &str {
+        match v {
+            Verdict::Pass => &self.pass,
+            Verdict::Fail => &self.fail,
+            Verdict::NeedsReview => &self.needs_review,
+        }
+    }
+}
+
+/// Text made safe inside HTML.
+fn esc(text: &str) -> String {
+    text.chars()
+        .fold(String::with_capacity(text.len()), |mut out, c| {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&#39;"),
+                c => out.push(c),
+            }
+            out
+        })
+}
+
+/// The files the verdicts of `run` rest on, relative to it, sorted: each object's frames,
+/// sidecars, depth and index, and its findings, verdict and decisions.
+fn evidence_files(run: &Path, config: &ReviewConfig) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for id in config.objects(run) {
+        if let Some(folder) = config.index_path(run, &id).parent() {
+            files.extend(
+                std::fs::read_dir(folder)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file()),
+            );
+        }
+        for name in ["findings.json", "verdict.json", "decisions.json"] {
+            let path = run.join("review").join(&id).join(name);
+            if path.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    let mut relative: Vec<PathBuf> = files
+        .iter()
+        .filter_map(|p| p.strip_prefix(run).ok().map(Path::to_path_buf))
+        .collect();
+    relative.sort();
+    relative.dedup();
+    relative
+}
+
+/// `sha256  path` per file, as `sha256sum` writes it.
+fn hash_list(run: &Path, files: &[PathBuf]) -> String {
+    files.iter().fold(String::new(), |mut out, f| {
+        let digest =
+            std::fs::read(run.join(f)).map_or_else(|_| "missing".to_owned(), |b| sha256(&b));
+        let _ = writeln!(out, "{digest}  {}", f.display());
+        out
+    })
+}
+
+/// Writes `review/evidence.sha256` and returns its own hash.
+///
+/// # Errors
+///
+/// When it cannot be written.
+pub fn seal(run: &Path, config: &ReviewConfig) -> Result<String, ReviewError> {
+    let list = hash_list(run, &evidence_files(run, config));
+    let path = run.join("review").join("evidence.sha256");
+    write_atomic(&path, list.as_bytes()).map_err(|source| ReviewError::Read {
+        path: path.display().to_string(),
+        source,
+    })?;
+    Ok(sha256(list.as_bytes()))
+}
+
+/// The files that differ from `review/evidence.sha256`: changed, missing or added since it was
+/// written; empty when nothing changed.
+///
+/// # Errors
+///
+/// When there is no list to check against.
+pub fn verify(run: &Path, config: &ReviewConfig) -> Result<Vec<String>, ReviewError> {
+    let path = run.join("review").join("evidence.sha256");
+    let stored = super::read(&path)?;
+    let now = hash_list(run, &evidence_files(run, config));
+    let lines = |text: &str| -> BTreeMap<String, String> {
+        text.lines()
+            .filter_map(|l| l.split_once("  "))
+            .map(|(h, f)| (f.to_owned(), h.to_owned()))
+            .collect()
+    };
+    let (before, after) = (lines(&stored), lines(&now));
+    let mut changed: Vec<String> = before
+        .iter()
+        .filter(|(f, h)| after.get(*f) != Some(*h))
+        .map(|(f, _)| f.clone())
+        .chain(after.keys().filter(|f| !before.contains_key(*f)).cloned())
+        .collect();
+    changed.sort();
+    changed.dedup();
+    Ok(changed)
+}
+
+const STYLE: &str = "body{font-family:system-ui,sans-serif;margin:24px;color:#111}\
+h1{font-size:20px;margin:0 0 4px}table{border-collapse:collapse;width:100%;margin:8px 0}\
+td,th{border:1px solid #999;padding:4px 6px;font-size:12px;vertical-align:top}\
+th{background:#eee}.mark{text-align:center;font-weight:bold}.PASS{color:#137a4d}\
+.FAIL{color:#b3261e}.NEEDS_REVIEW{color:#a35f00}img{max-height:90px;margin:2px}\
+.head td{border:none;padding:2px 12px 2px 0}footer{margin-top:16px;font-size:11px;color:#555}\
+@media print{a{color:inherit;text-decoration:none}}";
+
+fn page(title: &str, body: &str, seal: &str, texts: &Texts, lang: Lang) -> String {
+    format!(
+        "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><title>{}</title>\
+         <style>{STYLE}</style></head><body>{body}<footer>{} {seal}</footer></body></html>\n",
+        lang.code(),
+        esc(title),
+        esc(&texts.footer)
+    )
+}
+
+fn class(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Pass => "PASS",
+        Verdict::Fail => "FAIL",
+        Verdict::NeedsReview => "NEEDS_REVIEW",
+    }
+}
+
+/// The head of a sheet (the object, its tag and type, where, when, by whom) and the label's
+/// due date from the register, if the register knows its code.
+fn head(
+    v: &VerdictFile,
+    index: Option<&ImageIndex>,
+    files: &ReviewFiles,
+    texts: &Texts,
+) -> (String, String) {
+    let o = &v.outcome;
+    // The register's entry for the first readable code: the site's own number and due date.
+    let entry = index
+        .into_iter()
+        .flat_map(|i| i.codes.iter())
+        .filter(|c| c.readable)
+        .find_map(|c| {
+            let key = super::register::code_key(&c.kind, c.id, &c.payload);
+            files
+                .register
+                .as_ref()?
+                .lookup(&key)
+                .map(|e| (key.clone(), e))
+        });
+    let tag = entry
+        .as_ref()
+        .map_or_else(String::new, |(key, e)| format!("{} ({key})", e.id));
+    let mut body = String::new();
+    let _ = write!(
+        body,
+        "<h1>{}</h1><p>{}</p><table class=\"head\"><tr><td><b>{}</b> {}</td><td><b>{}</b> {}</td>\
+         <td><b>{}</b> {}</td></tr><tr><td><b>{}</b> {}</td><td><b>{}</b> {}</td></tr></table>",
+        esc(&texts.title),
+        esc(&texts.company),
+        esc(&v.object),
+        esc(&tag),
+        esc(&texts.type_label),
+        esc(o.agreed_type.as_deref().unwrap_or("?")),
+        esc(&texts.place),
+        index.and_then(|i| i.pose).map_or_else(
+            || "?".to_owned(),
+            |[x, y, _, _]| format!("x {x:.2} m, y {y:.2} m")
+        ),
+        esc(&texts.date),
+        esc(&v.today),
+        esc(&texts.inspector),
+        esc(&o.decided_by.as_ref().map_or_else(
+            || texts.robot.clone(),
+            |by| format!("{}, {by}", texts.robot)
+        )),
+    );
+    let due = entry
+        .as_ref()
+        .and_then(|(_, e)| e.next_inspection.as_deref())
+        .map_or_else(String::new, |d| format!("{}: {d}", texts.next_due));
+    (body, due)
+}
+
+/// The checklist table, and the checks the robot does not do (to be done by hand).
+fn rows(
+    o: &super::rules::Outcome,
+    files: &ReviewFiles,
+    (texts, lang): (&Texts, Lang),
+    frames_at: &dyn Fn(&str) -> Option<String>,
+) -> (String, Vec<String>) {
+    let mut body = String::new();
+    let _ = write!(
+        body,
+        "<table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr>",
+        esc(&texts.number),
+        esc(&texts.check),
+        esc(&texts.in_order),
+        esc(&texts.not_in_order),
+        esc(&texts.not_checked),
+        esc(&texts.remark),
+        esc(&texts.evidence)
+    );
+    let by_item: BTreeMap<&str, &Criterion> =
+        o.criteria.iter().map(|c| (c.item.as_str(), c)).collect();
+    let mut by_hand = Vec::new();
+    for item in &files.checklist.items {
+        let Some(c) = by_item.get(item.id.as_str()) else {
+            continue;
+        };
+        let text = if lang == Lang::De { &item.de } else { &item.en };
+        if c.state == State::NotInspected {
+            by_hand.push(text.clone());
+            continue;
+        }
+        let mark = |on: bool| if on { "X" } else { "" };
+        let thumb =
+            c.evidence
+                .first()
+                .and_then(|id| frames_at(id))
+                .map_or_else(String::new, |src| {
+                    format!(
+                        "<img src=\"{}\" alt=\"{}\">",
+                        esc(&src),
+                        esc(&c.evidence[0])
+                    )
+                });
+        let _ = write!(
+            body,
+            "<tr><td>{}</td><td>{}</td><td class=\"mark\">{}</td><td class=\"mark\">{}</td>\
+             <td class=\"mark\">{}</td><td>{}</td><td>{thumb}</td></tr>",
+            esc(&item.reference),
+            esc(text),
+            mark(c.state == State::Ok || c.state == State::NotApplicable),
+            mark(c.state == State::Defect),
+            mark(c.state == State::Uncertain),
+            esc(&c.reason)
+        );
+    }
+    body.push_str("</table>");
+    (body, by_hand)
+}
+
+/// One object's sheet.
+fn sheet(
+    v: &VerdictFile,
+    index: Option<&ImageIndex>,
+    files: &ReviewFiles,
+    (texts, lang, seal): (&Texts, Lang, &str),
+    frames_at: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let o = &v.outcome;
+    let (mut body, due) = head(v, index, files, texts);
+    let (table, by_hand) = rows(o, files, (texts, lang), frames_at);
+    body.push_str(&table);
+    let _ = write!(
+        body,
+        "<h2>{}</h2><p>{}</p><p>{}</p><p>{}</p>",
+        esc(&texts.label),
+        esc(&o.label_present.reason),
+        esc(&o.label_in_date.reason),
+        esc(&due)
+    );
+    let _ = write!(
+        body,
+        "<h2>{}: <span class=\"{}\">{}</span></h2><ul>",
+        esc(&texts.result),
+        class(o.final_verdict),
+        esc(texts.verdict(o.final_verdict))
+    );
+    for line in o.reasons.iter().chain(o.unmet.iter().map(|u| &u.sentence)) {
+        let _ = write!(body, "<li>{}</li>", esc(line));
+    }
+    body.push_str("</ul>");
+    if !by_hand.is_empty() {
+        let _ = write!(body, "<h2>{}</h2><ul>", esc(&texts.not_inspected));
+        for text in &by_hand {
+            let _ = write!(body, "<li>{}</li>", esc(text));
+        }
+        body.push_str("</ul>");
+    }
+    if let Some(index) = index {
+        let _ = write!(body, "<h2>{}</h2><p>", esc(&texts.evidence));
+        for f in &index.frames {
+            if let Some(src) = frames_at(&f.id) {
+                let _ = write!(
+                    body,
+                    "<img src=\"{}\" title=\"{} {} {} {}\" alt=\"{}\">",
+                    esc(&src),
+                    esc(&f.id),
+                    f.side.name(),
+                    esc(&f.posture),
+                    esc(&f.camera),
+                    esc(&f.id)
+                );
+            }
+        }
+        body.push_str("</p>");
+    }
+    page(
+        &format!("{} {}", texts.title, v.object),
+        &body,
+        seal,
+        texts,
+        lang,
+    )
+}
+
+/// Writes the protocol of `run` in `lang` to `<run>/review/protocol-<lang>/` (`index.html` and a
+/// sheet per reviewed object), sealing the evidence first; returns the site page's path.
+///
+/// # Errors
+///
+/// When a file cannot be read or written.
+pub fn export(
+    run: &Path,
+    config: &ReviewConfig,
+    files: &ReviewFiles,
+    lang: Lang,
+) -> Result<PathBuf, ReviewError> {
+    let texts = Texts::load(config, lang)?;
+    let seal = seal(run, config)?;
+    let out = run.join("review").join(format!("protocol-{}", lang.code()));
+    std::fs::create_dir_all(&out).map_err(|source| ReviewError::Read {
+        path: out.display().to_string(),
+        source,
+    })?;
+    let write = |name: &str, text: &str| {
+        let path = out.join(name);
+        write_atomic(&path, text.as_bytes()).map_err(|source| ReviewError::Read {
+            path: path.display().to_string(),
+            source,
+        })
+    };
+    let site = Site::gather(run, |id| config.index_path(run, id));
+    let mut rows = String::new();
+    for o in &site.objects {
+        let text =
+            std::fs::read_to_string(run.join("review").join(&o.object).join("verdict.json")).ok();
+        let Some(v) = text.and_then(|t| serde_json::from_str::<VerdictFile>(&t).ok()) else {
+            continue;
+        };
+        let index = ImageIndex::load(&config.index_path(run, &o.object)).ok();
+        let folder = config.index_path(run, &o.object);
+        let frames_at = |id: &str| -> Option<String> {
+            let frame = index.as_ref()?.frame(id)?;
+            let file = folder.parent()?.join(&frame.file);
+            // The sheets sit two folders below the run.
+            Some(format!("../../{}", file.strip_prefix(run).ok()?.display()))
+        };
+        write(
+            &format!("{}.html", o.object),
+            &sheet(&v, index.as_ref(), files, (&texts, lang, &seal), &frames_at),
+        )?;
+        let why = o
+            .reasons
+            .first()
+            .or_else(|| o.unmet.first())
+            .cloned()
+            .unwrap_or_default();
+        let _ = write!(
+            rows,
+            "<tr><td><a href=\"{0}.html\">{0}</a></td><td class=\"{1}\">{2}</td><td>{3}</td></tr>",
+            esc(&o.object),
+            class(o.final_verdict),
+            esc(texts.verdict(o.final_verdict)),
+            esc(&why)
+        );
+    }
+    let body = format!(
+        "<h1>{}</h1><p>{}</p><table><tr><th></th><th>{}</th><th>{}</th></tr>{rows}</table>",
+        esc(&texts.site_title),
+        esc(&texts.company),
+        esc(&texts.result),
+        esc(&texts.remark)
+    );
+    write(
+        "index.html",
+        &page(&texts.site_title, &body, &seal, &texts, lang),
+    )?;
+    Ok(out.join("index.html"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_is_escaped_and_a_changed_byte_fails_the_check() {
+        assert_eq!(
+            esc("<a href=\"x\">&'"),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+        );
+        let run = std::env::temp_dir().join(format!("review-protocol-{}", std::process::id()));
+        let folder = run.join("evidence/L1");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(run.join("review/L1")).unwrap();
+        std::fs::write(folder.join("001.jpg"), b"frame").unwrap();
+        std::fs::write(folder.join("index.json"), b"{}").unwrap();
+        std::fs::write(run.join("review/L1/verdict.json"), b"{}").unwrap();
+        let config: ReviewConfig =
+            toml::from_str("runs = \"/r\"\nchecklist = \"c\"\nrules = \"r\"\nprompts = \"p\"")
+                .unwrap();
+        let first = seal(&run, &config).unwrap();
+        assert!(verify(&run, &config).unwrap().is_empty());
+        std::fs::write(folder.join("001.jpg"), b"Frame").unwrap();
+        assert_eq!(verify(&run, &config).unwrap(), ["evidence/L1/001.jpg"]);
+        std::fs::write(folder.join("002.jpg"), b"new").unwrap();
+        assert_eq!(
+            verify(&run, &config).unwrap(),
+            ["evidence/L1/001.jpg", "evidence/L1/002.jpg"]
+        );
+        assert_ne!(seal(&run, &config).unwrap(), first);
+        std::fs::remove_dir_all(run).unwrap();
+    }
+}

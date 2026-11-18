@@ -7,7 +7,9 @@
 pub mod ask;
 pub mod checklist;
 pub mod index;
+pub mod live;
 pub mod passes;
+pub mod protocol;
 pub mod register;
 pub mod rules;
 pub mod select;
@@ -114,6 +116,23 @@ impl ReviewConfig {
     pub fn index_path(&self, run: &Path, object: &str) -> PathBuf {
         run.join(self.index.replace("{object}", object))
     }
+
+    /// The objects of `run` that have an image index, by id (`L2` before `L10`).
+    #[must_use]
+    pub fn objects(&self, run: &Path) -> Vec<String> {
+        let Some((before, _)) = self.index.split_once("{object}") else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = std::fs::read_dir(run.join(before))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .filter(|id| safe_id(id) && self.index_path(run, id).exists())
+            .collect();
+        ids.sort_by_key(|id| (id.len(), id.clone()));
+        ids
+    }
 }
 
 /// A review file that cannot be used.
@@ -144,6 +163,141 @@ pub enum ReviewError {
         /// The rule broken.
         message: String,
     },
+}
+
+/// What a review reads besides the images: the profile's review files, read once.
+#[derive(Debug)]
+pub struct ReviewFiles {
+    /// The checklist.
+    pub checklist: checklist::Checklist,
+    /// The verdict rules.
+    pub rules: rules::RulesConfig,
+    /// The prompt files.
+    pub prompts: ask::Prompts,
+    /// The register, if the profile names one.
+    pub register: Option<register::Register>,
+    /// The checklist's, the rules' and the system prompt's hashes, for each verdict file.
+    pub hashes: Vec<(String, String)>,
+}
+
+impl ReviewFiles {
+    /// Reads the files a resolved `config` names.
+    ///
+    /// # Errors
+    ///
+    /// [`ReviewError`] for a file that is missing or does not parse.
+    pub fn load(config: &ReviewConfig) -> Result<Self, ReviewError> {
+        let hashes = [
+            &config.checklist,
+            &config.rules,
+            &config.prompts.join("system.md"),
+        ]
+        .into_iter()
+        .map(|p| Ok((p.display().to_string(), store::sha256(read(p)?.as_bytes()))))
+        .collect::<Result<_, ReviewError>>()?;
+        Ok(Self {
+            checklist: checklist::Checklist::load(&config.checklist)?,
+            rules: read_toml(&config.rules)?,
+            prompts: ask::Prompts::load(&config.prompts)?,
+            register: config
+                .register
+                .as_deref()
+                .map(register::Register::load)
+                .transpose()?,
+            hashes,
+        })
+    }
+
+    /// Applies the rules again to `object`'s stored findings with its decisions as they are now,
+    /// on `today` (the review's own date when none), and rewrites its `verdict.json`, keeping the
+    /// review's calls, cost and time.
+    ///
+    /// # Errors
+    ///
+    /// When the object has no image index or no findings, or its verdict cannot be written.
+    pub fn reevaluate(
+        &self,
+        config: &ReviewConfig,
+        run: &Path,
+        object: &str,
+        today: Option<&str>,
+    ) -> Result<store::VerdictFile, ReviewError> {
+        let path = config.index_path(run, object);
+        let index = index::ImageIndex::load(&path)?;
+        let dir = store::ObjectDir::create(run, object)?;
+        let found = dir.read_findings().ok_or_else(|| ReviewError::Invalid {
+            path: dir.path().join("findings.json").display().to_string(),
+            message: "no findings yet: review the object first".to_owned(),
+        })?;
+        let old: Option<store::VerdictFile> = read(&dir.path().join("verdict.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok());
+        let today = today
+            .map(str::to_owned)
+            .or_else(|| old.as_ref().map(|v| v.today.clone()))
+            .unwrap_or_else(self::today);
+        let decisions = dir.decisions();
+        let outcome = rules::evaluate(&rules::Inputs {
+            checklist: &self.checklist,
+            rules: &self.rules,
+            flags: &index.flags,
+            type_hint: &index.type_hint,
+            types: &found.types,
+            findings: &found.findings,
+            codes: &index.codes,
+            register: self.register.as_ref(),
+            decisions: &decisions,
+            today: &today,
+            complete: !found
+                .findings
+                .iter()
+                .any(|f| f.status == rules::Status::NoAnswer),
+        });
+        let verdict = store::VerdictFile {
+            object: object.to_owned(),
+            outcome,
+            calls: old.as_ref().map_or(0, |v| v.calls),
+            usd: old.as_ref().map_or(0.0, |v| v.usd),
+            seconds: old.as_ref().map_or(0.0, |v| v.seconds),
+            today,
+            hashes: self.hashes.clone(),
+        };
+        dir.verdict(&verdict)?;
+        Ok(verdict)
+    }
+
+    /// A reviewer over these files, asking `asker` (or only the call logs, with `replay`), the
+    /// rules applied on `today`.
+    #[must_use]
+    pub fn reviewer<'a>(
+        &'a self,
+        config: &'a ReviewConfig,
+        asker: &'a dyn passes::Asker,
+        today: String,
+        replay: bool,
+    ) -> passes::Reviewer<'a> {
+        passes::Reviewer {
+            config,
+            checklist: &self.checklist,
+            rules: &self.rules,
+            prompts: &self.prompts,
+            register: self.register.as_ref(),
+            asker,
+            today,
+            replay,
+            hashes: self.hashes.clone(),
+            stop: None,
+        }
+    }
+}
+
+/// Whether an object's or a run's id is safe as a folder name: letters, digits, `_` and `-`.
+#[must_use]
+pub fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// Reads a file as text.

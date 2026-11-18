@@ -998,6 +998,12 @@ impl Profile {
         Ok(())
     }
 
+    /// The folder the profile was read from.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// A path from the profile, resolved against its directory; `~/` means home.
     #[must_use]
     pub fn resolve(&self, path: &Path) -> PathBuf {

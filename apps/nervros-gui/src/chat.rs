@@ -451,7 +451,8 @@ impl Chat {
             Event::Plot { .. }
             | Event::Drawn { .. }
             | Event::Incident { .. }
-            | Event::Open { .. } => {}
+            | Event::Open { .. }
+            | Event::Review { .. } => {}
             Event::ModelCall {
                 input_tokens,
                 cached_tokens,
