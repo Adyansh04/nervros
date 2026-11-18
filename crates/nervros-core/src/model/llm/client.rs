@@ -243,34 +243,47 @@ impl Llm {
         // Gemini segments from the prompt before the image; given the image first, Flash-Lite
         // answered with boxes where the outlines belong.
         let message = user_message(ask.prompt, &ask.images, ask.role == Role::Segment);
-        match first_answer(self, models, ask.preamble, &message, |_| true).await {
+        match first_answer(self, models, ask.preamble, ask.schema, &message, |_| true).await {
             // A count the provider leaves out is zero tokens to the report.
-            Ok((model, response)) => Ok(Answer {
-                text: response.output(),
-                model,
-                input_tokens: response.usage.input_tokens.unwrap_or(0),
-                output_tokens: response.usage.output_tokens.unwrap_or(0),
-            }),
+            Ok((model, response)) => {
+                let cost = CallCost::of(&response.usage);
+                Ok(Answer {
+                    text: response.output(),
+                    model,
+                    input_tokens: cost.input_tokens,
+                    output_tokens: cost.output_tokens,
+                    cached_tokens: cost.cached_tokens,
+                    cache_write_tokens: cost.cache_write_tokens,
+                })
+            }
             Err(failed) => Err(LlmError::NoModel { skipped, failed }),
         }
     }
 }
 
 /// The first answer to `message` that `accept` takes, from `models` in turn, each built with
-/// `preamble`. Each call is checked and counted before it is made, as a turn's are: a call cut
-/// short by a timeout was still made, and the next model's limits are read anew. A failed model is
-/// set back; each failure comes back as the model and why.
+/// `preamble` (and `schema`, the reply's JSON schema, where given). Each call is checked and
+/// counted before it is made, as a turn's are: a call cut short by a timeout was still made, and
+/// the next model's limits are read anew. A failed model is set back; each failure comes back as
+/// the model and why.
 pub(super) async fn first_answer(
     source: &dyn AgentSource,
     models: Vec<String>,
     preamble: &str,
+    schema: Option<&schemars::Schema>,
     message: &Message,
     accept: impl Fn(&PromptResponse) -> bool,
 ) -> Result<(String, PromptResponse), Vec<(String, String)>> {
     let mut failed = Vec::new();
     for model in models {
         let agent = match source.builder(&model) {
-            Ok(builder) => builder.preamble(preamble).build(),
+            Ok(builder) => {
+                let builder = builder.preamble(preamble);
+                match schema {
+                    Some(schema) => builder.output_schema_raw(schema.clone()).build(),
+                    None => builder.build(),
+                }
+            }
             Err(e) => {
                 failed.push((model, e.to_string()));
                 continue;

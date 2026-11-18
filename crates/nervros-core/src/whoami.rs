@@ -190,6 +190,7 @@ pub async fn draft(llm: &Llm, profile: &Profile, facts: &Value) -> Result<String
             preamble: PREAMBLE,
             prompt: &prompt,
             images: Vec::new(),
+            schema: None,
         })
         .await?;
     Ok(answer.text)

@@ -161,6 +161,7 @@ async fn a_provider_without_its_key_is_passed_over_with_the_reason() {
             preamble: "",
             prompt: "the floor",
             images: Vec::new(),
+            schema: None,
         })
         .await
         .unwrap_err()

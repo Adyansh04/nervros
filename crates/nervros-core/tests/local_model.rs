@@ -52,6 +52,7 @@ async fn describes_an_image() {
             preamble: "Answer in one word.",
             prompt: "What colour fills this image?",
             images: vec![Shot::bare(image)],
+            schema: None,
         })
         .await
         .unwrap();

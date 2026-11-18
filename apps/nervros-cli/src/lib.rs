@@ -546,6 +546,7 @@ async fn ask(profile: &Path, prompt: &str, role: Role, images: Vec<PathBuf>) -> 
             preamble: "You are NervROS, a robot's assistant. Be brief.",
             prompt,
             images,
+            schema: None,
         })
         .await?;
     println!("{}", answer.text);
