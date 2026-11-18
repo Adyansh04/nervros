@@ -296,10 +296,10 @@ pub(super) fn load_model(
     use rerun::external::re_importer::UrdfTree;
     use rerun::external::urdf_rs::{self, JointType};
     let text = std::fs::read_to_string(urdf).map_err(|e| e.to_string())?;
-    let robot =
+    let description =
         urdf_rs::read_from_string(&first_material_per_visual(&text)).map_err(|e| e.to_string())?;
     let tree = UrdfTree::new(
-        robot,
+        description,
         urdf.parent().map(Path::to_path_buf),
         Some(MODEL_PATH.into()),
     )
