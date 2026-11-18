@@ -195,9 +195,12 @@ impl Router {
         let chain = self.config.roles.chain(role);
         // Outlining is a skill few models have, and a second opinion or advice from the model that
         // planned is neither: these roles ask only the models listed for them, as does a routine
-        // role pinned to one model.
-        let opt_in = matches!(role, Role::Segment | Role::PlanCheck | Role::Plan)
-            || (role == Role::Routine && self.config.roles.routine_only);
+        // role pinned to one model. A review's answer can pass an object, so no model it does not
+        // name answers for it.
+        let opt_in = matches!(
+            role,
+            Role::Segment | Role::PlanCheck | Role::Plan | Role::Review | Role::ReviewConfirm
+        ) || (role == Role::Routine && self.config.roles.routine_only);
         let local_tail = self
             .config
             .models
