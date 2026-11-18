@@ -143,6 +143,54 @@ pub(super) fn draw_detections(rec: &RecordingStream, path: &str, msg: &Value) {
             .with_labels(found.iter().map(|d| d.label.clone()))
             .with_colors(found.iter().map(|d| object_colour(&d.label, 255))),
     );
+    // Each mask's outline in its label's colour; an empty set clears the last one.
+    let (points, colours): (Vec<[f32; 2]>, Vec<rerun::Color>) = found
+        .iter()
+        .filter_map(|d| Some((d.mask.as_deref()?, d)))
+        .flat_map(|(mask, d)| {
+            let colour = object_colour(&d.label, 255);
+            outline(mask, d.bbox).into_iter().map(move |p| (p, colour))
+        })
+        .unzip();
+    put(
+        rec,
+        &format!("{path}/outline"),
+        &rerun::Points2D::new(points)
+            .with_colors(colours)
+            .with_radii([0.75]),
+    );
+}
+
+/// The pixels of a mask (row-major over its box) that touch the outside, as image points.
+#[expect(clippy::cast_precision_loss, reason = "pixel coordinates")]
+fn outline(mask: &[u8], (x0, y0, w, h): (u32, u32, u32, u32)) -> Vec<[f32; 2]> {
+    let (Ok(w), Ok(h)) = (usize::try_from(w), usize::try_from(h)) else {
+        return Vec::new();
+    };
+    if mask.len() != w * h {
+        return Vec::new();
+    }
+    let on = |r: usize, c: usize| mask[r * w + c] != 0;
+    let mut points = Vec::new();
+    for r in 0..h {
+        for c in 0..w {
+            if !on(r, c) {
+                continue;
+            }
+            let edge = r == 0
+                || c == 0
+                || r + 1 == h
+                || c + 1 == w
+                || !on(r - 1, c)
+                || !on(r + 1, c)
+                || !on(r, c - 1)
+                || !on(r, c + 1);
+            if edge {
+                points.push([x0 as f32 + c as f32, y0 as f32 + r as f32]);
+            }
+        }
+    }
+    points
 }
 
 pub(super) fn moved(a: &Transform, b: &Transform) -> bool {
@@ -690,6 +738,17 @@ pub(super) fn plot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mask_outline_is_its_edge_pixels_only() {
+        // A 4 x 3 box, the right column outside the mask: 3 x 3 inside, its middle not an edge.
+        let mask = [1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0];
+        let points = outline(&mask, (10, 20, 4, 3));
+        assert_eq!(points.len(), 8);
+        assert!(!points.contains(&[11.0, 21.0]));
+        assert!(points.contains(&[10.0, 20.0]) && points.contains(&[12.0, 22.0]));
+        assert!(outline(&[1, 1], (0, 0, 3, 3)).is_empty());
+    }
 
     #[test]
     fn keeps_the_first_material_of_each_visual() {
