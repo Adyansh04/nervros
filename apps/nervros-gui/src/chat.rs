@@ -21,6 +21,7 @@ mod approval;
 mod job;
 mod plan;
 mod report;
+pub(crate) mod review;
 #[cfg(test)]
 pub(crate) mod tests;
 mod tree;
@@ -66,6 +67,8 @@ pub enum Action {
     Pause(bool),
     /// Stop a job, by its id.
     StopJob(String),
+    /// Open an object's review page, by its id.
+    OpenReview(String),
 }
 
 /// One tool call, from its start to its end.
@@ -170,6 +173,8 @@ pub enum Item {
     Plan(PlanCard),
     /// A program or a search the operator approved once.
     Job(job::JobCard),
+    /// An object's review.
+    Review(review::ReviewCard),
     /// A request the last session ended waiting on, and whether it was taken up or put aside.
     Unanswered(Unanswered, Cell<bool>),
 }
@@ -451,8 +456,8 @@ impl Chat {
             Event::Plot { .. }
             | Event::Drawn { .. }
             | Event::Incident { .. }
-            | Event::Open { .. }
-            | Event::Review { .. } => {}
+            | Event::Open { .. } => {}
+            Event::Review { event } => self.apply_review(event),
             Event::ModelCall {
                 input_tokens,
                 cached_tokens,
@@ -470,6 +475,29 @@ impl Chat {
             | Event::Restored { .. }
             | Event::Compacted { .. }
             | Event::ReplyDelta { .. } => self.apply_conversation(event),
+        }
+    }
+
+    /// A review's events: its card opens when it starts and grows with each call.
+    fn apply_review(&mut self, event: &nervros_core::review::store::ReviewEvent) {
+        use nervros_core::review::store::ReviewEvent;
+        let object = match event {
+            ReviewEvent::Started { object, run } => {
+                self.items
+                    .push(Item::Review(review::ReviewCard::new(object, run)));
+                return;
+            }
+            ReviewEvent::Step { object, .. }
+            | ReviewEvent::Zoom { object, .. }
+            | ReviewEvent::Verdict { object, .. }
+            | ReviewEvent::Finished { object, .. } => object,
+        };
+        let card = self.items.iter_mut().rev().find_map(|i| match i {
+            Item::Review(card) if &card.object == object && !card.done() => Some(card),
+            _ => None,
+        });
+        if let Some(card) = card {
+            card.apply(event);
         }
     }
 
@@ -933,6 +961,7 @@ impl Chat {
                         Item::Report(text) => report(ui, text),
                         Item::Plan(p) => plan_card(ui, p, self.can_pause, actions),
                         Item::Job(card) => job::job_card(ui, card, actions),
+                        Item::Review(card) => review::review_card(ui, card, actions),
                         Item::Unanswered(u, done) => unanswered_card(ui, u, done, actions),
                     }
                 })

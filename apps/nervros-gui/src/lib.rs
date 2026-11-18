@@ -9,6 +9,7 @@ mod incidents;
 mod palette;
 mod plan_edit;
 mod programs;
+mod review;
 mod robot;
 mod sessions;
 mod taught;

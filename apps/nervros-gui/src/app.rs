@@ -125,12 +125,13 @@ pub(crate) enum Tab {
     Events,
     Agent,
     Doctor,
+    Review,
 }
 
 impl Tab {
     /// In the order the tab bar shows them: what runs now first, the robot's world next, the
     /// records and the agent's own state last.
-    const ALL: [(Self, &'static str); 10] = [
+    const ALL: [(Self, &'static str); 11] = [
         (Self::Mission, "Mission"),
         (Self::Tree, "Tree"),
         (Self::Approvals, "Approvals"),
@@ -141,6 +142,7 @@ impl Tab {
         (Self::Events, "Events"),
         (Self::Agent, "Agent"),
         (Self::Doctor, "Doctor"),
+        (Self::Review, "Review"),
     ];
 }
 
@@ -335,6 +337,8 @@ pub struct Gui {
     attachments: crate::attach::Attachments,
     /// The proposed fixes as the window keeps them: the one being accepted, and records since.
     fixes: agent_tab::Fixes,
+    /// The review's tab and pages, when the profile has `[review]`.
+    review: Option<crate::review::ReviewView>,
 }
 
 impl Gui {
@@ -409,6 +413,7 @@ impl Gui {
         let recheck = watch(&agent, &live, &cc.egui_ctx);
         let chat = opening_chat(&agent);
         let agent_snapshots = Arc::clone(&agent.snapshots);
+        let review = crate::review::ReviewView::new(&agent.profile);
         Ok(Self {
             viewer,
             agent,
@@ -445,6 +450,7 @@ impl Gui {
             records: crate::history::History::default(),
             attachments: crate::attach::Attachments::new(Arc::clone(&agent_snapshots)),
             fixes: agent_tab::Fixes::default(),
+            review,
         })
     }
 
@@ -540,6 +546,14 @@ impl Gui {
             match self.events.try_recv() {
                 Ok(e) => {
                     self.chat.apply(&e);
+                    if let (Event::Review { event }, Some(review)) = (&e, &mut self.review)
+                        && matches!(
+                            **event,
+                            nervros_core::review::store::ReviewEvent::Finished { .. }
+                        )
+                    {
+                        review.refresh(true);
+                    }
                     if let Event::Open { approvals, turn } = &e {
                         self.chat.reopen(approvals, *turn);
                         if !self.agent.missions.as_ref().is_some_and(|m| m.busy()) {
@@ -791,6 +805,11 @@ impl Gui {
                 Action::StopJob(id) => {
                     self.agent.jobs.stop(&id);
                 }
+                Action::OpenReview(id) => {
+                    if let Some(review) = &mut self.review {
+                        review.open(&id);
+                    }
+                }
             }
         }
     }
@@ -945,12 +964,24 @@ impl eframe::App for Gui {
                     self.dock(ui);
                 });
         }
-        match (&mut self.editor, self.editing) {
-            (Some(editor), true) => {
+        // An object's review page takes the 3D view's place, as the world editor does.
+        let reviewing = self
+            .review
+            .as_ref()
+            .is_some_and(crate::review::ReviewView::is_open);
+        let mut actions = Vec::new();
+        match (&mut self.editor, self.editing, &mut self.review) {
+            (_, _, Some(review)) if reviewing => {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    review.page(ui, &mut actions);
+                });
+            }
+            (Some(editor), true, _) => {
                 egui::CentralPanel::no_frame().show(ui, |ui| editor.canvas(ui));
             }
             _ => self.viewer.ui(ui, frame),
         }
+        self.act(ui.ctx(), actions);
         let (editor, viewing) = (self.editor.is_some(), self.viewing.is_some());
         let (running, paused) = (self.mission_running(), self.mission_paused());
         let can_pause = self.chat.can_pause;
