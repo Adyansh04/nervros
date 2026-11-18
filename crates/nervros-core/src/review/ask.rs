@@ -315,6 +315,9 @@ pub fn validate(
                 a.item
             ));
         }
+        if !described(a) {
+            return Err(format!("`{}`: say what the photos show of it", a.item));
+        }
     }
     if let Some(missing) = asked.iter().find(|i| !seen.contains(*i)) {
         return Err(format!("`{missing}` is not answered"));
@@ -338,6 +341,12 @@ pub fn validate(
     Ok(())
 }
 
+/// Whether an answer says what the photos show before its status: a seen part takes a few
+/// words (an "ok" over "x" is no observation); "cannot see" needs none.
+fn described(a: &ItemAnswer) -> bool {
+    a.status == Said::CannotSee || a.observation.split_whitespace().count() >= 3
+}
+
 /// The usable part of a reply that failed [`validate`]: the answers to items asked, once each,
 /// citing only images sent and consistent in themselves; regions and closer looks inside the
 /// images; an unknown type for one not listed. Items left out count as unanswered, so keeping
@@ -354,6 +363,7 @@ pub fn salvage(
     let mut seen = BTreeSet::new();
     reply.items.retain(|a| {
         items.contains(&a.item.as_str())
+            && described(a)
             && a.images.iter().all(|l| known(l))
             && (a.status == Said::Defect) != (a.defect_kind == DefectKind::None)
             && seen.insert(a.item.clone())
@@ -383,7 +393,7 @@ mod tests {
     const GOOD: &str = r#"Here you are:
 ```json
 {"images": [{"image": "A", "usable": true, "shows": "the front, feet"}],
- "items": [{"item": "feet", "observation": "four caps", "status": "ok", "defect_kind": "none",
+ "items": [{"item": "feet", "observation": "four caps fitted", "status": "ok", "defect_kind": "none",
             "confidence": "high", "images": ["A"], "region": null}],
  "look_closer": [], "kind": "step"}
 ```"#;
@@ -424,13 +434,21 @@ mod tests {
         assert!(validate(&reply, &["feet", "rungs"], &letters, Some(&["step"])).is_err());
         let kept = salvage(reply.clone(), &["feet", "rungs"], &letters, Some(&["step"])).unwrap();
         assert_eq!(kept.items.len(), 1, "the extra and the second answer go");
-        assert_eq!(kept.items[0].observation, "four caps");
+        assert_eq!(kept.items[0].observation, "four caps fitted");
         assert!(kept.look_closer.is_empty());
         assert_eq!(kept.kind, "unknown");
         assert!(
             salvage(reply, &["rungs"], &letters, None).is_none(),
             "nothing asked is left"
         );
+        let mut bare = parse(GOOD).unwrap();
+        "x".clone_into(&mut bare.items[0].observation);
+        assert!(
+            validate(&bare, &["feet"], &letters, None)
+                .unwrap_err()
+                .contains("say what")
+        );
+        assert!(salvage(bare, &["feet"], &letters, None).is_none());
     }
 
     #[test]

@@ -784,7 +784,7 @@ mod tests {
                 .filter_map(|l| l.strip_prefix("- "))
                 .filter_map(|l| l.split(':').next())
                 .filter(|id| *id != "kind")
-                .map(|id| format!(r#"{{"item":"{id}","observation":"fine","status":"ok","defect_kind":"none","confidence":"high","images":[{cited}],"region":null}}"#))
+                .map(|id| format!(r#"{{"item":"{id}","observation":"looks fine here","status":"ok","defect_kind":"none","confidence":"high","images":[{cited}],"region":null}}"#))
                 .collect();
             Ok(Answer {
                 text: format!(
