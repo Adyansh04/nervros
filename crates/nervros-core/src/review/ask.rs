@@ -139,8 +139,48 @@ pub struct Reply {
 /// The reply's JSON schema, sent with every call where the provider enforces one.
 #[must_use]
 pub fn schema() -> schemars::Schema {
-    schemars::schema_for!(Reply)
+    let mut value = schemars::schema_for!(Reply).to_value();
+    unconstrained(&mut value);
+    schemars::Schema::try_from(value).unwrap_or_default()
 }
+
+/// Drops the numeric, length and format constraints from a schema: Anthropic refuses array
+/// lengths other than 0 or 1 and numeric bounds, and [`validate`] checks them anyway.
+fn unconstrained(schema: &mut serde_json::Value) {
+    match schema {
+        serde_json::Value::Object(map) => {
+            for key in ["minItems", "maxItems", "minimum", "maximum", "format"] {
+                map.remove(key);
+            }
+            for (key, child) in map.iter_mut() {
+                // A map of property names to schemas: its keys are names, not constraints.
+                match (key.as_str(), child) {
+                    ("properties" | "$defs" | "definitions", serde_json::Value::Object(named)) => {
+                        named.values_mut().for_each(unconstrained);
+                    }
+                    (_, child) => unconstrained(child),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(unconstrained),
+        _ => {}
+    }
+}
+
+/// The reply's shape in words, after the profile's system prompt: a provider that does not
+/// enforce the schema still gets the format.
+const REPLY_SHAPE: &str = r#"
+
+Reply with one JSON object and nothing else, in this shape:
+{"images": [{"image": "A", "usable": true, "shows": "one line"}],
+ "items": [{"item": "<check id>", "observation": "what the photos show of it",
+            "status": "ok | defect | cannot_see | not_applicable",
+            "defect_kind": "none | missing | bent | cracked | broken | loose | worn | corroded | contaminated | other",
+            "confidence": "low | medium | high", "images": ["A"],
+            "region": null or {"image": "A", "box": [x0, y0, x1, y1]}}],
+ "look_closer": [] or [{"image": "A", "box": [x0, y0, x1, y1], "why": "a few words"}],
+ "kind": "<type id>, unknown, or empty when not asked"}
+"images" has one entry per photo, "items" one per check."#;
 
 /// The profile's prompt files.
 #[derive(Debug, Clone)]
@@ -162,12 +202,14 @@ impl Prompts {
         })
     }
 
-    /// The system prompt for a call asking about `items` (rendered by [`items_text`]).
+    /// The system prompt for a call asking about `items` (rendered by [`items_text`]), with the
+    /// reply's shape after it.
     #[must_use]
     pub fn preamble(&self, noun: &str, items: &str) -> String {
         self.system
             .replace("{noun}", noun)
             .replace("{items}", items)
+            + REPLY_SHAPE
     }
 
     /// The text after the images.
@@ -296,6 +338,43 @@ pub fn validate(
     Ok(())
 }
 
+/// The usable part of a reply that failed [`validate`]: the answers to items asked, once each,
+/// citing only images sent and consistent in themselves; regions and closer looks inside the
+/// images; an unknown type for one not listed. Items left out count as unanswered, so keeping
+/// the rest can only add evidence, never a pass. None when no answer is left.
+#[must_use]
+pub fn salvage(
+    mut reply: Reply,
+    items: &[&str],
+    letters: &[String],
+    kinds: Option<&[&str]>,
+) -> Option<Reply> {
+    let known = |l: &str| letters.iter().any(|s| s == l);
+    let in_range = |b: &Box1000| b.iter().all(|v| *v <= 1000) && b[0] < b[2] && b[1] < b[3];
+    let mut seen = BTreeSet::new();
+    reply.items.retain(|a| {
+        items.contains(&a.item.as_str())
+            && a.images.iter().all(|l| known(l))
+            && (a.status == Said::Defect) != (a.defect_kind == DefectKind::None)
+            && seen.insert(a.item.clone())
+    });
+    for a in &mut reply.items {
+        if a.region
+            .as_ref()
+            .is_some_and(|r| !known(&r.image) || !in_range(&r.bbox))
+        {
+            a.region = None;
+        }
+    }
+    reply
+        .look_closer
+        .retain(|l| known(&l.image) && in_range(&l.bbox));
+    if kinds.is_some_and(|k| reply.kind != "unknown" && !k.contains(&reply.kind.as_str())) {
+        "unknown".clone_into(&mut reply.kind);
+    }
+    (!reply.items.is_empty()).then_some(reply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::checklist::tests::small;
@@ -328,6 +407,33 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reply_keeps_only_its_sound_answers() {
+        let mut reply = parse(GOOD).unwrap();
+        let letters = vec!["A".to_owned()];
+        let mut extra = reply.items[0].clone();
+        "x".clone_into(&mut extra.item);
+        let mut twice = reply.items[0].clone();
+        "twice".clone_into(&mut twice.observation);
+        reply.items.extend([extra, twice]);
+        reply.look_closer.push(LookCloser {
+            image: "B".to_owned(),
+            bbox: [0, 0, 10, 10],
+            why: "not sent".to_owned(),
+        });
+        "ladder".clone_into(&mut reply.kind);
+        assert!(validate(&reply, &["feet", "rungs"], &letters, Some(&["step"])).is_err());
+        let kept = salvage(reply.clone(), &["feet", "rungs"], &letters, Some(&["step"])).unwrap();
+        assert_eq!(kept.items.len(), 1, "the extra and the second answer go");
+        assert_eq!(kept.items[0].observation, "four caps");
+        assert!(kept.look_closer.is_empty());
+        assert_eq!(kept.kind, "unknown");
+        assert!(
+            salvage(reply, &["rungs"], &letters, None).is_none(),
+            "nothing asked is left"
+        );
+    }
+
+    #[test]
     fn a_defect_needs_its_kind_and_boxes_stay_in_range() {
         let mut reply = parse(GOOD).unwrap();
         reply.items[0].status = Said::Defect;
@@ -357,6 +463,7 @@ mod tests {
         let schema = serde_json::to_string(&schema()).unwrap();
         for field in ["look_closer", "defect_kind", "cannot_see", "observation"] {
             assert!(schema.contains(field), "{field}");
+            assert!(!schema.contains("minItems") && !schema.contains("\"minimum\""));
         }
     }
 }

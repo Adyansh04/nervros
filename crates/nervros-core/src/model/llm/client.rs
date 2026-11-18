@@ -119,15 +119,41 @@ impl Llm {
         &self.router
     }
 
-    /// A rig agent builder for one model, before tools, preamble or hooks are added.
+    /// A rig agent builder for one model, before tools, preamble or hooks are added; with
+    /// `schema`, its reply is bound to that JSON schema.
     ///
     /// # Errors
     ///
     /// Unknown ids, a missing base URL, the free-only rule, or a rig client error.
-    pub fn agent_builder(&self, model: &ModelConfig) -> Result<AgentBuilder, LlmError> {
+    pub fn agent_builder(
+        &self,
+        model: &ModelConfig,
+        schema: Option<&schemars::Schema>,
+    ) -> Result<AgentBuilder, LlmError> {
         let mut builder = self.bare_builder(model)?;
-        if let Some(params) = &model.params {
-            builder = builder.additional_params(params.clone());
+        let mut params = model.params.clone();
+        if let Some(schema) = schema {
+            builder = builder.output_schema_raw(schema.clone());
+            // rig maps the schema on Gemini's generateContent wire only; the Interactions wire
+            // takes it as a response format.
+            let interactions = self
+                .router
+                .config()
+                .provider_of(model)
+                .is_some_and(|p| p.kind == ProviderKind::GeminiInteractions);
+            if interactions {
+                let mut map = params
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                map.insert("response_mime_type".to_owned(), "application/json".into());
+                map.insert("response_format".to_owned(), schema.clone().to_value());
+                params = Some(serde_json::Value::Object(map));
+            }
+        }
+        if let Some(params) = params {
+            builder = builder.additional_params(params);
         }
         if let Some(max) = model.max_tokens {
             builder = builder.max_tokens(max);
@@ -276,14 +302,12 @@ pub(super) async fn first_answer(
 ) -> Result<(String, PromptResponse), Vec<(String, String)>> {
     let mut failed = Vec::new();
     for model in models {
-        let agent = match source.builder(&model) {
-            Ok(builder) => {
-                let builder = builder.preamble(preamble);
-                match schema {
-                    Some(schema) => builder.output_schema_raw(schema.clone()).build(),
-                    None => builder.build(),
-                }
-            }
+        let built = match schema {
+            Some(schema) => source.schema_builder(&model, schema),
+            None => source.builder(&model),
+        };
+        let agent = match built {
+            Ok(builder) => builder.preamble(preamble).build(),
             Err(e) => {
                 failed.push((model, e.to_string()));
                 continue;
