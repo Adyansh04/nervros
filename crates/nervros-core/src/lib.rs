@@ -16,6 +16,7 @@ mod persist;
 /// Writes a file whole or not at all: see [`persist::write_atomic`].
 pub use persist::write_atomic;
 pub mod program;
+pub mod review;
 pub mod search;
 pub mod telemetry;
 pub mod tools;

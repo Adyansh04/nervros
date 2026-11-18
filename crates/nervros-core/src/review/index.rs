@@ -1,0 +1,267 @@
+//! The image index: one JSON file per object, written by whatever saved its images, listing each
+//! frame with its camera, pose and where the object sits in it, and the label codes read.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use super::{ReviewError, read};
+
+/// A side of an object, against its heading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    /// The side it is used from (a ladder's climbing face).
+    Front,
+    /// A quarter turn left of the front.
+    Left,
+    /// Opposite the front.
+    Back,
+    /// A quarter turn right of the front.
+    Right,
+}
+
+impl Side {
+    /// Its name in files and sentences.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Front => "front",
+            Self::Left => "left",
+            Self::Back => "back",
+            Self::Right => "right",
+        }
+    }
+}
+
+/// A pinhole camera's intrinsics, pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Intrinsics {
+    /// Focal length along x.
+    pub fx: f64,
+    /// Focal length along y.
+    pub fy: f64,
+    /// Principal point x.
+    pub cx: f64,
+    /// Principal point y.
+    pub cy: f64,
+    /// Image width.
+    pub width: u32,
+    /// Image height.
+    pub height: u32,
+}
+
+/// The share of each height band a frame shows, 0 to 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BandShares {
+    /// Of the bottom band.
+    pub bottom: f64,
+    /// Of the middle band.
+    pub middle: f64,
+    /// Of the top band.
+    pub top: f64,
+}
+
+/// One saved frame.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Frame {
+    /// Its evidence id ("L3-007"), the one every verdict cites.
+    pub id: String,
+    /// The image, relative to the index's folder.
+    pub file: String,
+    /// The camera's name.
+    pub camera: String,
+    /// The station's index round the object.
+    pub station: u32,
+    /// The posture it was taken in (`look_up`).
+    pub posture: String,
+    /// The side it shows, from geometry.
+    pub side: Side,
+    /// The object's box in the image, pixels (u0, v0, u1, v1); none when it is not in view.
+    #[serde(default)]
+    pub box_px: Option<[f64; 4]>,
+    /// The height bands in view.
+    #[serde(default)]
+    pub bands: BandShares,
+    /// The frame's sharpness (variance of the Laplacian).
+    #[serde(default)]
+    pub sharpness: f64,
+    /// The camera's intrinsics.
+    pub intrinsics: Intrinsics,
+    /// The camera's optical frame in the map, a row-major 4 x 4 transform.
+    pub camera_pose_map: [[f64; 4]; 4],
+    /// A depth image aligned to this frame, relative to the index's folder.
+    #[serde(default)]
+    pub depth: Option<String>,
+    /// Metres per depth unit (0.001 for millimetres).
+    #[serde(default)]
+    pub depth_scale: Option<f64>,
+    /// The best whole-object frame, for the card and the overview.
+    #[serde(default)]
+    pub overview: bool,
+}
+
+/// A label code seen in a frame.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Code {
+    /// Its family ("apriltag", "aruco", "qr").
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Its id; -1 for a QR code.
+    pub id: i64,
+    /// A QR code's text.
+    #[serde(default)]
+    pub payload: String,
+    /// Whether it was seen well enough to trust.
+    pub readable: bool,
+    /// The frame it was seen in.
+    pub frame: String,
+    /// Its corners in that frame, pixels.
+    #[serde(default)]
+    pub corners_px: Option<[[f64; 2]; 4]>,
+    /// Where it is in the map, m.
+    #[serde(default)]
+    pub position_map: Option<[f64; 3]>,
+}
+
+/// An object's image index.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageIndex {
+    /// The object's id ("L3").
+    pub object: String,
+    /// What the robot thinks it is; empty when it does not know.
+    #[serde(default)]
+    pub type_hint: String,
+    /// Its box's centre in the map, m, and heading, rad: x, y, z, yaw.
+    #[serde(default)]
+    pub pose: Option<[f64; 4]>,
+    /// Its box's length, width and height, m.
+    #[serde(default)]
+    pub size: Option<[f64; 3]>,
+    /// Words the rules file gives meaning to (`lying`, `not_confirmed`).
+    #[serde(default)]
+    pub flags: Vec<String>,
+    /// A cloud or mesh of the object, relative to the index's folder.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// The frames.
+    pub frames: Vec<Frame>,
+    /// The codes seen.
+    #[serde(default)]
+    pub codes: Vec<Code>,
+}
+
+impl ImageIndex {
+    /// Reads an index file.
+    ///
+    /// # Errors
+    ///
+    /// [`ReviewError`] when it cannot be read or parsed (the parser names the missing field), or
+    /// two frames share an id.
+    pub fn load(path: &Path) -> Result<Self, ReviewError> {
+        let index: Self = serde_json::from_str(&read(path)?).map_err(|e| ReviewError::Parse {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let ids: BTreeSet<&str> = index.frames.iter().map(|f| f.id.as_str()).collect();
+        if ids.len() != index.frames.len() {
+            return Err(ReviewError::Invalid {
+                path: path.display().to_string(),
+                message: "two frames share an id".to_owned(),
+            });
+        }
+        Ok(index)
+    }
+
+    /// The sides some frame shows.
+    #[must_use]
+    pub fn sides(&self) -> BTreeSet<Side> {
+        self.frames.iter().map(|f| f.side).collect()
+    }
+
+    /// Whether a flag is set.
+    #[must_use]
+    pub fn flagged(&self, flag: &str) -> bool {
+        self.flags.iter().any(|f| f == flag)
+    }
+
+    /// The frame with this id.
+    #[must_use]
+    pub fn frame(&self, id: &str) -> Option<&Frame> {
+        self.frames.iter().find(|f| f.id == id)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A frame of `side` with a plausible camera, for tests.
+    pub(crate) fn frame(id: &str, side: Side, posture: &str) -> Frame {
+        Frame {
+            id: id.to_owned(),
+            file: format!("{id}.jpg"),
+            camera: "front_optical".to_owned(),
+            station: 0,
+            posture: posture.to_owned(),
+            side,
+            box_px: Some([300.0, 0.0, 900.0, 700.0]),
+            bands: BandShares {
+                bottom: 1.0,
+                middle: 1.0,
+                top: 0.5,
+            },
+            sharpness: 120.0,
+            intrinsics: Intrinsics {
+                fx: 910.0,
+                fy: 910.0,
+                cx: 640.0,
+                cy: 360.0,
+                width: 1280,
+                height: 720,
+            },
+            camera_pose_map: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            depth: None,
+            depth_scale: None,
+            overview: false,
+        }
+    }
+
+    #[test]
+    fn an_index_round_trips_and_names_a_missing_field() {
+        let index = ImageIndex {
+            object: "L3".to_owned(),
+            type_hint: String::new(),
+            pose: Some([1.0, 2.0, 0.9, 0.5]),
+            size: Some([0.9, 0.6, 1.8]),
+            flags: vec!["lying".to_owned()],
+            model: None,
+            frames: vec![
+                frame("L3-001", Side::Front, "neutral"),
+                frame("L3-002", Side::Left, "look_up"),
+            ],
+            codes: Vec::new(),
+        };
+        let text = serde_json::to_string(&index).unwrap();
+        let back: ImageIndex = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, index);
+        assert!(back.flagged("lying"));
+        assert_eq!(back.sides().len(), 2);
+        let missing = text.replace("\"camera\":\"front_optical\",", "");
+        let error = serde_json::from_str::<ImageIndex>(&missing)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("camera"), "{error}");
+    }
+}
