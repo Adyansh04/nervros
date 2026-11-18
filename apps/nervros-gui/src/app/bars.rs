@@ -187,6 +187,9 @@ impl Gui {
         }
         let (model, quota) = self.model_status();
         chip(ui, theme::INFO, format!("{model} · {quota}"));
+        if let Some((text, warn)) = spend_chip(&self.agent.llm.router().spend()) {
+            chip(ui, if warn { theme::WARN } else { theme::SUCCESS }, text);
+        }
         if let Some(at) = self.viewing {
             let secs = nervros_core::unix_secs(at);
             let back = ReButton::new(format!(
@@ -310,6 +313,21 @@ pub(super) fn quota(router: &Router, m: &ModelConfig, now: SystemTime) -> String
     )
 }
 
+/// The spend chip's text, every budget summed ("$4.55 of $30.00"), and whether it warns: once any
+/// budget is 80 % spent. None without a budget.
+fn spend_chip(budgets: &[(String, f64, f64)]) -> Option<(String, bool)> {
+    if budgets.is_empty() {
+        return None;
+    }
+    let (spent, budget) = budgets
+        .iter()
+        .fold((0.0, 0.0), |(s, b), (_, spent, usd)| (s + spent, b + usd));
+    let warn = budgets
+        .iter()
+        .any(|(_, spent, usd)| *usd > 0.0 && *spent >= 0.8 * usd);
+    Some((format!("${spent:.2} of ${budget:.2}"), warn))
+}
+
 fn chip(ui: &mut egui::Ui, color: Color32, text: impl Into<String>) {
     Frame::new()
         .fill(theme::SURFACE)
@@ -324,4 +342,24 @@ fn chip(ui: &mut egui::Ui, color: Color32, text: impl Into<String>) {
                 ui.label(RichText::new(text.into()).small());
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spend_chip;
+
+    #[test]
+    fn the_spend_chip_sums_the_budgets_and_warns_past_80_percent() {
+        assert_eq!(spend_chip(&[]), None);
+        let fine = [("a".to_owned(), 4.55, 15.0), ("b".to_owned(), 0.0, 15.0)];
+        assert_eq!(
+            spend_chip(&fine),
+            Some(("$4.55 of $30.00".to_owned(), false))
+        );
+        let near = [("a".to_owned(), 12.0, 15.0), ("b".to_owned(), 0.0, 15.0)];
+        assert_eq!(
+            spend_chip(&near),
+            Some(("$12.00 of $30.00".to_owned(), true))
+        );
+    }
 }

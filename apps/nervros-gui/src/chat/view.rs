@@ -293,6 +293,40 @@ pub(super) fn notice(ui: &mut egui::Ui, text: &str) {
     });
 }
 
+/// An alert: its name and words in the severity's colour, and where it is when known.
+pub(super) fn alert_card(ui: &mut egui::Ui, alert: &nervros_core::alerts::Alert) {
+    let (colour, icon) = match alert.severity.as_str() {
+        "error" => (theme::ERROR, &icons::ERROR),
+        "info" => (theme::INFO, &icons::INFO),
+        _ => (theme::WARN, &icons::WARNING),
+    };
+    theme::status_card(ui, colour, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.small_icon(icon, Some(colour));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(super::plan::capitalise(&alert.name))
+                        .strong()
+                        .color(colour),
+                )
+                .wrap(),
+            );
+        });
+        ui.add(egui::Label::new(RichText::new(&alert.text).size(15.0)).wrap());
+        if let Some([x, y, _]) = alert.position {
+            ui.label(
+                RichText::new(format!(
+                    "At ({x:.1}, {y:.1}) m in {}, pinned on the map",
+                    alert.frame
+                ))
+                .size(12.0)
+                .color(theme::DIM),
+            );
+        }
+    });
+}
+
 pub(super) fn error_card(
     ui: &mut egui::Ui,
     text: &str,

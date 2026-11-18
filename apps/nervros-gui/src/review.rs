@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nervros_core::profile::Profile;
@@ -14,9 +15,11 @@ use nervros_core::review::rules::{Criterion, State, Verdict};
 use nervros_core::review::rules::{Decision, DecisionKind};
 use nervros_core::review::store::{ObjectDir, ReviewEvent, Site, StepState, VerdictFile};
 use nervros_core::review::{ReviewConfig, ReviewFiles};
+use nervros_ros::RobotPort;
 use rerun::external::egui;
 use rerun::external::egui::{Color32, CornerRadius, RichText, Stroke};
 use rerun::external::re_ui::ReButton;
+use serde_json::Value;
 
 use crate::chat::Action;
 use crate::theme;
@@ -27,6 +30,33 @@ const REREAD: Duration = Duration::from_secs(2);
 const THUMBS: usize = 96;
 
 /// A verdict's colour.
+/// The progress line: found on the map when the objects topic said, inspected (with an image
+/// index) and reviewed.
+fn tally(found: Option<usize>, inspected: usize, reviewed: usize) -> String {
+    let done = format!("{inspected} inspected, {reviewed} reviewed");
+    match found {
+        Some(n) => format!("{n} found, {done}"),
+        None => done,
+    }
+}
+
+/// The number of the verdict pin an entity path draws: the viewer puts a marker layer's markers
+/// at `world/layers/<layer>/<namespace>/<id>`, and the review's pins are namespaces `verdict` and
+/// `verdict_text`.
+pub(crate) fn pin_number(path: &str) -> Option<usize> {
+    let mut parts = path.trim_start_matches('/').split('/');
+    let (Some("world"), Some("layers"), Some(_), Some("verdict" | "verdict_text"), Some(k)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    k.parse().ok()
+}
+
 pub(crate) fn colour(v: Verdict) -> Color32 {
     match v {
         Verdict::Pass => theme::SUCCESS,
@@ -163,6 +193,18 @@ pub struct ReviewView {
     operator: String,
     /// Where the last protocol went, or why it did not.
     exported: Option<String>,
+    /// How many objects `[review] objects` lists now; none before its first message.
+    found: Arc<Mutex<Option<usize>>>,
+    /// Reads `found`, stopped with the view.
+    watcher: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ReviewView {
+    fn drop(&mut self) {
+        if let Some(w) = &self.watcher {
+            w.abort();
+        }
+    }
 }
 
 /// A decision clicked on the page, applied after the frame is drawn.
@@ -203,7 +245,30 @@ impl ReviewView {
             read: None,
             page: None,
             thumbs: Thumbs::default(),
+            found: Arc::new(Mutex::new(None)),
+            watcher: None,
         })
+    }
+
+    /// Reads the found count from `[review] objects` on `robot` every two seconds.
+    pub fn watch_found(&mut self, robot: Arc<dyn RobotPort>, runtime: &tokio::runtime::Handle) {
+        let Some(topic) = self.config.objects.clone() else {
+            return;
+        };
+        let found = Arc::clone(&self.found);
+        self.watcher = Some(runtime.spawn(async move {
+            loop {
+                let wait = Duration::from_secs(2);
+                if let Ok(msg) = robot
+                    .latest_shared(&topic.topic, &topic.msg_type, wait)
+                    .await
+                {
+                    let list = topic.list.split('.').try_fold(&*msg, |v, k| v.get(k));
+                    *nervros_ros::lock(&found) = list.and_then(Value::as_array).map(Vec::len);
+                }
+                tokio::time::sleep(wait).await;
+            }
+        }));
     }
 
     /// Reads the newest run's files again, at most every two seconds unless `now`.
@@ -257,6 +322,12 @@ impl ReviewView {
             timeline: dir.map(|d| d.timeline()).unwrap_or_default(),
             enlarged: None,
         }
+    }
+
+    /// The object verdict pin `k` stands for: the review numbers its pins in `site.json`'s order.
+    pub fn pinned(&mut self, k: usize) -> Option<String> {
+        self.refresh(true);
+        self.site.objects.get(k).map(|o| o.object.clone())
     }
 
     /// Opens an object's page.
@@ -392,14 +463,11 @@ impl ReviewView {
                 .filter(|o| o.final_verdict == v)
                 .count()
         };
+        let found = *nervros_ros::lock(&self.found);
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(format!(
-                    "{} found, {} reviewed",
-                    self.objects.len(),
-                    self.site.objects.len()
-                ))
-                .color(theme::DIM),
+                RichText::new(tally(found, self.objects.len(), self.site.objects.len()))
+                    .color(theme::DIM),
             );
             for v in [Verdict::Fail, Verdict::NeedsReview, Verdict::Pass] {
                 chip(ui, &format!("{} {}", count(v), word(v)), colour(v), true);
@@ -460,7 +528,7 @@ impl ReviewView {
                             }
                         });
                         ui.add_space(8.0);
-                        header(ui, &noun, page);
+                        card(ui, &noun, page, &folder, thumbs, actions);
                         ui.add_space(12.0);
                         if let Some(v) = &page.verdict {
                             why_not(ui, v);
@@ -604,23 +672,160 @@ fn queue(
 }
 
 /// The title, the verdict, and what the review cost.
-fn header(ui: &mut egui::Ui, noun: &str, page: &Page) {
+/// The object card: the best photo beside the id, the verdict, the stance and the label.
+fn card(
+    ui: &mut egui::Ui,
+    noun: &str,
+    page: &mut Page,
+    folder: &Path,
+    thumbs: &mut Thumbs,
+    actions: &mut Vec<Action>,
+) {
+    let (object, verdict, index) = (&page.object, page.verdict.as_ref(), page.index.as_ref());
+    let enlarged = &mut page.enlarged;
+    ui.horizontal_top(|ui| {
+        if let Some(frame) = index.and_then(best_photo) {
+            photo(ui, frame, folder, thumbs, enlarged);
+            ui.add_space(16.0);
+        }
+        ui.vertical(|ui| {
+            header(ui, noun, object, verdict);
+            facts(ui, verdict, index);
+            if verdict.is_some() && ui.add(ReButton::new("Review again").small()).clicked() {
+                actions.push(Action::Say(format!("Review {noun} {object} again")));
+            }
+        });
+    });
+}
+
+/// The photo that shows the whole object best: the index's overview frame, else the sharpest
+/// front frame.
+fn best_photo(index: &ImageIndex) -> Option<&Frame> {
+    use nervros_core::review::index::Side;
+    index.frames.iter().find(|f| f.overview).or_else(|| {
+        index
+            .frames
+            .iter()
+            .filter(|f| f.side == Side::Front)
+            .max_by(|a, b| a.sharpness.total_cmp(&b.sharpness))
+    })
+}
+
+/// The part of a frame its object's box covers, padded by a tenth, as texture coordinates.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "texture coordinates lie in 0 to 1"
+)]
+fn crop(frame: &Frame) -> egui::Rect {
+    let Some([x0, y0, x1, y1]) = frame.box_px else {
+        return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    };
+    let (w, h) = (
+        f64::from(frame.intrinsics.width.max(1)),
+        f64::from(frame.intrinsics.height.max(1)),
+    );
+    let pad = 0.1 * (x1 - x0).max(y1 - y0);
+    let u = |x: f64| ((x / w).clamp(0.0, 1.0)) as f32;
+    let v = |y: f64| ((y / h).clamp(0.0, 1.0)) as f32;
+    egui::Rect::from_min_max(
+        egui::pos2(u(x0 - pad), v(y0 - pad)),
+        egui::pos2(u(x1 + pad), v(y1 + pad)),
+    )
+}
+
+/// The card's photo: the frame cut to the object, 240 px high; a click shows the whole frame.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "image sizes in pixels, far below f32's integer range"
+)]
+fn photo(
+    ui: &mut egui::Ui,
+    frame: &Frame,
+    folder: &Path,
+    thumbs: &mut Thumbs,
+    enlarged: &mut Option<(PathBuf, String)>,
+) {
+    let path = folder.join(&frame.file);
+    let Some(tex) = thumbs.get(ui.ctx(), &path, 640) else {
+        return;
+    };
+    let uv = crop(frame);
+    let (w, h) = (
+        uv.width() * frame.intrinsics.width as f32,
+        uv.height() * frame.intrinsics.height as f32,
+    );
+    let height = 240.0;
+    let width = if h > 0.0 {
+        (height * w / h).min(360.0)
+    } else {
+        height
+    };
+    let response = ui
+        .add(
+            egui::Image::new(&tex)
+                .uv(uv)
+                .fit_to_exact_size(egui::vec2(width, height))
+                .corner_radius(CornerRadius::same(6))
+                .sense(egui::Sense::click()),
+        )
+        .on_hover_text("The whole frame");
+    if response.clicked() {
+        *enlarged = Some((path, format!("{} · {} side", frame.id, frame.side.name())));
+    }
+}
+
+/// A label code as people name it (`AprilTag 17`, `ArUco 10`, `QR code`).
+fn tag_name(kind: &str, id: i64) -> String {
+    match kind {
+        "apriltag" => format!("AprilTag {id}"),
+        "aruco" => format!("ArUco {id}"),
+        "qr" => "QR code".to_owned(),
+        other => format!("{other} {id}"),
+    }
+}
+
+/// The stance, and the label with its date: green while valid, red once expired, amber when
+/// unknown or unread.
+fn facts(ui: &mut egui::Ui, verdict: Option<&VerdictFile>, index: Option<&ImageIndex>) {
+    if index.is_some_and(|i| i.flags.iter().any(|f| f == "lying")) {
+        ui.label(RichText::new("Lying on the floor").color(theme::ERROR));
+    }
+    ui.horizontal(|ui| {
+        let code = index.and_then(|i| i.codes.iter().find(|c| c.readable));
+        let Some(code) = code else {
+            chip(ui, "No label read", theme::WARN, false);
+            return;
+        };
+        ui.label(RichText::new(tag_name(&code.kind, code.id)).strong());
+        let Some(date) = verdict.map(|v| &v.outcome.label_in_date) else {
+            return;
+        };
+        let colour = match date.state {
+            State::Ok => theme::SUCCESS,
+            State::Defect => theme::ERROR,
+            _ => theme::WARN,
+        };
+        chip(ui, date.reason.trim_end_matches('.'), colour, false);
+    });
+}
+
+fn header(ui: &mut egui::Ui, noun: &str, object: &str, verdict: Option<&VerdictFile>) {
     ui.horizontal(|ui| {
         let mut title = noun.to_owned();
         if let Some(first) = title.get_mut(..1) {
             first.make_ascii_uppercase();
         }
         ui.label(
-            RichText::new(format!("{title} {}", page.object))
+            RichText::new(format!("{title} {object}"))
                 .size(24.0)
                 .strong(),
         );
-        if let Some(v) = &page.verdict {
+        if let Some(v) = verdict {
             ui.add_space(6.0);
             verdict_chip(ui, v.outcome.final_verdict, v.outcome.decided_by.as_deref());
         }
     });
-    let Some(v) = &page.verdict else {
+    let Some(v) = verdict else {
         return;
     };
     let mut models: Vec<&str> = v
@@ -888,6 +1093,21 @@ mod tests {
     use egui_kittest::Harness;
 
     use super::*;
+
+    #[test]
+    fn the_tally_names_the_found_count_once_the_topic_said() {
+        assert_eq!(tally(None, 3, 2), "3 inspected, 2 reviewed");
+        assert_eq!(tally(Some(14), 3, 2), "14 found, 3 inspected, 2 reviewed");
+    }
+
+    #[test]
+    fn pins_are_known_by_their_marker_path() {
+        assert_eq!(pin_number("world/layers/verdicts/verdict/3"), Some(3));
+        assert_eq!(pin_number("/world/layers/verdicts/verdict_text/0"), Some(0));
+        assert_eq!(pin_number("world/layers/viewpoints/viewpoint/3"), None);
+        assert_eq!(pin_number("world/objects/O3"), None);
+        assert_eq!(pin_number("world/layers/verdicts/verdict"), None);
+    }
 
     /// Draws the Review tab and an object's page from a reviewed run on disk, as PNGs to look at:
     /// `REVIEW_PROFILE=<nervros.toml> REVIEW_RUNS=<runs folder> REVIEW_OBJECT=L9

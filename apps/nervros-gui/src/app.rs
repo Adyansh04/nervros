@@ -109,6 +109,33 @@ impl Picked {
     }
 }
 
+/// The viewer's selection handler: a click on a verdict pin leaves its number in `pin`, so its
+/// review page opens; any other click leaves what the agent can act on in `picked`.
+fn on_select(
+    picked: Rc<RefCell<Option<Picked>>>,
+    pin: Rc<RefCell<Option<usize>>>,
+) -> Rc<dyn Fn(re_viewer::ViewerEvent)> {
+    Rc::new(move |event: re_viewer::ViewerEvent| {
+        if let re_viewer::ViewerEventKind::SelectionChange { items } = &event.kind {
+            let clicked = || {
+                items.iter().filter_map(|item| match item {
+                    re_viewer::SelectionChangeItem::Entity {
+                        entity_path,
+                        position,
+                        ..
+                    } => Some((entity_path.to_string(), position.map(Into::into))),
+                    _ => None,
+                })
+            };
+            if let Some(k) = clicked().find_map(|(path, _)| crate::review::pin_number(&path)) {
+                *pin.borrow_mut() = Some(k);
+                return;
+            }
+            *picked.borrow_mut() = clicked().find_map(|(path, at)| Picked::from_click(&path, at));
+        }
+    })
+}
+
 /// Shared between the window and the tasks that fill it.
 type SharedLive = Arc<Mutex<Live>>;
 
@@ -310,6 +337,8 @@ pub struct Gui {
     recheck: tokio::sync::mpsc::UnboundedSender<()>,
     /// Set by the viewer on the UI thread when the selection changes.
     picked: Rc<RefCell<Option<Picked>>>,
+    /// The verdict pin clicked last, by its number, until its page opens.
+    pin: Rc<RefCell<Option<usize>>>,
     closing: Closing,
     /// Stops of the robot sent and not yet answered, and when the last went: the Stop button
     /// says "Stopping" meanwhile, and closing waits for every answer.
@@ -366,19 +395,8 @@ impl Gui {
         };
         // A click on an object or a room offers what the agent can do with it.
         let picked = Rc::new(RefCell::new(None));
-        let sink = Rc::clone(&picked);
-        startup.on_event = Some(Rc::new(move |event: re_viewer::ViewerEvent| {
-            if let re_viewer::ViewerEventKind::SelectionChange { items } = &event.kind {
-                *sink.borrow_mut() = items.iter().find_map(|item| match item {
-                    re_viewer::SelectionChangeItem::Entity {
-                        entity_path,
-                        position,
-                        ..
-                    } => Picked::from_click(&entity_path.to_string(), position.map(Into::into)),
-                    _ => None,
-                });
-            }
-        }));
+        let pin = Rc::new(RefCell::new(None));
+        startup.on_event = Some(on_select(Rc::clone(&picked), Rc::clone(&pin)));
         // Our own top bar replaces the viewer's, and its side panels stay shut: the app is the
         // interface, and Reset layout brings back any view closed by mistake.
         let panels = &mut startup.panel_state_overrides;
@@ -391,6 +409,10 @@ impl Gui {
         });
         let drive =
             crate::robot::Drive::new(&agent.profile, Arc::clone(&agent.robot), runtime.clone());
+        let mut review = crate::review::ReviewView::new(&agent.profile);
+        if let Some(review) = &mut review {
+            review.watch_found(Arc::clone(&agent.robot), &runtime);
+        }
         let (viewer_commands, receiver) = re_viewer::command_channel();
         let mut viewer = re_viewer::App::with_commands(
             main_thread,
@@ -413,7 +435,6 @@ impl Gui {
         let recheck = watch(&agent, &live, &cc.egui_ctx);
         let chat = opening_chat(&agent);
         let agent_snapshots = Arc::clone(&agent.snapshots);
-        let review = crate::review::ReviewView::new(&agent.profile);
         Ok(Self {
             viewer,
             agent,
@@ -434,6 +455,7 @@ impl Gui {
             dock_open: true,
             recheck,
             picked,
+            pin,
             closing: Closing::Open,
             stops_unanswered: 0,
             stop_sent: None,
@@ -603,9 +625,21 @@ impl Gui {
         }
     }
 
-    /// A finished mission or job gets a toast, and so does an incident with news in it: the
-    /// operator may be looking at the viewer or away.
+    /// A finished mission or job gets a toast, and so does an alert or an incident with news in
+    /// it: the operator may be looking at the viewer or away.
     fn toast(&mut self, e: &Event) {
+        if let Event::Alert { alert } = e {
+            let kind = if alert.severity == "info" {
+                Kind::Info
+            } else {
+                Kind::Failure
+            };
+            self.toasts.add(
+                kind,
+                format!("{}: {}", crate::chat::capitalise(&alert.name), alert.text),
+            );
+            return;
+        }
         if let Event::Incident { incident } = e {
             let text = match incident.causes.first() {
                 Some(c) => Some(format!(
@@ -786,6 +820,13 @@ impl Gui {
     }
 
     fn act(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
+        let pin = self.pin.borrow_mut().take();
+        if let Some(k) = pin
+            && let Some(review) = &mut self.review
+            && let Some(id) = review.pinned(k)
+        {
+            review.open(&id);
+        }
         for a in actions {
             match a {
                 Action::Send(c) => {

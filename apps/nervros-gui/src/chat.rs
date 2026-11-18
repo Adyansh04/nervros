@@ -33,9 +33,11 @@ pub(crate) use view::{decode, spinner, thousands};
 
 use approval::approval_card;
 use approval::unanswered_card;
+pub(crate) use plan::capitalise;
 use report::report;
 pub use tree::tree_tab;
 use view::agent_header;
+use view::alert_card;
 use view::empty_state;
 use view::error_card;
 use view::image_card;
@@ -175,6 +177,8 @@ pub enum Item {
     Job(job::JobCard),
     /// An object's review.
     Review(review::ReviewCard),
+    /// An alert the robot raised, such as a fallen ladder.
+    Alert(nervros_core::alerts::Alert),
     /// A request the last session ended waiting on, and whether it was taken up or put aside.
     Unanswered(Unanswered, Cell<bool>),
 }
@@ -458,6 +462,7 @@ impl Chat {
             | Event::Incident { .. }
             | Event::Open { .. } => {}
             Event::Review { event } => self.apply_review(event),
+            Event::Alert { alert } => self.items.push(Item::Alert((**alert).clone())),
             Event::ModelCall {
                 input_tokens,
                 cached_tokens,
@@ -962,6 +967,7 @@ impl Chat {
                         Item::Plan(p) => plan_card(ui, p, self.can_pause, actions),
                         Item::Job(card) => job::job_card(ui, card, actions),
                         Item::Review(card) => review::review_card(ui, card, actions),
+                        Item::Alert(alert) => alert_card(ui, alert),
                         Item::Unanswered(u, done) => unanswered_card(ui, u, done, actions),
                     }
                 })
