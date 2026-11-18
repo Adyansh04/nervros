@@ -52,6 +52,9 @@ pub struct Profile {
     pub review: Option<crate::review::ReviewConfig>,
     /// The incident investigator: what it watches and the robot's playbooks.
     pub incidents: Option<IncidentConfig>,
+    /// Conditions on topics the operator hears about at once, such as a fallen ladder.
+    #[serde(rename = "alert", default)]
+    pub alerts: Vec<crate::alerts::AlertConfig>,
     /// Tools declared by ROS name and type.
     #[serde(rename = "tool", default)]
     pub tools: Vec<ToolConfig>,

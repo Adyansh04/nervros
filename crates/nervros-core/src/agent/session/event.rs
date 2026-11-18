@@ -422,6 +422,11 @@ pub enum Event {
         /// What happened.
         event: Box<crate::review::store::ReviewEvent>,
     },
+    /// An `[[alert]]`'s conditions met by an element, the first time.
+    Alert {
+        /// What was raised.
+        alert: Box<crate::alerts::Alert>,
+    },
 }
 
 impl From<&crate::tools::ImageArtifact> for Event {

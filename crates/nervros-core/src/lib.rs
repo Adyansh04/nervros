@@ -4,6 +4,7 @@
 //! a rig upgrade touches one module.
 
 pub mod agent;
+pub mod alerts;
 pub mod app;
 pub mod config;
 pub mod doctor;

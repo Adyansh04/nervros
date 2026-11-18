@@ -688,6 +688,35 @@ verdicts = "/inspection/verdicts"        # optional: the run's verdicts as JSON,
   from its log without the network, and `--rules-only` re-runs only the rules. `--export [--lang
   de]` writes the protocol (`<run>/review/protocol-<lang>/`, a printable sheet per object) and
   seals the evidence in `review/evidence.sha256`; `--verify` names any file changed since.
+- Clicking a pin in the 3D view opens that object's page.
+
+### `[[alert]]`
+
+Something on a topic the operator must hear about at once, such as a fallen ladder. Each entry
+reads one topic and checks every element of a list in its messages; the first time an element
+meets every condition, its alert is raised.
+
+```toml
+[[alert]]
+name = "fallen ladder"                   # the card's title
+topic = "/ladders"
+type = "sighthound_msgs/msg/LadderArray"
+each = "ladders"                         # the list (dotted path); empty for the whole message
+key = "id"                               # the element's field that names it
+when = [{ field = "stance", equals = 2 }, { field = "stance_confidence", at_least = 0.6 }]
+text = "Ladder {id} is lying on the floor"   # {field} stands for an element's field
+position = "pose.position"               # optional: where to pin it (x, y, z)
+severity = "error"                       # info, warning (the default) or error
+markers = "/nervros/alerts"              # optional: the pins, a latched MarkerArray
+```
+
+- A condition takes `equals` (numbers compare by value), `at_least` or `at_most` on a field.
+- A raised alert shows as a card in the chat and a toast, is a note the model reads with the
+  operator's next message, and stays in the agent's notes for the session. Each key is raised
+  once per session.
+- The pins sit 0.6 m above each position in the severity's colour, with the text above; add the
+  `markers` topic as a `[[viz.layer]]` to see them.
+- An alert decides nothing: it neither stops the robot nor changes a verdict.
 
 ### `[models]`
 

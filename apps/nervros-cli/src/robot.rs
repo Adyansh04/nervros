@@ -344,6 +344,7 @@ fn print_event(e: &Event, logs: &Path) {
         | Event::JobFinished { .. }
         | Event::Incident { .. } => print_background(e),
         Event::Review { event } => crate::review::print(event),
+        Event::Alert { alert } => println!("  [alert, {}: {}]", alert.name, safe(&alert.text)),
         // Plots are drawn by the app's viewer; the tool's reply already says what it plots.
         Event::User { .. }
         | Event::TurnStarted { .. }

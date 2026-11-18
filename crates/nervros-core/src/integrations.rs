@@ -479,6 +479,12 @@ impl Integrations {
         if let Some(config) = &parts.profile.moveit {
             all.push(moveit::MoveIt::start(config, parts, &goals));
         }
+        if !parts.profile.alerts.is_empty() {
+            all.push(crate::alerts::Alerts::start(
+                &parts.profile.alerts,
+                Arc::clone(parts.robot),
+            ));
+        }
         if let Some(config) = &parts.profile.review {
             all.push(crate::review::live::Review::start(
                 config,
