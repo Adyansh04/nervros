@@ -932,74 +932,77 @@ fn report_card(
         .show(ui, |ui| {
             ui.set_width(300.0);
             ui.set_min_height(330.0);
-            if let Some(frame) = &c.photo
-                && let Some(tex) = thumbs.get(ui.ctx(), &c.folder.join(&frame.file), 640)
-            {
-                ui.add(
-                    egui::Image::new(&tex)
-                        .uv(crop(frame))
-                        .fit_to_exact_size(egui::vec2(276.0, 170.0))
-                        .corner_radius(CornerRadius::same(4)),
-                );
-            }
-            ui.horizontal(|ui| {
-                let mut title = noun.to_owned();
-                if let Some(first) = title.get_mut(..1) {
-                    first.make_ascii_uppercase();
+            ui.vertical(|ui| {
+                if let Some(frame) = &c.photo
+                    && let Some(tex) = thumbs.get(ui.ctx(), &c.folder.join(&frame.file), 640)
+                {
+                    ui.add(
+                        egui::Image::new(&tex)
+                            .uv(crop(frame))
+                            .fit_to_exact_size(egui::vec2(276.0, 170.0))
+                            .corner_radius(CornerRadius::same(4)),
+                    );
                 }
-                ui.label(
-                    RichText::new(format!("{title} {}", c.site.object))
-                        .size(17.0)
-                        .strong(),
-                );
-                verdict_chip(ui, c.site.final_verdict, c.site.decided_by.as_deref());
-            });
-            ui.horizontal(|ui| match &c.tag {
-                Some(tag) => {
-                    ui.label(RichText::new(tag).strong());
-                    if let Some(date) = &c.date {
-                        let colour = match date.state {
-                            State::Ok => theme::SUCCESS,
-                            State::Defect => theme::ERROR,
-                            _ => theme::WARN,
-                        };
-                        chip(ui, date.reason.trim_end_matches('.'), colour, false);
+                ui.horizontal(|ui| {
+                    let mut title = noun.to_owned();
+                    if let Some(first) = title.get_mut(..1) {
+                        first.make_ascii_uppercase();
                     }
-                }
-                None => {
-                    chip(ui, "No label read", theme::FAINT, false);
-                }
-            });
-            if let Some(why) = c.site.reasons.first().or_else(|| c.site.unmet.first()) {
-                ui.add(
-                    egui::Label::new(RichText::new(why).size(12.5).color(theme::DIM)).truncate(),
-                );
-            }
-            if !c.site.defects.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    for d in &c.site.defects {
-                        chip(ui, &item_name(d), theme::ERROR, true);
+                    ui.label(
+                        RichText::new(format!("{title} {}", c.site.object))
+                            .size(17.0)
+                            .strong(),
+                    );
+                    verdict_chip(ui, c.site.final_verdict, c.site.decided_by.as_deref());
+                });
+                ui.horizontal(|ui| match &c.tag {
+                    Some(tag) => {
+                        ui.label(RichText::new(tag).strong());
+                        if let Some(date) = &c.date {
+                            let colour = match date.state {
+                                State::Ok => theme::SUCCESS,
+                                State::Defect => theme::ERROR,
+                                _ => theme::WARN,
+                            };
+                            chip(ui, date.reason.trim_end_matches('.'), colour, false);
+                        }
+                    }
+                    None => {
+                        chip(ui, "No label read", theme::FAINT, false);
                     }
                 });
-            }
-            if let Some(model) = &c.model {
-                ui.label(
-                    RichText::new(format!("Model: {model} (closest in the library)"))
-                        .size(12.0)
-                        .color(theme::FAINT),
-                );
-            }
-            if let Some(text) = c.texts.first() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Read: \u{201c}{text}\u{201d}"))
+                if let Some(why) = c.site.reasons.first().or_else(|| c.site.unmet.first()) {
+                    ui.add(
+                        egui::Label::new(RichText::new(why).size(12.5).color(theme::DIM))
+                            .truncate(),
+                    );
+                }
+                if !c.site.defects.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for d in &c.site.defects {
+                            chip(ui, &item_name(d), theme::ERROR, true);
+                        }
+                    });
+                }
+                if let Some(model) = &c.model {
+                    ui.label(
+                        RichText::new(format!("Model: {model} (closest in the library)"))
                             .size(12.0)
-                            .italics()
                             .color(theme::FAINT),
-                    )
-                    .truncate(),
-                );
-            }
+                    );
+                }
+                if let Some(text) = c.texts.first() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Read: \u{201c}{text}\u{201d}"))
+                                .size(12.0)
+                                .italics()
+                                .color(theme::FAINT),
+                        )
+                        .truncate(),
+                    );
+                }
+            })
         })
         .response
         .interact(egui::Sense::click())
@@ -1493,6 +1496,8 @@ mod tests {
             .save(out.join(format!("review_{object}.png")))
             .unwrap();
         drop(page);
+        // Textures belong to the context that made them: the report's harness has its own.
+        view.borrow_mut().thumbs = Thumbs::default();
         view.borrow_mut().page = None;
         view.borrow_mut().open_report();
         let shown = std::rc::Rc::clone(&view);
@@ -1504,7 +1509,8 @@ mod tests {
             });
         crate::testkit::style_for_tests(&report.ctx);
         report.run_steps(4);
-        report.render()
+        report
+            .render()
             .unwrap()
             .save(out.join("review_report.png"))
             .unwrap();
