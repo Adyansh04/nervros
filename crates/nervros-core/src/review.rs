@@ -8,6 +8,7 @@ pub mod ask;
 pub mod checklist;
 pub mod index;
 pub mod live;
+pub mod models;
 pub mod passes;
 pub mod protocol;
 pub mod register;
@@ -44,9 +45,11 @@ pub struct ReviewConfig {
     /// The exported protocol's texts; optional.
     #[serde(default)]
     pub protocol: Option<PathBuf>,
-    /// A cloud shown in the 3D view until an object has its own; optional.
+    /// A folder of object models, one `<name>.json` manifest each ([`models::ModelEntry`]): the
+    /// 3D view shows every found object as its closest model, its defective parts tinted;
+    /// optional.
     #[serde(default)]
-    pub sample_model: Option<PathBuf>,
+    pub models: Option<PathBuf>,
     /// The topic listing the objects found, for the found count and the pins' poses before a
     /// review exists; optional.
     #[serde(default)]
@@ -109,13 +112,9 @@ impl ReviewConfig {
         at(&mut self.checklist);
         at(&mut self.rules);
         at(&mut self.prompts);
-        for p in [
-            &mut self.register,
-            &mut self.protocol,
-            &mut self.sample_model,
-        ]
-        .into_iter()
-        .flatten()
+        for p in [&mut self.register, &mut self.protocol, &mut self.models]
+            .into_iter()
+            .flatten()
         {
             at(p);
         }

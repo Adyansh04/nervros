@@ -565,6 +565,7 @@ mod tests {
             size: Some([1.0, 0.6, 2.0]),
             overview: None,
             defects: Vec::new(),
+            kind: None,
         };
         let site = Site {
             objects: vec![
@@ -610,6 +611,7 @@ mod tests {
                     "spreaders".to_owned(),
                     "nonsense".to_owned(),
                 ],
+                kind: None,
             }],
             calls: 3,
             usd: 0.0,

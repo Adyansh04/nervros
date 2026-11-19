@@ -22,6 +22,7 @@ mod agent;
 mod blueprint;
 mod grid;
 mod layers;
+mod models;
 mod objects;
 mod plan;
 mod rooms;

@@ -215,6 +215,9 @@ pub struct SiteObject {
     /// The checklist items found defective, by id, to place them on the object.
     #[serde(default)]
     pub defects: Vec<String>,
+    /// The type both overview answers named, if they agreed.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 /// `<run>/review/site.json`: every reviewed object of a run, `FAIL` first, then `NEEDS_REVIEW`,
@@ -259,6 +262,7 @@ impl Site {
                     pose: index.as_ref().and_then(|i| i.pose),
                     size: index.as_ref().and_then(|i| i.size),
                     overview,
+                    kind: v.outcome.agreed_type.clone(),
                     defects: v
                         .outcome
                         .criteria
