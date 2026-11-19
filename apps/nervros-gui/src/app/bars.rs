@@ -111,6 +111,14 @@ impl Gui {
 
     /// The dock, the world editor and the viewer's layout and eye, right to left.
     fn view_buttons(&mut self, ui: &mut egui::Ui) {
+        if let Some(review) = &mut self.review
+            && ui
+                .add(ReButton::new("Report").small().secondary())
+                .on_hover_text("The site report: every ladder's verdict, label and defects")
+                .clicked()
+        {
+            review.open_report();
+        }
         let toggle = ReButton::new("Dock")
             .small()
             .secondary()

@@ -209,6 +209,8 @@ pub struct ReviewView {
     found: Arc<Mutex<Option<usize>>>,
     /// Reads `found`, stopped with the view.
     watcher: Option<tokio::task::JoinHandle<()>>,
+    /// The site report is open (an object's page opens over it).
+    report: bool,
 }
 
 impl Drop for ReviewView {
@@ -261,6 +263,7 @@ impl ReviewView {
             thumbs: Thumbs::default(),
             found: Arc::new(Mutex::new(None)),
             watcher: None,
+            report: false,
         })
     }
 
@@ -368,9 +371,16 @@ impl ReviewView {
         self.refresh(true);
     }
 
-    /// Whether a page is open.
+    /// Whether a page or the report is open.
     pub fn is_open(&self) -> bool {
-        self.page.is_some()
+        self.page.is_some() || self.report
+    }
+
+    /// Opens the site report.
+    pub fn open_report(&mut self) {
+        self.report = true;
+        self.page = None;
+        self.refresh(true);
     }
 
     /// The Review tab.
@@ -415,6 +425,10 @@ impl ReviewView {
         ui.add_space(8.0);
         self.progress(ui);
         ui.add_space(10.0);
+        if ui.add(ReButton::new("Open the site report")).clicked() {
+            self.report = true;
+        }
+        ui.add_space(8.0);
         let mut open = self.waiting(ui);
         theme::section(ui, &format!("{noun}s"));
         ui.add_space(2.0);
@@ -572,6 +586,15 @@ impl ReviewView {
     /// The object's page; false once it is closed.
     pub fn page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) -> bool {
         self.refresh(false);
+        if self.page.is_none() {
+            return self.report_page(ui);
+        }
+        let back = if self.report {
+            "Back to the report"
+        } else {
+            "Back to the 3D view"
+        };
+        let questions = self.questions();
         let (Some(page), Some(run)) = (self.page.as_mut(), self.run.clone()) else {
             return false;
         };
@@ -579,18 +602,6 @@ impl ReviewView {
         let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let mut decide = None;
         let operator = &mut self.operator;
-        let questions: BTreeMap<String, String> = self
-            .files
-            .as_ref()
-            .map(|f| {
-                f.checklist
-                    .items
-                    .iter()
-                    .filter(|i| !i.review_question.is_empty())
-                    .map(|i| (i.id.clone(), i.review_question.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
         let folder = self
             .config
             .index_path(&run, &page.object)
@@ -606,10 +617,7 @@ impl ReviewView {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if ui
-                                .add(ReButton::new("Back to the 3D view").small())
-                                .clicked()
-                            {
+                            if ui.add(ReButton::new(back).small()).clicked() {
                                 close = true;
                             }
                         });
@@ -667,6 +675,103 @@ impl ReviewView {
         }
         if close {
             self.page = None;
+        }
+        !close
+    }
+
+    /// Each checklist item's question for the operator, by item id.
+    fn questions(&self) -> BTreeMap<String, String> {
+        self.files
+            .as_ref()
+            .map(|f| {
+                f.checklist
+                    .items
+                    .iter()
+                    .filter(|i| !i.review_question.is_empty())
+                    .map(|i| (i.id.clone(), i.review_question.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The site report: every reviewed object as a card, failures first, with the protocol's
+    /// export; false once it is closed.
+    fn report_page(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(run) = self.run.clone() else {
+            self.report = false;
+            return false;
+        };
+        let noun = self.config.noun.clone();
+        let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut open = None;
+        let cards: Vec<ReportCard> = self
+            .site
+            .objects
+            .iter()
+            .map(|o| ReportCard::load(&self.config, &run, o))
+            .collect();
+        let item_name = |id: &str| id.replace('_', " ");
+        egui::Frame::new()
+            .fill(theme::BG)
+            .inner_margin(egui::Margin::symmetric(24, 16))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(ReButton::new("Back to the 3D view").small())
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                        ui.add_space(8.0);
+                        let name = run
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        ui.label(
+                            RichText::new(format!("Site report · {name}"))
+                                .size(24.0)
+                                .strong(),
+                        );
+                        self.progress(ui);
+                        self.protocol(ui);
+                        ui.add_space(14.0);
+                        for (title, v) in [
+                            ("Fail", Verdict::Fail),
+                            ("Needs review", Verdict::NeedsReview),
+                            ("Pass", Verdict::Pass),
+                        ] {
+                            let group: Vec<&ReportCard> =
+                                cards.iter().filter(|c| c.site.final_verdict == v).collect();
+                            if group.is_empty() {
+                                continue;
+                            }
+                            theme::section(ui, &format!("{title}: {}", group.len()));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                                for c in group {
+                                    if report_card(ui, &noun, c, &mut self.thumbs, &item_name) {
+                                        open = Some(c.site.object.clone());
+                                    }
+                                }
+                            });
+                            ui.add_space(14.0);
+                        }
+                        if cards.is_empty() {
+                            ui.label(
+                                RichText::new(format!("No {noun} reviewed yet in this run."))
+                                    .color(theme::DIM),
+                            );
+                        }
+                    });
+            });
+        if let Some(object) = open {
+            self.page = Some(self.load(&run, &object));
+        }
+        if close {
+            self.report = false;
         }
         !close
     }
@@ -758,6 +863,124 @@ fn queue(
 }
 
 /// The title, the verdict, and what the review cost.
+/// What a report card shows of one object, read from its index and verdict.
+struct ReportCard {
+    site: SiteObject,
+    folder: PathBuf,
+    photo: Option<Frame>,
+    tag: Option<String>,
+    date: Option<Criterion>,
+    texts: Vec<String>,
+}
+
+impl ReportCard {
+    fn load(config: &ReviewConfig, run: &Path, site: &SiteObject) -> Self {
+        let index_path = config.index_path(run, &site.object);
+        let index = ImageIndex::load(&index_path).ok();
+        let verdict: Option<VerdictFile> = ObjectDir::open(run, &site.object).and_then(|d| {
+            let text = std::fs::read_to_string(d.path().join("verdict.json")).ok()?;
+            serde_json::from_str(&text).ok()
+        });
+        Self {
+            site: site.clone(),
+            folder: index_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+            photo: index.as_ref().and_then(best_photo).cloned(),
+            tag: index.as_ref().and_then(|i| {
+                let c = i.codes.iter().find(|c| c.readable)?;
+                Some(tag_name(&c.kind, c.id))
+            }),
+            date: verdict.as_ref().map(|v| v.outcome.label_in_date.clone()),
+            texts: verdict
+                .map(|v| v.texts.into_iter().map(|t| t.text).collect())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// One object's card in the report: photo, verdict, label, why, defects and text read; true
+/// when it was clicked.
+fn report_card(
+    ui: &mut egui::Ui,
+    noun: &str,
+    c: &ReportCard,
+    thumbs: &mut Thumbs,
+    item_name: &dyn Fn(&str) -> String,
+) -> bool {
+    let response = theme::card()
+        .show(ui, |ui| {
+            ui.set_width(300.0);
+            ui.set_min_height(330.0);
+            if let Some(frame) = &c.photo
+                && let Some(tex) = thumbs.get(ui.ctx(), &c.folder.join(&frame.file), 640)
+            {
+                ui.add(
+                    egui::Image::new(&tex)
+                        .uv(crop(frame))
+                        .fit_to_exact_size(egui::vec2(276.0, 170.0))
+                        .corner_radius(CornerRadius::same(4)),
+                );
+            }
+            ui.horizontal(|ui| {
+                let mut title = noun.to_owned();
+                if let Some(first) = title.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                ui.label(
+                    RichText::new(format!("{title} {}", c.site.object))
+                        .size(17.0)
+                        .strong(),
+                );
+                verdict_chip(ui, c.site.final_verdict, c.site.decided_by.as_deref());
+            });
+            ui.horizontal(|ui| match &c.tag {
+                Some(tag) => {
+                    ui.label(RichText::new(tag).strong());
+                    if let Some(date) = &c.date {
+                        let colour = match date.state {
+                            State::Ok => theme::SUCCESS,
+                            State::Defect => theme::ERROR,
+                            _ => theme::WARN,
+                        };
+                        chip(ui, date.reason.trim_end_matches('.'), colour, false);
+                    }
+                }
+                None => {
+                    chip(ui, "No label read", theme::FAINT, false);
+                }
+            });
+            if let Some(why) = c.site.reasons.first().or_else(|| c.site.unmet.first()) {
+                ui.add(
+                    egui::Label::new(RichText::new(why).size(12.5).color(theme::DIM)).truncate(),
+                );
+            }
+            if !c.site.defects.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for d in &c.site.defects {
+                        chip(ui, &item_name(d), theme::ERROR, true);
+                    }
+                });
+            }
+            if let Some(text) = c.texts.first() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Read: \u{201c}{text}\u{201d}"))
+                            .size(12.0)
+                            .italics()
+                            .color(theme::FAINT),
+                    )
+                    .truncate(),
+                );
+            }
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_text("Open its page");
+    response.clicked()
+}
+
 /// The object card: the best photo beside the id, the verdict, the stance and the label.
 fn card(
     ui: &mut egui::Ui,
