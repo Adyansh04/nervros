@@ -211,6 +211,8 @@ pub struct ReviewView {
     watcher: Option<tokio::task::JoinHandle<()>>,
     /// The site report is open (an object's page opens over it).
     report: bool,
+    /// The object models, for naming each card's closest model.
+    library: Vec<nervros_core::review::models::ModelEntry>,
 }
 
 impl Drop for ReviewView {
@@ -247,6 +249,11 @@ impl ReviewView {
         let config = profile.review.clone()?.resolved(profile.dir());
         let files = ReviewFiles::load(&config).map_err(|e| e.to_string());
         let operator = config.operator.clone().unwrap_or_default();
+        let library = config
+            .models
+            .as_deref()
+            .map(nervros_core::review::models::load)
+            .unwrap_or_default();
         Some(Self {
             files,
             operator,
@@ -264,6 +271,7 @@ impl ReviewView {
             found: Arc::new(Mutex::new(None)),
             watcher: None,
             report: false,
+            library,
         })
     }
 
@@ -708,7 +716,7 @@ impl ReviewView {
             .site
             .objects
             .iter()
-            .map(|o| ReportCard::load(&self.config, &run, o))
+            .map(|o| ReportCard::load(&self.config, &run, o, &self.library))
             .collect();
         let item_name = |id: &str| id.replace('_', " ");
         egui::Frame::new()
@@ -871,10 +879,17 @@ struct ReportCard {
     tag: Option<String>,
     date: Option<Criterion>,
     texts: Vec<String>,
+    /// The library's closest model, by the fitted box and the agreed type.
+    model: Option<String>,
 }
 
 impl ReportCard {
-    fn load(config: &ReviewConfig, run: &Path, site: &SiteObject) -> Self {
+    fn load(
+        config: &ReviewConfig,
+        run: &Path,
+        site: &SiteObject,
+        library: &[nervros_core::review::models::ModelEntry],
+    ) -> Self {
         let index_path = config.index_path(run, &site.object);
         let index = ImageIndex::load(&index_path).ok();
         let verdict: Option<VerdictFile> = ObjectDir::open(run, &site.object).and_then(|d| {
@@ -896,6 +911,10 @@ impl ReportCard {
             texts: verdict
                 .map(|v| v.texts.into_iter().map(|t| t.text).collect())
                 .unwrap_or_default(),
+            model: site.size.and_then(|size| {
+                nervros_core::review::models::pick(library, size, site.kind.as_deref())
+                    .map(|m| m.name.clone())
+            }),
         }
     }
 }
@@ -962,6 +981,13 @@ fn report_card(
                         chip(ui, &item_name(d), theme::ERROR, true);
                     }
                 });
+            }
+            if let Some(model) = &c.model {
+                ui.label(
+                    RichText::new(format!("Model: {model} (closest in the library)"))
+                        .size(12.0)
+                        .color(theme::FAINT),
+                );
             }
             if let Some(text) = c.texts.first() {
                 ui.add(
