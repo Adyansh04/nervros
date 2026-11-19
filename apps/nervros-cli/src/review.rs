@@ -8,7 +8,7 @@ use nervros_core::llm::Llm;
 use nervros_core::profile::Profile;
 use nervros_core::review::passes::{Decider, GeminiDecider};
 use nervros_core::review::store::{ReviewEvent, StepState, VerdictFile};
-use nervros_core::review::{ReviewConfig, ReviewFiles, protocol, today};
+use nervros_core::review::{ReviewConfig, ReviewFiles, protocol, safe_id, today};
 
 /// `nervros-cli review`'s arguments.
 #[derive(Debug, clap::Args)]
@@ -93,33 +93,71 @@ pub async fn review(profile_path: &Path, args: Args) -> Result<()> {
         println!("{}", page.display());
         return Ok(());
     }
-    let today = date.unwrap_or_else(today);
     let objects = match object {
+        // An id names a folder that a review clears: nothing outside the run.
+        Some(id) if !safe_id(id) => bail!("`{id}` is not an object id"),
         Some(id) => vec![id.to_owned()],
         None => config.objects(run),
     };
     if objects.is_empty() {
         bail!("{} holds no image index ({})", run.display(), config.index);
     }
-    if mode == Mode::RulesOnly {
-        for id in &objects {
-            summary(&files.reevaluate(&config, run, id, Some(&today))?);
-        }
-        return Ok(());
-    }
+    // The rules again, or a replay, apply on the date the review ran unless --today says.
+    let day = |id: &str| -> String {
+        date.clone()
+            .or_else(|| {
+                (mode != Mode::Live)
+                    .then(|| stored_today(run, id))
+                    .flatten()
+            })
+            .unwrap_or_else(today)
+    };
+    let mut failed = Vec::new();
     let llm = Llm::new(super::router(profile_path)?);
     let decider = config.decider.clone().map(|model| GeminiDecider {
         llm: &llm,
         model,
         resolution: config.decider_resolution.clone(),
     });
-    let mut reviewer = files.reviewer(&config, &llm, today, mode == Mode::Replay);
-    reviewer.decider = decider.as_ref().map(|d| d as &dyn Decider);
     for id in &objects {
-        let verdict = reviewer.review_object(run, id, &print).await?;
-        summary(&verdict);
+        let result = if mode == Mode::RulesOnly {
+            files
+                .reevaluate(&config, run, id, Some(&day(id)))
+                .map_err(anyhow::Error::from)
+        } else {
+            let mut reviewer = files.reviewer(&config, &llm, day(id), mode == Mode::Replay);
+            reviewer.decider = decider.as_ref().map(|d| d as &dyn Decider);
+            reviewer
+                .review_object(run, id, &print)
+                .await
+                .map_err(anyhow::Error::from)
+        };
+        // One object's failure must not leave the rest unreviewed.
+        match result {
+            Ok(verdict) => summary(&verdict),
+            Err(e) => {
+                eprintln!("{id}: {e:#}");
+                failed.push(id.as_str());
+            }
+        }
+    }
+    if !failed.is_empty() {
+        bail!(
+            "{} of {} objects failed: {}",
+            failed.len(),
+            objects.len(),
+            failed.join(", ")
+        );
     }
     Ok(())
+}
+
+/// The date `id`'s stored verdict was reached on, if it has one.
+fn stored_today(run: &Path, id: &str) -> Option<String> {
+    let text = std::fs::read_to_string(run.join("review").join(id).join("verdict.json")).ok()?;
+    serde_json::from_str::<VerdictFile>(&text)
+        .ok()
+        .map(|v| v.today)
 }
 
 /// One line per finished step, as the chat card shows it.
