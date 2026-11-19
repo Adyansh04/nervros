@@ -502,15 +502,39 @@ fn ok_shortfall(
         !oks.iter()
             .any(|f| f.pass == Pass::Confirm && f.band == Some(b))
     });
-    // Sides count only from looks at the parts, not from a decision model's batch.
-    let sides: BTreeSet<Side> = oks
-        .iter()
-        .filter(|f| matches!(f.pass, Pass::Screening | Pass::Zoom | Pass::Confirm))
-        .flat_map(|f| f.sides.iter().copied())
-        .collect();
+    // Sides count only from looks at the parts, not from a decision model's batch, and per band:
+    // the front of the top says nothing of the back of the bottom.
+    let sides_in = |band: Band| -> BTreeSet<Side> {
+        oks.iter()
+            .filter(|f| {
+                matches!(f.pass, Pass::Screening | Pass::Zoom | Pass::Confirm)
+                    && f.band == Some(band)
+            })
+            .flat_map(|f| f.sides.iter().copied())
+            .collect()
+    };
     let needed = usize::from(item.sides_required).min(max_sides);
+    let few_sides = item
+        .bands
+        .iter()
+        .copied()
+        .map(|b| (b, sides_in(b).len()))
+        .find(|(_, n)| *n < needed);
     let cannot_see = answers.iter().any(|f| f.status == Status::CannotSee);
-    if let Some((band, n)) = short {
+    // A closer look or the second model not seeing a band is a doubt the oks do not answer.
+    let unseen = item.bands.iter().copied().find(|&b| {
+        answers.iter().any(|f| {
+            f.status == Status::CannotSee
+                && matches!(f.pass, Pass::Zoom | Pass::Confirm)
+                && f.band == Some(b)
+        })
+    });
+    if let Some(band) = unseen {
+        Some(format!(
+            "a closer look could not see its {} part",
+            band.name()
+        ))
+    } else if let Some((band, n)) = short {
         Some(if cannot_see {
             format!(
                 "its {} part could not be seen in every image set",
@@ -528,8 +552,11 @@ fn ok_shortfall(
             "the second model did not confirm its {} part",
             band.name()
         ))
-    } else if sides.len() < needed {
-        Some(format!("seen from {} of {needed} sides", sides.len()))
+    } else if let Some((band, n)) = few_sides {
+        Some(format!(
+            "its {} part was seen from {n} of {needed} sides",
+            band.name()
+        ))
     } else {
         None
     }
@@ -661,18 +688,33 @@ fn label(i: &Inputs) -> (Criterion, Criterion) {
 }
 
 /// The operator's decisions, latest per key, applied to the verdict.
-fn apply_decisions(i: &Inputs, outcome: &mut Outcome) {
+/// The decision that stands for each key: the newest, unless a retract withdrew it.
+pub(crate) fn standing(decisions: &[Decision]) -> BTreeMap<&str, &Decision> {
     let mut latest: BTreeMap<&str, &Decision> = BTreeMap::new();
-    for d in i.decisions {
+    for d in decisions {
         if d.decision == DecisionKind::Retract {
             latest.remove(d.key.as_str());
         } else {
             latest.insert(d.key.as_str(), d);
         }
     }
+    latest
+}
+
+fn apply_decisions(i: &Inputs, outcome: &mut Outcome) {
+    let latest = standing(i.decisions);
     if let Some(d) = latest.values().find(|d| d.decision == DecisionKind::Defect) {
         outcome.final_verdict = Verdict::Fail;
         outcome.decided_by = Some(d.by.clone());
+        // Why it fails, first: the operator's finding, not the robot's doubts beside it.
+        let note = if d.note.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", d.note)
+        };
+        outcome
+            .reasons
+            .insert(0, format!("{}: defect, decided by {}{note}", d.key, d.by));
         if let Some(c) = outcome.criteria.iter_mut().find(|c| c.item == d.key) {
             c.state = State::Defect;
             c.reason = format!("defect, decided by {}", d.by);
@@ -1063,11 +1105,60 @@ mod tests {
         let o = case.run();
         assert_eq!(o.final_verdict, Verdict::Fail);
         assert_eq!(state(&o, "feet"), State::Defect);
+        assert_eq!(o.reasons[0], "feet: defect, decided by Ana");
 
         let mut case = Case::sound();
         case.register = Some(register("2026-03-01"));
         case.decisions = vec![decide("label_in_date", DecisionKind::Ok)];
         assert_eq!(case.run().final_verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn a_closer_look_that_cannot_see_a_part_is_a_doubt() {
+        let mut case = Case::sound();
+        // A screening set that could not see it leaves the other sets' oks standing.
+        case.findings.push(answer(
+            "feet",
+            Status::CannotSee,
+            Pass::Screening,
+            ImageSet::A,
+        ));
+        assert_eq!(state(&case.run(), "feet"), State::Ok);
+        case.findings
+            .push(answer("feet", Status::CannotSee, Pass::Zoom, ImageSet::A));
+        let o = case.run();
+        assert_eq!(state(&o, "feet"), State::Uncertain);
+        assert_eq!(o.verdict, Verdict::NeedsReview);
+    }
+
+    #[test]
+    fn sides_count_per_band() {
+        let mut checklist = small();
+        let feet = checklist.items.iter_mut().find(|i| i.id == "feet").unwrap();
+        feet.bands = vec![Band::Bottom, Band::Middle];
+        let mut case = Case::sound();
+        let feet: Vec<Finding> = case
+            .findings
+            .iter()
+            .filter(|f| f.item == "feet")
+            .cloned()
+            .collect();
+        case.findings.retain(|f| f.item != "feet");
+        // Four sides in all, but each band from two.
+        for (band, sides) in [
+            (Band::Bottom, [Side::Front, Side::Left]),
+            (Band::Middle, [Side::Back, Side::Right]),
+        ] {
+            for f in &feet {
+                let mut f = f.clone();
+                f.band = Some(band);
+                f.sides = sides.into();
+                case.findings.push(f);
+            }
+        }
+        let o = case.run_with(&checklist);
+        assert_eq!(state(&o, "feet"), State::Uncertain);
+        assert!(o.unmet[0].sentence.contains("2 of 4 sides"), "{o:#?}");
     }
 
     #[test]

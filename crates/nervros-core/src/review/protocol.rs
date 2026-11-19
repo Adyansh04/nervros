@@ -497,12 +497,27 @@ pub fn export(
             source,
         })
     };
-    let site = Site::gather(run, |id| config.index_path(run, id));
+    let site = Site::gather(run, config);
     let mut rows = String::new();
     for o in &site.objects {
+        let why = o
+            .reasons
+            .first()
+            .or_else(|| o.unmet.first())
+            .cloned()
+            .unwrap_or_default();
         let text =
             std::fs::read_to_string(run.join("review").join(&o.object).join("verdict.json")).ok();
         let Some(v) = text.and_then(|t| serde_json::from_str::<VerdictFile>(&t).ok()) else {
+            // Listed without a sheet: a found object is never left off the protocol.
+            let _ = write!(
+                rows,
+                "<tr><td>{}</td><td class=\"{}\">{}</td><td>{}</td></tr>",
+                esc(&o.object),
+                class(o.final_verdict),
+                esc(texts.verdict(o.final_verdict)),
+                esc(&why)
+            );
             continue;
         };
         let index = ImageIndex::load(&config.index_path(run, &o.object)).ok();
@@ -517,12 +532,6 @@ pub fn export(
             &format!("{}.html", o.object),
             &sheet(&v, index.as_ref(), files, (&texts, lang, &seal), &frames_at),
         )?;
-        let why = o
-            .reasons
-            .first()
-            .or_else(|| o.unmet.first())
-            .cloned()
-            .unwrap_or_default();
         let _ = write!(
             rows,
             "<tr><td><a href=\"{0}.html\">{0}</a></td><td class=\"{1}\">{2}</td><td>{3}</td></tr>",

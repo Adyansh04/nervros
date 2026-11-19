@@ -344,7 +344,7 @@ impl Reviewer<'_> {
                 .await;
         }
 
-        let decisions = st.dir.decisions();
+        let decisions = st.dir.decisions()?;
         let outcome = self.evaluate(&index, &st, &decisions);
         st.dir.findings(&Findings {
             findings: st.findings.clone(),
@@ -932,11 +932,17 @@ impl Reviewer<'_> {
                     )
                 };
                 let shots = batch.shots.clone();
-                match self
-                    .asker
-                    .ask(role, &preamble, &text, shots, &ask::schema())
-                    .await
-                {
+                // A hung call must not outlast its own limit, nor with it the object's.
+                let asked = tokio::time::timeout(
+                    std::time::Duration::from_secs(self.rules.call_timeout_s),
+                    self.asker
+                        .ask(role, &preamble, &text, shots, &ask::schema()),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(format!("no answer within {} s", self.rules.call_timeout_s))
+                });
+                match asked {
                     Ok(answer) => {
                         let usd = self.asker.usd(&answer);
                         st.usd += usd;
@@ -1042,16 +1048,32 @@ impl Reviewer<'_> {
             };
             seen_text(&mut st.texts, t.text.trim(), &frame.id, &model);
         }
+        // Images the reply itself calls unusable show nothing, whatever an answer cites.
+        let unusable: Vec<&str> = reply
+            .images
+            .iter()
+            .filter(|n| !n.usable)
+            .map(|n| n.image.as_str())
+            .collect();
         for a in &reply.items {
             let cited: Vec<&Frame> = a
                 .images
                 .iter()
+                .filter(|l| !unusable.contains(&l.as_str()))
                 .filter_map(|l| letters.iter().position(|s| s == l).map(|i| batch.frames[i]))
                 .collect();
-            let seen = if cited.is_empty() {
-                batch.frames.clone()
+            // An answer citing no usable image keeps the batch as its evidence but is seen from
+            // no side: an ok must show where it was seen to count towards the sides.
+            let (sides, evidence) = if cited.is_empty() {
+                (
+                    std::collections::BTreeSet::new(),
+                    batch.frames.iter().map(|f| f.id.clone()).collect(),
+                )
             } else {
-                cited
+                (
+                    cited.iter().map(|f| f.side).collect(),
+                    cited.iter().map(|f| f.id.clone()).collect(),
+                )
             };
             st.findings.push(Finding {
                 band,
@@ -1061,8 +1083,8 @@ impl Reviewer<'_> {
                 pass,
                 set,
                 model: model.clone(),
-                sides: seen.iter().map(|f| f.side).collect(),
-                evidence: seen.iter().map(|f| f.id.clone()).collect(),
+                sides,
+                evidence,
                 observation: a.observation.clone(),
             });
         }
@@ -1351,6 +1373,34 @@ mod tests {
         }
     }
 
+    /// As [`Fake`], but no answer cites an image.
+    struct CitesNothing;
+
+    #[async_trait]
+    impl Asker for CitesNothing {
+        async fn ask(
+            &self,
+            role: Role,
+            preamble: &str,
+            prompt: &str,
+            shots: Vec<Shot>,
+            schema: &schemars::Schema,
+        ) -> Result<Answer, String> {
+            let mut answer = Fake.ask(role, preamble, prompt, shots, schema).await?;
+            let mut reply: serde_json::Value =
+                serde_json::from_str(&answer.text).map_err(|e| e.to_string())?;
+            for item in reply["items"].as_array_mut().into_iter().flatten() {
+                item["images"] = serde_json::json!([]);
+            }
+            answer.text = reply.to_string();
+            Ok(answer)
+        }
+
+        fn usd(&self, _: &Answer) -> f64 {
+            0.0
+        }
+    }
+
     /// A decision model that gives the feet 0.95 and every other item 0.02; or fails.
     struct Decides(bool);
 
@@ -1479,6 +1529,36 @@ mod tests {
             .filter(|c| c.pass == Pass::Recheck)
             .count();
         assert_eq!(rechecks, 2, "one look per image set");
+        std::fs::remove_dir_all(run).unwrap();
+    }
+
+    #[tokio::test]
+    async fn oks_that_cite_no_image_are_seen_from_no_side() {
+        let run = std::env::temp_dir().join(format!("review-cites-{}", std::process::id()));
+        let (config, rules, prompts) = fixture(&run);
+        let checklist = small();
+        let reviewer = Reviewer {
+            config: &config,
+            checklist: &checklist,
+            rules: &rules,
+            prompts: &prompts,
+            register: None,
+            asker: &CitesNothing,
+            today: "2026-11-18".to_owned(),
+            replay: false,
+            hashes: Vec::new(),
+            stop: None,
+            decider: None,
+        };
+        let verdict = reviewer.review_object(&run, "L1", &|_| {}).await.unwrap();
+        let feet = verdict
+            .outcome
+            .criteria
+            .iter()
+            .find(|c| c.item == "feet")
+            .unwrap();
+        assert_eq!(feet.state, rules::State::Uncertain, "{feet:#?}");
+        assert!(feet.reason.contains("sides"), "{}", feet.reason);
         std::fs::remove_dir_all(run).unwrap();
     }
 

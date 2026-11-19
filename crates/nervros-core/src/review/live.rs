@@ -144,17 +144,15 @@ impl Shared {
                 });
             }
         };
-        let verdict = reviewer
-            .review_object(run, object, &emit)
-            .await
-            .map_err(|e| e.to_string())?;
+        let verdict = reviewer.review_object(run, object, &emit).await;
+        // Also after a failure: its row then says NEEDS_REVIEW instead of an old verdict.
         self.publish(run).await;
-        Ok(verdict)
+        verdict.map_err(|e| e.to_string())
     }
 
     /// Rewrites `site.json` from the run's verdicts and publishes the pins and the verdicts.
     async fn publish(&self, run: &std::path::Path) {
-        let site = Site::gather(run, |id| self.config.index_path(run, id));
+        let site = Site::gather(run, &self.config);
         if let Err(e) = site.write(run) {
             tracing::warn!(error = %e, "the review's site summary was not written");
         }
@@ -199,14 +197,26 @@ impl Shared {
     }
 }
 
+/// An object's pin number, below 2^20: the same whatever the site's rows and their order, so a
+/// click on a pin published earlier still names its object.
+#[must_use]
+pub fn pin_id(object: &str) -> usize {
+    // FNV-1a, folded to 20 bits; a defect marker's 100 k + n stays inside an i32.
+    let hash = object.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    usize::try_from((hash >> 20) ^ (hash & 0xf_ffff)).unwrap_or(0) & 0xf_ffff
+}
+
 /// A pin per reviewed object in its verdict's colour, 0.4 m above its box, with its id and
 /// verdict as text, and a red marker per defect at its item's band height (a band, not a found
-/// spot: the answers cite frames, not pixels), numbered `100 k + n` for object `k`; the first
-/// marker clears what an earlier set left.
+/// spot: the answers cite frames, not pixels), numbered `100 k + n` for the object's pin number
+/// `k` ([`pin_id`]); the first marker clears what an earlier set left.
 fn pins(site: &Site, frame: &str, checklist: Option<&Checklist>) -> Value {
     let header = json!({ "frame_id": frame, "stamp": { "sec": 0, "nanosec": 0 } });
     let mut markers = vec![json!({ "header": header, "action": 3 })];
-    for (k, o) in site.objects.iter().enumerate() {
+    for o in &site.objects {
+        let k = pin_id(&o.object);
         let (Some([px, py, pz, yaw]), Some([_, _, height])) = (o.pose, o.size) else {
             continue;
         };
@@ -376,7 +386,7 @@ impl Tool for StatusTool {
             Err(e) => return ToolOutcome::failed(e),
         };
         let config = &self.shared.config;
-        let site = Site::gather(&run, |id| config.index_path(&run, id));
+        let site = Site::gather(&run, config);
         let wanted = args.get("object").and_then(Value::as_str);
         let objects: Vec<&SiteObject> = site
             .objects
@@ -561,6 +571,7 @@ mod tests {
             unmet: Vec::new(),
             calls: 3,
             usd: 0.0,
+            unreviewed: false,
             pose,
             size: Some([1.0, 0.6, 2.0]),
             overview: None,
@@ -603,6 +614,7 @@ mod tests {
                 unmet: Vec::new(),
                 calls: 3,
                 usd: 0.0,
+                unreviewed: false,
                 pose: Some([1.0, 2.0, 1.0, 0.0]),
                 size: Some([1.0, 0.6, 2.0]),
                 overview: None,
@@ -632,6 +644,7 @@ mod tests {
         assert_eq!(defects[0]["pose"]["position"]["z"], json!(0.2));
         assert_eq!(defects[1]["pose"]["position"]["z"], json!(1.0));
         assert_eq!(defects[1]["pose"]["position"]["x"], json!(1.25));
-        assert_eq!(defects[1]["id"], 1);
+        assert_eq!(defects[1]["id"], json!(pin_id("L2") * 100 + 1));
+        assert!(pin_id("L2") < 1 << 20 && pin_id("L1") != pin_id("L2"));
     }
 }

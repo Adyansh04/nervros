@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::ReviewError;
 use super::ask::Reply;
-use super::rules::{Decision, Finding, ImageSet, Outcome, Pass, TypeAnswer, Verdict};
+use super::rules::{Decision, DecisionKind, Finding, ImageSet, Outcome, Pass, TypeAnswer, Verdict};
+use super::{ReviewConfig, ReviewError};
 use crate::write_atomic;
 
 /// An image as a step sent it.
@@ -218,6 +218,9 @@ pub struct SiteObject {
     /// The type both overview answers named, if they agreed.
     #[serde(default)]
     pub kind: Option<String>,
+    /// No verdict yet: not reviewed, under review, or its review failed (`NEEDS_REVIEW` then).
+    #[serde(default)]
+    pub unreviewed: bool,
 }
 
 /// `<run>/review/site.json`: every reviewed object of a run, `FAIL` first, then `NEEDS_REVIEW`,
@@ -233,44 +236,88 @@ pub struct Site {
 }
 
 impl Site {
-    /// Gathers the verdicts under `<run>/review/`, with each object's pose from its image index
-    /// (`index_of` gives an object's index file).
+    /// Gathers the verdicts under `<run>/review/`, with each object's pose from its image index.
+    /// Every object with an image index or a review folder has a row: one without a readable
+    /// verdict (not reviewed yet, under review, or its review failed) is `NEEDS_REVIEW`, saying
+    /// so, so the list never looks complete when it is not.
     #[must_use]
-    pub fn gather(run: &Path, index_of: impl Fn(&str) -> PathBuf) -> Self {
-        let mut objects: Vec<SiteObject> = std::fs::read_dir(run.join("review"))
+    pub fn gather(run: &Path, config: &ReviewConfig) -> Self {
+        let mut ids: std::collections::BTreeSet<String> = config.objects(run).into_iter().collect();
+        // An object's folder has calls/ from its first review; protocol-* and site.json do not.
+        ids.extend(
+            std::fs::read_dir(run.join("review"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().join("calls").is_dir())
+                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                .filter(|id| super::safe_id(id)),
+        );
+        let mut objects: Vec<SiteObject> = ids
             .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| std::fs::read_to_string(e.path().join("verdict.json")).ok())
-            .filter_map(|t| serde_json::from_str::<VerdictFile>(&t).ok())
-            .map(|v| {
-                let index = super::index::ImageIndex::load(&index_of(&v.object)).ok();
+            .map(|id| {
+                let index_path = config.index_path(run, &id);
+                let index = super::index::ImageIndex::load(&index_path).ok();
                 let overview = index.as_ref().and_then(|i| {
                     let frame = i.frames.iter().find(|f| f.overview)?;
-                    let folder = index_of(&v.object).parent()?.join(&frame.file);
-                    Some(folder.strip_prefix(run).ok()?.display().to_string())
+                    let file = index_path.parent()?.join(&frame.file);
+                    Some(file.strip_prefix(run).ok()?.display().to_string())
                 });
-                SiteObject {
-                    object: v.object.clone(),
-                    verdict: v.outcome.verdict,
-                    final_verdict: v.outcome.final_verdict,
-                    decided_by: v.outcome.decided_by.clone(),
-                    reasons: v.outcome.reasons.clone(),
-                    unmet: v.outcome.unmet.iter().map(|u| u.sentence.clone()).collect(),
-                    calls: v.calls,
-                    usd: v.usd,
-                    pose: index.as_ref().and_then(|i| i.pose),
-                    size: index.as_ref().and_then(|i| i.size),
-                    overview,
-                    kind: v.outcome.agreed_type.clone(),
-                    defects: v
-                        .outcome
-                        .criteria
-                        .iter()
-                        .filter(|c| c.state == super::rules::State::Defect)
-                        .map(|c| c.item.clone())
-                        .collect(),
-                }
+                let path = run.join("review").join(&id).join("verdict.json");
+                let verdict = std::fs::read_to_string(&path)
+                    .map_err(|_| {
+                        "not reviewed: no verdict yet (not started, under way, or the review \
+                         failed)"
+                            .to_owned()
+                    })
+                    .and_then(|t| {
+                        serde_json::from_str::<VerdictFile>(&t)
+                            .map_err(|e| format!("its verdict cannot be read: {e}"))
+                    });
+                let mut row = match verdict {
+                    Ok(v) => SiteObject {
+                        object: id,
+                        verdict: v.outcome.verdict,
+                        final_verdict: v.outcome.final_verdict,
+                        decided_by: v.outcome.decided_by.clone(),
+                        reasons: v.outcome.reasons.clone(),
+                        unmet: v.outcome.unmet.iter().map(|u| u.sentence.clone()).collect(),
+                        calls: v.calls,
+                        usd: v.usd,
+                        pose: None,
+                        size: None,
+                        overview: None,
+                        kind: v.outcome.agreed_type.clone(),
+                        unreviewed: false,
+                        defects: v
+                            .outcome
+                            .criteria
+                            .iter()
+                            .filter(|c| c.state == super::rules::State::Defect)
+                            .map(|c| c.item.clone())
+                            .collect(),
+                    },
+                    Err(why) => SiteObject {
+                        object: id,
+                        verdict: Verdict::NeedsReview,
+                        final_verdict: Verdict::NeedsReview,
+                        decided_by: None,
+                        reasons: Vec::new(),
+                        unmet: vec![why],
+                        calls: 0,
+                        usd: 0.0,
+                        pose: None,
+                        size: None,
+                        overview: None,
+                        kind: None,
+                        unreviewed: true,
+                        defects: Vec::new(),
+                    },
+                };
+                row.pose = index.as_ref().and_then(|i| i.pose);
+                row.size = index.as_ref().and_then(|i| i.size);
+                row.overview = overview;
+                row
             })
             .collect();
         let rank = |v: Verdict| match v {
@@ -339,17 +386,25 @@ impl ObjectDir {
     }
 
     /// Clears an earlier review's timeline, findings and verdict, and its calls and crops unless
-    /// `keep_calls` (a replay reads them). A replay keeps the operator's decisions; a fresh review
-    /// sets them aside in `decisions-previous.json`, as they answered the last review's doubts.
+    /// `keep_calls` (a replay reads them). A replay keeps the operator's decisions. A fresh review
+    /// keeps the defects the operator found, which stand until they retract them, and adds the
+    /// rest to `decisions-previous.json`, as those answered the last review's doubts.
     ///
     /// # Errors
     ///
-    /// When a file cannot be removed.
+    /// When a file cannot be removed or written, or `decisions.json` cannot be read.
     pub fn restart(&self, keep_calls: bool) -> Result<(), ReviewError> {
-        let decisions = self.dir.join("decisions.json");
-        if !keep_calls && decisions.is_file() {
-            let aside = self.dir.join("decisions-previous.json");
-            std::fs::rename(&decisions, &aside).map_err(|e| io(&decisions, e))?;
+        if !keep_calls && self.dir.join("decisions.json").is_file() {
+            let all = self.decisions()?;
+            let kept: Vec<Decision> = super::rules::standing(&all)
+                .into_values()
+                .filter(|d| d.decision == DecisionKind::Defect)
+                .cloned()
+                .collect();
+            let mut aside = read_decisions(&self.dir.join("decisions-previous.json"))?;
+            aside.extend(all.into_iter().filter(|d| !kept.contains(d)));
+            self.json("decisions-previous.json", &aside)?;
+            self.json("decisions.json", &kept)?;
         }
         for name in ["timeline.ndjson", "findings.json", "verdict.json"] {
             let path = self.dir.join(name);
@@ -478,23 +533,36 @@ impl ObjectDir {
     }
 
     /// The operator's decisions, oldest first; none when there is no file.
-    #[must_use]
-    pub fn decisions(&self) -> Vec<Decision> {
-        std::fs::read_to_string(self.dir.join("decisions.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+    ///
+    /// # Errors
+    ///
+    /// When the file exists but cannot be read or parsed: reading it as no decisions would drop
+    /// an operator's defect.
+    pub fn decisions(&self) -> Result<Vec<Decision>, ReviewError> {
+        read_decisions(&self.dir.join("decisions.json"))
     }
 
     /// Appends an operator decision to `decisions.json`.
     ///
     /// # Errors
     ///
-    /// When it cannot be written.
+    /// When the file cannot be read or written.
     pub fn decide(&self, decision: Decision) -> Result<(), ReviewError> {
-        let mut all = self.decisions();
+        let mut all = self.decisions()?;
         all.push(decision);
         self.json("decisions.json", &all)
+    }
+}
+
+/// A decisions file's contents; none when there is no file.
+fn read_decisions(path: &Path) -> Result<Vec<Decision>, ReviewError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| ReviewError::Parse {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(io(path, e)),
     }
 }
 
@@ -519,7 +587,7 @@ mod tests {
         assert!(text.contains("\"event\":\"started\""));
         dir.restart(false).unwrap();
         assert!(!dir.path().join("timeline.ndjson").exists());
-        assert!(dir.decisions().is_empty());
+        assert!(dir.decisions().unwrap().is_empty());
         for by in ["Ana", "Ben"] {
             dir.decide(Decision {
                 key: "feet".to_owned(),
@@ -532,14 +600,72 @@ mod tests {
         }
         dir.restart(true).unwrap();
         assert_eq!(
-            dir.decisions().len(),
+            dir.decisions().unwrap().len(),
             2,
             "a replay keeps the operator's decisions"
         );
         dir.restart(false).unwrap();
-        assert!(dir.decisions().is_empty(), "a fresh review sets them aside");
+        assert!(
+            dir.decisions().unwrap().is_empty(),
+            "a fresh review sets the oks aside"
+        );
         assert!(dir.path().join("decisions-previous.json").exists());
         assert_eq!(sha256(b"abc").len(), 64);
+
+        // A defect the operator found stands over a fresh review until they retract it.
+        let decision = |key: &str, decision| Decision {
+            key: key.to_owned(),
+            decision,
+            by: "Ana".to_owned(),
+            at: "now".to_owned(),
+            note: String::new(),
+        };
+        dir.decide(decision("feet", DecisionKind::Defect)).unwrap();
+        dir.decide(decision("rungs", DecisionKind::Defect)).unwrap();
+        dir.decide(decision("rungs", DecisionKind::Retract))
+            .unwrap();
+        dir.restart(false).unwrap();
+        assert_eq!(
+            dir.decisions().unwrap(),
+            [decision("feet", DecisionKind::Defect)]
+        );
+        let aside = read_decisions(&dir.path().join("decisions-previous.json")).unwrap();
+        assert_eq!(aside.len(), 4, "the set-aside decisions accumulate");
+
+        // An unreadable file is an error, never no decisions.
+        std::fs::write(dir.path().join("decisions.json"), b"[{").unwrap();
+        assert!(dir.decisions().is_err());
+        assert!(dir.decide(decision("feet", DecisionKind::Ok)).is_err());
+        assert!(dir.restart(false).is_err());
+        std::fs::remove_dir_all(run).unwrap();
+    }
+
+    #[test]
+    fn every_object_with_an_index_or_a_review_folder_has_a_row() {
+        let run = std::env::temp_dir().join(format!("review-site-{}", std::process::id()));
+        std::fs::create_dir_all(run.join("evidence/L1")).unwrap();
+        std::fs::write(run.join("evidence/L1/index.json"), b"{}").unwrap();
+        // A review that never wrote its verdict, and the protocol's folder beside it.
+        ObjectDir::create(&run, "L2").unwrap();
+        std::fs::create_dir_all(run.join("review/protocol-en")).unwrap();
+        let config: ReviewConfig =
+            toml::from_str("runs = \"/r\"\nchecklist = \"c\"\nrules = \"r\"\nprompts = \"p\"")
+                .unwrap();
+        let site = Site::gather(&run, &config);
+        let rows: Vec<(&str, Verdict)> = site
+            .objects
+            .iter()
+            .map(|o| (o.object.as_str(), o.final_verdict))
+            .collect();
+        assert_eq!(
+            rows,
+            [("L1", Verdict::NeedsReview), ("L2", Verdict::NeedsReview)]
+        );
+        assert!(
+            site.objects
+                .iter()
+                .all(|o| o.unmet[0].starts_with("not reviewed"))
+        );
         std::fs::remove_dir_all(run).unwrap();
     }
 }

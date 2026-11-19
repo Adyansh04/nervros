@@ -190,6 +190,16 @@ impl Checklist {
             if item.asked() && item.question.trim().is_empty() {
                 return Err(format!("item `{}` is asked but has no question", item.id));
             }
+            // An item no model is asked about would never block a pass.
+            if item.mandatory && !item.asked() {
+                return Err(format!(
+                    "item `{}` is mandatory, but no photo shows it (photo = \"no\")",
+                    item.id
+                ));
+            }
+        }
+        if !self.items.iter().any(|i| i.mandatory && i.asked()) {
+            return Err("no mandatory item is asked: nothing would decide a pass".to_owned());
         }
         if !(self.bands.bottom_m > 0.0 && self.bands.top_m > 0.0) {
             return Err("the bands' heights must be positive".to_owned());
@@ -299,6 +309,23 @@ pub(crate) mod tests {
         assert!(c.validate().unwrap_err().contains("no question"));
         assert!(
             toml::from_str::<Checklist>(&SMALL.replace("mandatory = true", "must = 1")).is_err()
+        );
+        // edges is not asked: mandatory, it could never block a pass.
+        let unasked: Checklist =
+            toml::from_str(&SMALL.replace("mandatory = false", "mandatory = true")).unwrap();
+        assert!(
+            unasked
+                .validate()
+                .unwrap_err()
+                .contains("no photo shows it")
+        );
+        let nothing: Checklist =
+            toml::from_str(&SMALL.replace("mandatory = true", "mandatory = false")).unwrap();
+        assert!(
+            nothing
+                .validate()
+                .unwrap_err()
+                .contains("no mandatory item")
         );
     }
 

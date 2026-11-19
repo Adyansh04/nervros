@@ -42,9 +42,9 @@ fn tally(found: Option<usize>, inspected: usize, reviewed: usize) -> String {
     }
 }
 
-/// The object number of the review pin an entity path draws: the viewer puts a marker layer's
+/// The pin number of the review pin an entity path draws: the viewer puts a marker layer's
 /// markers at `world/layers/<layer>/<namespace>/<id>`; the review's pins are namespaces `verdict`
-/// and `verdict_text` (id k) and `defect` and `defect_text` (id 100 k + n).
+/// and `verdict_text` (id k, the object's `pin_id`) and `defect` and `defect_text` (id 100 k + n).
 pub(crate) fn pin_number(path: &str) -> Option<usize> {
     let mut parts = path.trim_start_matches('/').split('/');
     let (Some("world"), Some("layers"), Some(_), Some(ns), Some(k)) = (
@@ -327,7 +327,7 @@ impl ReviewView {
             return;
         };
         self.objects = self.config.objects(&run);
-        self.site = Site::gather(&run, |id| self.config.index_path(&run, id));
+        self.site = Site::gather(&run, &self.config);
         if let Some(object) = self.page.as_ref().map(|p| p.object.clone()) {
             let enlarged = self.page.as_mut().and_then(|p| p.enlarged.take());
             self.page = Some(Page {
@@ -352,10 +352,14 @@ impl ReviewView {
         }
     }
 
-    /// The object verdict pin `k` stands for: the review numbers its pins in `site.json`'s order.
+    /// The object whose verdict pin is number `k` (the review's `pin_id`).
     pub fn pinned(&mut self, k: usize) -> Option<String> {
         self.refresh(true);
-        self.site.objects.get(k).map(|o| o.object.clone())
+        self.site
+            .objects
+            .iter()
+            .find(|o| nervros_core::review::live::pin_id(&o.object) == k)
+            .map(|o| o.object.clone())
     }
 
     /// Opens an object's page.
@@ -574,8 +578,12 @@ impl ReviewView {
         let found = *nervros_ros::lock(&self.found);
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(tally(found, self.objects.len(), self.site.objects.len()))
-                    .color(theme::DIM),
+                RichText::new(tally(
+                    found,
+                    self.objects.len(),
+                    self.site.objects.iter().filter(|o| !o.unreviewed).count(),
+                ))
+                .color(theme::DIM),
             );
             for v in [Verdict::Fail, Verdict::NeedsReview, Verdict::Pass] {
                 chip(ui, &format!("{} {}", count(v), word(v)), colour(v), true);
@@ -804,13 +812,14 @@ impl ReviewView {
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e.clone()),
         };
-        if let Err(e) = applied {
-            self.error = Some(format!("the decision was not kept: {e}"));
-        }
-        if let Err(e) = Site::gather(run, |id| self.config.index_path(run, id)).write(run) {
+        if let Err(e) = Site::gather(run, &self.config).write(run) {
             tracing::warn!(error = %e, "the review's site summary was not written");
         }
         self.refresh(true);
+        // After the refresh, which clears the page's error: the operator must see it.
+        if let Err(e) = applied {
+            self.error = Some(format!("the decision was not kept: {e}"));
+        }
     }
 }
 

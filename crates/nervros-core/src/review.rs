@@ -246,7 +246,7 @@ impl ReviewFiles {
             .map(str::to_owned)
             .or_else(|| old.as_ref().map(|v| v.today.clone()))
             .unwrap_or_else(self::today);
-        let decisions = dir.decisions();
+        let decisions = dir.decisions()?;
         let outcome = rules::evaluate(&rules::Inputs {
             checklist: &self.checklist,
             rules: &self.rules,

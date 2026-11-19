@@ -357,10 +357,11 @@ pub fn validate(
     Ok(())
 }
 
-/// Whether an answer says what the photos show before its status: a seen part takes a few
-/// words (an "ok" over "x" is no observation); "cannot see" needs none.
+/// Whether an answer says what the photos show before its status: an ok takes a few words (an
+/// "ok" over "x" is no observation); "cannot see" needs none, and a defect claim, however short,
+/// is never thrown away for its wording.
 fn described(a: &ItemAnswer) -> bool {
-    a.status == Said::CannotSee || a.observation.split_whitespace().count() >= 3
+    a.status != Said::Ok || a.observation.split_whitespace().count() >= 3
 }
 
 /// The usable part of a reply that failed [`validate`]: the answers to items asked, once each,
@@ -376,6 +377,13 @@ pub fn salvage(
 ) -> Option<Reply> {
     let known = |l: &str| letters.iter().any(|s| s == l);
     let in_range = |b: &Box1000| b.iter().all(|v| *v <= 1000) && b[0] < b[2] && b[1] < b[3];
+    // A defect claim is kept even without its kind, and wins over another answer to its item.
+    for a in &mut reply.items {
+        if a.status == Said::Defect && a.defect_kind == DefectKind::None {
+            a.defect_kind = DefectKind::Other;
+        }
+    }
+    reply.items.sort_by_key(|a| a.status != Said::Defect);
     let mut seen = BTreeSet::new();
     reply.items.retain(|a| {
         items.contains(&a.item.as_str())
@@ -468,6 +476,23 @@ mod tests {
                 .contains("say what")
         );
         assert!(salvage(bare, &["feet"], &letters, None).is_none());
+    }
+
+    #[test]
+    fn a_defect_claim_survives_salvage_short_kindless_or_answered_twice() {
+        let letters = vec!["A".to_owned()];
+        let mut reply = parse(GOOD).unwrap();
+        let mut defect = reply.items[0].clone();
+        defect.status = Said::Defect;
+        defect.defect_kind = DefectKind::None;
+        "no cap".clone_into(&mut defect.observation);
+        reply.items.push(defect);
+        assert!(validate(&reply, &["feet"], &letters, None).is_err());
+        // The ok comes first and the short defect without a kind second: the defect is kept.
+        let kept = salvage(reply, &["feet"], &letters, None).unwrap();
+        assert_eq!(kept.items.len(), 1);
+        assert_eq!(kept.items[0].status, Said::Defect);
+        assert_eq!(kept.items[0].defect_kind, DefectKind::Other);
     }
 
     #[test]
