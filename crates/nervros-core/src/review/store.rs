@@ -335,12 +335,18 @@ impl ObjectDir {
     }
 
     /// Clears an earlier review's timeline, findings and verdict, and its calls and crops unless
-    /// `keep_calls` (a replay reads them); the operator's decisions stay.
+    /// `keep_calls` (a replay reads them). A replay keeps the operator's decisions; a fresh review
+    /// sets them aside in `decisions-previous.json`, as they answered the last review's doubts.
     ///
     /// # Errors
     ///
     /// When a file cannot be removed.
     pub fn restart(&self, keep_calls: bool) -> Result<(), ReviewError> {
+        let decisions = self.dir.join("decisions.json");
+        if !keep_calls && decisions.is_file() {
+            let aside = self.dir.join("decisions-previous.json");
+            std::fs::rename(&decisions, &aside).map_err(|e| io(&decisions, e))?;
+        }
         for name in ["timeline.ndjson", "findings.json", "verdict.json"] {
             let path = self.dir.join(name);
             match std::fs::remove_file(&path) {
@@ -493,7 +499,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn events_append_and_decisions_accumulate() {
+    fn events_append_and_decisions_accumulate_until_a_fresh_review() {
         let run = std::env::temp_dir().join(format!("review-store-{}", std::process::id()));
         let dir = ObjectDir::create(&run, "L3").unwrap();
         let started = ReviewEvent::Started {
@@ -520,8 +526,15 @@ mod tests {
             })
             .unwrap();
         }
+        dir.restart(true).unwrap();
+        assert_eq!(
+            dir.decisions().len(),
+            2,
+            "a replay keeps the operator's decisions"
+        );
         dir.restart(false).unwrap();
-        assert_eq!(dir.decisions().len(), 2);
+        assert!(dir.decisions().is_empty(), "a fresh review sets them aside");
+        assert!(dir.path().join("decisions-previous.json").exists());
         assert_eq!(sha256(b"abc").len(), 64);
         std::fs::remove_dir_all(run).unwrap();
     }

@@ -560,6 +560,7 @@ impl Reviewer<'_> {
                 continue;
             };
             st.findings.push(Finding {
+                band: Some(band),
                 item: id,
                 status,
                 confidence,
@@ -818,7 +819,7 @@ impl Reviewer<'_> {
             } else {
                 "a limit of the review was reached"
             };
-            unanswered(st, &ids, pass, set, why);
+            unanswered(st, &ids, (pass, set, band), why);
             return None;
         }
         st.n += 1;
@@ -826,7 +827,7 @@ impl Reviewer<'_> {
         let batch = match images(st, n, chosen, closer) {
             Ok(batch) => batch,
             Err(e) => {
-                unanswered(st, &ids, pass, set, &e);
+                unanswered(st, &ids, (pass, set, band), &e);
                 return None;
             }
         };
@@ -970,7 +971,7 @@ impl Reviewer<'_> {
             }
             Err(e) => {
                 log.error = Some(e.clone());
-                unanswered(st, &ids, pass, set, &e);
+                unanswered(st, &ids, (pass, set, band), &e);
                 None
             }
         };
@@ -1017,7 +1018,7 @@ impl Reviewer<'_> {
             .copied()
             .filter(|id| !reply.items.iter().any(|a| a.item == *id))
             .collect();
-        unanswered(st, &missing, pass, set, "the model left it out");
+        unanswered(st, &missing, (pass, set, band), "the model left it out");
         if kinds && !reply.kind.is_empty() {
             st.types.push(TypeAnswer {
                 pass,
@@ -1047,6 +1048,7 @@ impl Reviewer<'_> {
                 cited
             };
             st.findings.push(Finding {
+                band,
                 item: a.item.clone(),
                 status: a.status.into(),
                 confidence: a.confidence,
@@ -1099,9 +1101,15 @@ fn emit(st: &State, on_event: &(dyn Fn(&ReviewEvent) + Sync), event: &ReviewEven
 }
 
 /// Records the asked items as unanswered by this pass and set.
-fn unanswered(st: &mut State, ids: &[&str], pass: Pass, set: ImageSet, why: &str) {
+fn unanswered(
+    st: &mut State,
+    ids: &[&str],
+    (pass, set, band): (Pass, ImageSet, Option<Band>),
+    why: &str,
+) {
     for id in ids {
         st.findings.push(Finding {
+            band,
             item: (*id).to_owned(),
             status: Status::NoAnswer,
             confidence: rules::Confidence::Low,

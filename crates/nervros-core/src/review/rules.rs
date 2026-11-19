@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::checklist::{Checklist, Item};
+use super::checklist::{Band, Checklist, Item};
 use super::index::{Code, Side};
 use super::register::{Register, code_key};
 
@@ -186,6 +186,9 @@ pub struct Finding {
     /// What it saw, in its words.
     #[serde(default)]
     pub observation: String,
+    /// The height band the call asked about; none for a call over the whole object.
+    #[serde(default)]
+    pub band: Option<Band>,
 }
 
 /// A model's answer to "what type is it".
@@ -339,12 +342,7 @@ pub struct Inputs<'a> {
 #[must_use]
 pub fn evaluate(i: &Inputs) -> Outcome {
     let agreed_type = agreed_type(i);
-    let confirmed_type = agreed_type.as_deref().is_some_and(|t| {
-        !i.rules.confirm_required
-            || i.types
-                .iter()
-                .any(|a| a.pass == Pass::Confirm && a.kind == t)
-    });
+    let confirmed_type = agreed_type.as_deref().is_some_and(|t| type_confirmed(i, t));
     // A leaning type's fourth side is against its support; only when the second model agrees.
     let max_sides = if confirmed_type
         && agreed_type
@@ -400,7 +398,11 @@ pub fn evaluate(i: &Inputs) -> Outcome {
         let Some(item) = i.checklist.item(&c.item) else {
             continue;
         };
-        if item.mandatory && matches!(c.state, State::Uncertain) {
+        let claimed = i
+            .findings
+            .iter()
+            .any(|f| f.item == c.item && f.status == Status::Defect);
+        if matches!(c.state, State::Uncertain) && (item.mandatory || claimed) {
             unmet.push(Unmet {
                 key: c.item.clone(),
                 sentence: format!("{}: {}", item.en, c.reason),
@@ -467,6 +469,72 @@ fn agreed_type(i: &Inputs) -> Option<String> {
 }
 
 /// One item's criterion.
+/// Whether the second model confirms the agreed type: every confirming answer must name it, as
+/// one that disagrees is a doubt.
+fn type_confirmed(i: &Inputs, agreed: &str) -> bool {
+    let confirms: Vec<&TypeAnswer> = i.types.iter().filter(|a| a.pass == Pass::Confirm).collect();
+    !i.rules.confirm_required || (!confirms.is_empty() && confirms.iter().all(|a| a.kind == agreed))
+}
+
+/// Why oks without a defect claim, a missing or a weak answer still do not make an item sound;
+/// none when they do. Each band the item lives in is judged on its own: an ok in one band says
+/// nothing of another, and a band no photo showed is not seen.
+fn ok_shortfall(
+    i: &Inputs,
+    item: &Item,
+    answers: &[&Finding],
+    oks: &[&&Finding],
+    max_sides: usize,
+) -> Option<String> {
+    let sets_in = |band: Band| -> BTreeSet<ImageSet> {
+        oks.iter()
+            .filter(|f| matches!(f.pass, Pass::Screening | Pass::Zoom) && f.band == Some(band))
+            .map(|f| f.set)
+            .collect()
+    };
+    let short = item
+        .bands
+        .iter()
+        .copied()
+        .map(|b| (b, sets_in(b).len()))
+        .find(|(_, n)| *n < i.rules.min_ok_answers);
+    let unconfirmed = item.bands.iter().copied().find(|&b| {
+        !oks.iter()
+            .any(|f| f.pass == Pass::Confirm && f.band == Some(b))
+    });
+    // Sides count only from looks at the parts, not from a decision model's batch.
+    let sides: BTreeSet<Side> = oks
+        .iter()
+        .filter(|f| matches!(f.pass, Pass::Screening | Pass::Zoom | Pass::Confirm))
+        .flat_map(|f| f.sides.iter().copied())
+        .collect();
+    let needed = usize::from(item.sides_required).min(max_sides);
+    let cannot_see = answers.iter().any(|f| f.status == Status::CannotSee);
+    if let Some((band, n)) = short {
+        Some(if cannot_see {
+            format!(
+                "its {} part could not be seen in every image set",
+                band.name()
+            )
+        } else {
+            format!(
+                "its {} part was seen ok in {n} of {} image sets",
+                band.name(),
+                i.rules.min_ok_answers
+            )
+        })
+    } else if let Some(band) = unconfirmed.filter(|_| i.rules.confirm_required) {
+        Some(format!(
+            "the second model did not confirm its {} part",
+            band.name()
+        ))
+    } else if sides.len() < needed {
+        Some(format!("seen from {} of {needed} sides", sides.len()))
+    } else {
+        None
+    }
+}
+
 fn criterion(i: &Inputs, item: &Item, kind: Option<&str>, max_sides: usize) -> Criterion {
     let answers: Vec<&Finding> = i.findings.iter().filter(|f| f.item == item.id).collect();
     let mut evidence: Vec<String> = answers.iter().flat_map(|f| f.evidence.clone()).collect();
@@ -528,33 +596,10 @@ fn criterion(i: &Inputs, item: &Item, kind: Option<&str>, max_sides: usize) -> C
         "a model gave no usable answer".to_owned()
     } else if let Some(weak) = oks.iter().find(|f| f.confidence < i.rules.ok_confidence) {
         format!("{} was only {:?} sure", weak.model, weak.confidence).to_lowercase()
+    } else if let Some(short) = ok_shortfall(i, item, &answers, &oks, max_sides) {
+        short
     } else {
-        let sets: BTreeSet<ImageSet> = oks
-            .iter()
-            .filter(|f| matches!(f.pass, Pass::Screening | Pass::Zoom))
-            .map(|f| f.set)
-            .collect();
-        let confirmed = oks.iter().any(|f| f.pass == Pass::Confirm);
-        let sides: BTreeSet<Side> = oks.iter().flat_map(|f| f.sides.iter().copied()).collect();
-        let needed = usize::from(item.sides_required).min(max_sides);
-        let cannot_see = answers.iter().any(|f| f.status == Status::CannotSee);
-        if sets.len() < i.rules.min_ok_answers {
-            if cannot_see {
-                "it could not be seen in every image set".to_owned()
-            } else {
-                format!(
-                    "seen ok in {} of {} image sets",
-                    sets.len(),
-                    i.rules.min_ok_answers
-                )
-            }
-        } else if i.rules.confirm_required && !confirmed {
-            "the second model did not confirm it".to_owned()
-        } else if sides.len() < needed {
-            format!("seen from {} of {needed} sides", sides.len())
-        } else {
-            return make(State::Ok, share(oks.len()), "seen sound".to_owned());
-        }
+        return make(State::Ok, share(oks.len()), "seen sound".to_owned());
     };
     make(State::Uncertain, share(oks.len()), reason)
 }
@@ -638,10 +683,13 @@ fn apply_decisions(i: &Inputs, outcome: &mut Outcome) {
     if outcome.verdict != Verdict::NeedsReview || !i.rules.operator_may_pass {
         return;
     }
+    // An unfinished review and an unsettled type are not the operator's to clear.
     let cleared = outcome.unmet.iter().all(|u| {
-        latest
-            .get(u.key.as_str())
-            .is_some_and(|d| d.decision == DecisionKind::Ok)
+        u.key != "complete"
+            && u.key != "type"
+            && latest
+                .get(u.key.as_str())
+                .is_some_and(|d| d.decision == DecisionKind::Ok)
     });
     if !cleared {
         return;
@@ -699,7 +747,9 @@ mod tests {
     }
 
     fn answer(item: &str, status: Status, pass: Pass, set: ImageSet) -> Finding {
+        let band = small().item(item).and_then(|it| it.bands.first().copied());
         Finding {
+            band,
             item: item.to_owned(),
             status,
             confidence: Confidence::High,
@@ -788,9 +838,12 @@ mod tests {
         }
 
         fn run(&self) -> Outcome {
-            let checklist = small();
+            self.run_with(&small())
+        }
+
+        fn run_with(&self, checklist: &Checklist) -> Outcome {
             evaluate(&Inputs {
-                checklist: &checklist,
+                checklist,
                 rules: &self.rules,
                 flags: &self.flags,
                 type_hint: "",
@@ -1015,5 +1068,57 @@ mod tests {
         case.register = Some(register("2026-03-01"));
         case.decisions = vec![decide("label_in_date", DecisionKind::Ok)];
         assert_eq!(case.run().final_verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn a_band_no_answer_looked_at_is_not_seen() {
+        let mut case = Case::sound();
+        for f in case.findings.iter_mut().filter(|f| f.item == "feet") {
+            f.band = Some(Band::Middle);
+        }
+        let o = case.run();
+        assert_eq!(state(&o, "feet"), State::Uncertain);
+        assert_eq!(o.verdict, Verdict::NeedsReview);
+    }
+
+    #[test]
+    fn a_defect_claim_keeps_even_an_optional_item_from_passing() {
+        let mut case = Case::sound();
+        case.findings.push(answer(
+            "spreaders",
+            Status::Defect,
+            Pass::Screening,
+            ImageSet::A,
+        ));
+        let checklist: Checklist = toml::from_str(&crate::review::checklist::tests::SMALL.replace(
+            "sides_required = 2\n        photo = \"yes\"\n        mandatory = true",
+            "sides_required = 2\n        photo = \"yes\"\n        mandatory = false",
+        ))
+        .unwrap();
+        assert!(!checklist.item("spreaders").unwrap().mandatory);
+        let o = case.run_with(&checklist);
+        assert_eq!(o.verdict, Verdict::NeedsReview);
+        assert!(keys(&o).contains(&"spreaders"));
+    }
+
+    #[test]
+    fn a_confirming_answer_that_disagrees_on_the_type_is_a_doubt() {
+        let mut case = Case::sound();
+        case.types.push(TypeAnswer {
+            pass: Pass::Confirm,
+            set: ImageSet::All,
+            kind: "lean".to_owned(),
+        });
+        let o = case.run();
+        assert!(keys(&o).contains(&"type"));
+    }
+
+    #[test]
+    fn the_operator_cannot_clear_an_unfinished_review() {
+        let mut case = Case::sound();
+        case.complete = false;
+        case.decisions = vec![decide("complete", DecisionKind::Ok)];
+        let o = case.run();
+        assert_eq!(o.final_verdict, Verdict::NeedsReview);
     }
 }
