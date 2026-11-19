@@ -1445,7 +1445,8 @@ mod tests {
         assert_eq!(pin_number("world/layers/verdicts/defect/301"), Some(3));
     }
 
-    /// Draws the Review tab and an object's page from a reviewed run on disk, as PNGs to look at:
+    /// Draws the Review tab, an object's page and the site report from a reviewed run on disk, as
+    /// PNGs to look at:
     /// `REVIEW_PROFILE=<nervros.toml> REVIEW_RUNS=<runs folder> REVIEW_OBJECT=L9
     /// REVIEW_OUT=<folder> cargo test -p nervros-gui review_from_a_run -- --ignored`.
     #[test]
@@ -1490,6 +1491,22 @@ mod tests {
         page.render()
             .unwrap()
             .save(out.join(format!("review_{object}.png")))
+            .unwrap();
+        drop(page);
+        view.borrow_mut().page = None;
+        view.borrow_mut().open_report();
+        let shown = std::rc::Rc::clone(&view);
+        let mut report = Harness::builder()
+            .wgpu()
+            .with_size(egui::vec2(1400.0, 1600.0))
+            .build_ui(move |ui| {
+                shown.borrow_mut().page(ui, &mut Vec::new());
+            });
+        crate::testkit::style_for_tests(&report.ctx);
+        report.run_steps(4);
+        report.render()
+            .unwrap()
+            .save(out.join("review_report.png"))
             .unwrap();
     }
 }
