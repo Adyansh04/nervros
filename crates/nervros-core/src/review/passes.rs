@@ -839,10 +839,16 @@ impl Reviewer<'_> {
         let pass_text = format!("{pass:?}").to_lowercase();
         let band_text =
             band.map_or_else(String::new, |b| format!("Look at its {} part.", b.name()));
+        let ask_kind = if kinds {
+            "\nName its type in \"kind\": one of the ids listed, or \"unknown\"; never leave it empty."
+        } else {
+            ""
+        };
         let prompt = self
             .prompts
             .task(&self.config.noun, &st.object, &pass_text, &band_text)
-            + note;
+            + note
+            + ask_kind;
         let role = if matches!(pass, Pass::Confirm | Pass::Recheck) {
             Role::ReviewConfirm
         } else {
