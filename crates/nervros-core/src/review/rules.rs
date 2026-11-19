@@ -56,6 +56,20 @@ pub struct RulesConfig {
     /// How a decision model's probabilities count; none leaves a decision model out.
     #[serde(default)]
     pub decide: Option<DecideRule>,
+    /// What the label's code and date do to the verdict.
+    #[serde(default)]
+    pub label: LabelRole,
+}
+
+/// What an object's label does to its verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelRole {
+    /// An expired label fails the object; an unread or undated one keeps it from passing.
+    #[default]
+    Decides,
+    /// Its code and date are reported and decide nothing.
+    Informs,
 }
 
 /// How a decision model's P(defect) becomes an answer: a defect vote at or above `defect_p`, an
@@ -362,7 +376,7 @@ pub fn evaluate(i: &Inputs) -> Outcome {
             .map_or(c.item.as_str(), |it| it.en.as_str());
         reasons.push(format!("{en}: {}", c.reason));
     }
-    if label_in_date.state == State::Defect {
+    if label_in_date.state == State::Defect && i.rules.label == LabelRole::Decides {
         reasons.push(label_in_date.reason.clone());
     }
 
@@ -394,7 +408,7 @@ pub fn evaluate(i: &Inputs) -> Outcome {
         }
     }
     for c in [&label_present, &label_in_date] {
-        if c.state == State::Uncertain {
+        if c.state == State::Uncertain && i.rules.label == LabelRole::Decides {
             unmet.push(Unmet {
                 key: c.item.clone(),
                 sentence: c.reason.clone(),
@@ -932,6 +946,18 @@ mod tests {
         let o = case.run();
         assert_eq!(o.label_present.state, State::Uncertain);
         assert_eq!(o.verdict, Verdict::NeedsReview);
+
+        // An informational label is reported, and the verdict comes from the parts alone.
+        case.rules.label = LabelRole::Informs;
+        let o = case.run();
+        assert_eq!(o.label_present.state, State::Uncertain);
+        assert_eq!(o.verdict, Verdict::Pass);
+        case.codes = Case::sound().codes;
+        case.register = Some(register("2026-03-01"));
+        let o = case.run();
+        assert_eq!(o.label_in_date.state, State::Defect);
+        assert_eq!(o.verdict, Verdict::Pass);
+        assert!(o.reasons.is_empty());
 
         case.codes = tag();
         case.codes.push(Code {
