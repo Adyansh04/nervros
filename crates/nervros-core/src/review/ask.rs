@@ -122,6 +122,16 @@ pub struct LookCloser {
     pub why: String,
 }
 
+/// Writing the model could read on the object.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TextSeen {
+    /// The image's letter.
+    pub image: String,
+    /// The writing, as it reads.
+    pub text: String,
+}
+
 /// A model's reply to one review call.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +144,9 @@ pub struct Reply {
     pub look_closer: Vec<LookCloser>,
     /// The object's type id, `unknown`, or empty when not asked.
     pub kind: String,
+    /// Writing on the object itself (labels, plates, stickers, tags), as it reads; empty when none.
+    #[serde(default)]
+    pub text: Vec<TextSeen>,
 }
 
 /// The reply's JSON schema, sent with every call where the provider enforces one.
@@ -179,8 +192,11 @@ Reply with one JSON object and nothing else, in this shape:
             "confidence": "low | medium | high", "images": ["A"],
             "region": null or {"image": "A", "box": [x0, y0, x1, y1]}}],
  "look_closer": [] or [{"image": "A", "box": [x0, y0, x1, y1], "why": "a few words"}],
- "kind": "<type id>, unknown, or empty when not asked"}
-"images" has one entry per photo, "items" one per check."#;
+ "kind": "<type id>, unknown, or empty when not asked",
+ "text": [] or [{"image": "A", "text": "the writing, as it reads"}]}
+"images" has one entry per photo, "items" one per check. "text" copies any writing you can read
+on the object itself (an inspection label, a type plate, a sticker, a tag), exactly as written;
+leave out what you cannot read with certainty."#;
 
 /// The profile's prompt files.
 #[derive(Debug, Clone)]
@@ -379,6 +395,9 @@ pub fn salvage(
     reply
         .look_closer
         .retain(|l| known(&l.image) && in_range(&l.bbox));
+    reply
+        .text
+        .retain(|t| known(&t.image) && !t.text.trim().is_empty());
     if kinds.is_some_and(|k| reply.kind != "unknown" && !k.contains(&reply.kind.as_str())) {
         "unknown".clone_into(&mut reply.kind);
     }

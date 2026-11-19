@@ -18,7 +18,7 @@ use super::register::Register;
 use super::rules::{self, Finding, ImageSet, Inputs, Pass, RulesConfig, Status, TypeAnswer};
 use super::select::{self, Rect};
 use super::store::{
-    CallLog, Findings, ObjectDir, ReviewEvent, StepImage, StepState, VerdictFile, sha256,
+    CallLog, Findings, ObjectDir, ReviewEvent, SeenText, StepImage, StepState, VerdictFile, sha256,
 };
 use super::{ReviewConfig, ReviewError};
 use crate::llm::{Answer, Ask, ImageFormat, ImageInput, Llm, Shot};
@@ -247,6 +247,7 @@ struct State {
     replayed: std::time::Duration,
     findings: Vec<Finding>,
     types: Vec<TypeAnswer>,
+    texts: Vec<SeenText>,
     complete: bool,
     logs: BTreeMap<String, CallLog>,
 }
@@ -291,6 +292,7 @@ impl Reviewer<'_> {
             replayed: std::time::Duration::ZERO,
             findings: Vec::new(),
             types: Vec::new(),
+            texts: Vec::new(),
             complete: true,
             logs,
         };
@@ -361,6 +363,7 @@ impl Reviewer<'_> {
             seconds,
             today: self.today.clone(),
             hashes: self.hashes.clone(),
+            texts: st.texts.clone(),
         };
         st.dir.verdict(&verdict)?;
         emit(
@@ -1022,6 +1025,16 @@ impl Reviewer<'_> {
                 kind: reply.kind.clone(),
             });
         }
+        for t in &reply.text {
+            let Some(frame) = letters
+                .iter()
+                .position(|s| *s == t.image)
+                .map(|i| batch.frames[i])
+            else {
+                continue;
+            };
+            seen_text(&mut st.texts, t.text.trim(), &frame.id, &model);
+        }
         for a in &reply.items {
             let cited: Vec<&Frame> = a
                 .images
@@ -1053,6 +1066,28 @@ impl Reviewer<'_> {
             && usize::try_from(self.rules.max_calls_per_object).is_ok_and(|max| st.n < max)
             && st.usd < self.rules.max_usd_per_object
             && st.started.elapsed().as_secs() < self.rules.object_timeout_s
+    }
+}
+
+/// Adds writing read in a frame, once per text: a text read again gains the frame and the model.
+fn seen_text(texts: &mut Vec<SeenText>, text: &str, frame: &str, model: &str) {
+    let k = texts
+        .iter()
+        .position(|t| t.text == text)
+        .unwrap_or_else(|| {
+            texts.push(SeenText {
+                text: text.to_owned(),
+                evidence: Vec::new(),
+                models: Vec::new(),
+            });
+            texts.len() - 1
+        });
+    let entry = &mut texts[k];
+    if !entry.evidence.iter().any(|e| e == frame) {
+        entry.evidence.push(frame.to_owned());
+    }
+    if !model.is_empty() && !entry.models.iter().any(|m| m == model) {
+        entry.models.push(model.to_owned());
     }
 }
 

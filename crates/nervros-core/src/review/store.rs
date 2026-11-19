@@ -170,6 +170,20 @@ pub struct VerdictFile {
     pub today: String,
     /// Hashes of the checklist, the rules and the prompts.
     pub hashes: Vec<(String, String)>,
+    /// Writing the models read on the object, each with the frames it was read in.
+    #[serde(default)]
+    pub texts: Vec<SeenText>,
+}
+
+/// Writing read on an object, with where and by whom.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SeenText {
+    /// The writing, as read.
+    pub text: String,
+    /// The frames it was read in.
+    pub evidence: Vec<String>,
+    /// The models that read it.
+    pub models: Vec<String>,
 }
 
 /// One reviewed object, as the run's `site.json` lists it.

@@ -272,6 +272,7 @@ impl ReviewFiles {
             seconds: old.as_ref().map_or(0.0, |v| v.seconds),
             today,
             hashes: self.hashes.clone(),
+            texts: old.as_ref().map(|v| v.texts.clone()).unwrap_or_default(),
         };
         dir.verdict(&verdict)?;
         Ok(verdict)
