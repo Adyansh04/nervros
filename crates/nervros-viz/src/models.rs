@@ -1,5 +1,6 @@
-//! The review's object models in the world (`[review] models`): every found object drawn as the
-//! library's closest model at its fitted pose, and once reviewed, its defective parts in red.
+//! The review's object models in the world (`[review] models`): every found object drawn at its
+//! fitted pose as the model its label's register entry names, or else the library's closest, and
+//! once reviewed, its defective parts in red.
 //! A picture of the type, not a scan of the object.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +20,8 @@ use crate::{f32s, put_static};
 const PERIOD: Duration = Duration::from_secs(2);
 
 /// One object as the topics give it: its box centre and yaw in the map frame (m, rad), its box
-/// (m), the review's type and the items found defective.
+/// (m), the review's type, the items found defective and the model its label's register entry
+/// names.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Object {
     centre: [f64; 3],
@@ -27,6 +29,7 @@ struct Object {
     size: [f64; 3],
     kind: Option<String>,
     defects: Vec<String>,
+    model: Option<String>,
 }
 
 /// The value at a dotted path.
@@ -86,6 +89,7 @@ fn reviewed(msg: &Value) -> BTreeMap<String, Object> {
             let extent = nums(&o["size"]).unwrap_or_default();
             let mut object = Object {
                 kind: o["kind"].as_str().map(str::to_owned),
+                model: o["model"].as_str().map(str::to_owned),
                 defects: o["defects"]
                     .as_array()
                     .into_iter()
@@ -171,6 +175,7 @@ pub(super) async fn object_models(
                 let o = objects.entry(id).or_insert_with(|| r.clone());
                 o.kind = r.kind;
                 o.defects = r.defects;
+                o.model = r.model;
             }
         }
         let ids: BTreeSet<String> = objects.keys().cloned().collect();
@@ -178,7 +183,13 @@ pub(super) async fn object_models(
             if o.size.iter().any(|s| *s <= 0.0) {
                 continue;
             }
-            let Some(m) = models::pick(&library, o.size, o.kind.as_deref()) else {
+            // The label's register entry names the object itself; the closest by size otherwise.
+            let named = o
+                .model
+                .as_deref()
+                .and_then(|name| library.iter().find(|m| m.name == name));
+            let Some(m) = named.or_else(|| models::pick(&library, o.size, o.kind.as_deref()))
+            else {
                 continue;
             };
             let moved = shown.get(id).is_none_or(|(name, was)| {
@@ -237,9 +248,11 @@ mod tests {
     #[test]
     fn reviewed_objects_bring_their_type_and_defects() {
         let site = json!({ "objects": [{ "object": "L2", "kind": "stehleiter", "defects": ["feet"],
-                                         "pose": [1.0, 2.0, 0.9, 0.3], "size": [1.1, 0.6, 1.8] }] });
+                                         "pose": [1.0, 2.0, 0.9, 0.3], "size": [1.1, 0.6, 1.8],
+                                         "model": "step_alu_5" }] });
         let all = reviewed(&json!({ "data": site.to_string() }));
         assert_eq!(all["L2"].kind.as_deref(), Some("stehleiter"));
+        assert_eq!(all["L2"].model.as_deref(), Some("step_alu_5"));
         assert_eq!(all["L2"].defects, ["feet"]);
         assert!((all["L2"].yaw - 0.3).abs() < 1e-9);
     }
