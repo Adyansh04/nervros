@@ -271,6 +271,8 @@ td,th{border:1px solid #999;padding:4px 6px;font-size:12px;vertical-align:top}\
 th{background:#eee}.mark{text-align:center;font-weight:bold}.PASS{color:#137a4d}\
 .FAIL{color:#b3261e}.NEEDS_REVIEW{color:#a35f00}img{max-height:90px;margin:2px}\
 .head td{border:none;padding:2px 12px 2px 0}footer{margin-top:16px;font-size:11px;color:#555}\
+.ids{font-family:monospace;font-size:10px;color:#333}\
+figure{display:inline-block;margin:2px;text-align:center}figcaption{font:10px monospace}\
 @media print{a{color:inherit;text-decoration:none}}";
 
 fn page(title: &str, body: &str, seal: &str, texts: &Texts, lang: Lang) -> String {
@@ -379,7 +381,8 @@ fn rows(
             continue;
         }
         let mark = |on: bool| if on { "X" } else { "" };
-        let thumb =
+        // The first photo, and every evidence id the finding rests on, printed.
+        let mut thumb =
             c.evidence
                 .first()
                 .and_then(|id| frames_at(id))
@@ -390,6 +393,13 @@ fn rows(
                         esc(&c.evidence[0])
                     )
                 });
+        if !c.evidence.is_empty() {
+            let _ = write!(
+                thumb,
+                "<div class=\"ids\">{}</div>",
+                esc(&c.evidence.join(", "))
+            );
+        }
         let _ = write!(
             body,
             "<tr><td>{}</td><td>{}</td><td class=\"mark\">{}</td><td class=\"mark\">{}</td>\
@@ -426,6 +436,22 @@ fn sheet(
         esc(&o.label_in_date.reason),
         esc(&due)
     );
+    // The frames the label's codes were read in, so the label too rests on named evidence.
+    let read: Vec<String> = index
+        .into_iter()
+        .flat_map(|i| i.codes.iter())
+        .filter(|c| c.readable)
+        .map(|c| {
+            format!(
+                "{} {}",
+                super::register::code_key(&c.kind, c.id, &c.payload),
+                c.frame
+            )
+        })
+        .collect();
+    if !read.is_empty() {
+        let _ = write!(body, "<p class=\"ids\">{}</p>", esc(&read.join(", ")));
+    }
     let _ = write!(
         body,
         "<h2>{}: <span class=\"{}\">{}</span></h2><ul>",
@@ -450,12 +476,14 @@ fn sheet(
             if let Some(src) = frames_at(&f.id) {
                 let _ = write!(
                     body,
-                    "<img src=\"{}\" title=\"{} {} {} {}\" alt=\"{}\">",
+                    "<figure><img src=\"{}\" title=\"{} {} {} {}\" alt=\"{}\">\
+                     <figcaption>{}</figcaption></figure>",
                     esc(&src),
                     esc(&f.id),
                     f.side.name(),
                     esc(&f.posture),
                     esc(&f.camera),
+                    esc(&f.id),
                     esc(&f.id)
                 );
             }

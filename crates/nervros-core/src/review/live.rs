@@ -44,6 +44,9 @@ struct Shared {
     session: OnceLock<SessionHandle>,
     /// One review at a time: they share the models' quotas.
     busy: tokio::sync::Mutex<()>,
+    /// The objects under review or waiting for `busy`, by run and id: a second request for one
+    /// is refused, since running it again would wipe the first's results.
+    in_flight: Mutex<std::collections::BTreeSet<String>>,
     /// The newest run's summary, as last written.
     site: Mutex<Site>,
     /// The pins' and the verdicts' publishers, once made.
@@ -74,6 +77,7 @@ impl Review {
             map_frame: map_frame.to_owned(),
             session: OnceLock::new(),
             busy: tokio::sync::Mutex::new(()),
+            in_flight: Mutex::new(std::collections::BTreeSet::new()),
             site: Mutex::new(Site::default()),
             publishers: tokio::sync::Mutex::new(None),
         });
@@ -127,6 +131,12 @@ impl Shared {
                 run.display()
             ));
         }
+        let Some(_listed) = InFlight::enter(&self.in_flight, format!("{}/{object}", run.display()))
+        else {
+            return Err(format!(
+                "{object} is under review already: its verdict comes when that review ends"
+            ));
+        };
         let _one = self.busy.lock().await;
         let decider = self.config.decider.clone().map(|model| GeminiDecider {
             llm: self.llm.as_ref(),
@@ -194,6 +204,27 @@ impl Shared {
 
     fn noun(&self) -> &str {
         &self.config.noun
+    }
+}
+
+/// An object listed as under review until this is dropped, however its review ends.
+struct InFlight<'a> {
+    set: &'a Mutex<std::collections::BTreeSet<String>>,
+    key: String,
+}
+
+impl<'a> InFlight<'a> {
+    /// Lists `key`; none when it is listed already.
+    fn enter(set: &'a Mutex<std::collections::BTreeSet<String>>, key: String) -> Option<Self> {
+        // The lock is released before an InFlight exists: one dropped under it would deadlock.
+        let fresh = crate::lock(set).insert(key.clone());
+        fresh.then(|| Self { set, key })
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        crate::lock(self.set).remove(&self.key);
     }
 }
 
@@ -561,6 +592,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_second_review_of_an_object_under_review_is_refused_until_it_ends() {
+        let set = Mutex::new(std::collections::BTreeSet::new());
+        let first = InFlight::enter(&set, "run/L3".to_owned());
+        assert!(first.is_some());
+        assert!(InFlight::enter(&set, "run/L3".to_owned()).is_none());
+        assert!(InFlight::enter(&set, "run/L4".to_owned()).is_some());
+        drop(first);
+        assert!(InFlight::enter(&set, "run/L3".to_owned()).is_some());
+    }
+
+    #[test]
     fn pins_take_the_verdicts_colour_and_skip_objects_without_a_pose() {
         let object = |id: &str, v: Verdict, pose: Option<[f64; 4]>| SiteObject {
             object: id.to_owned(),
@@ -572,6 +614,7 @@ mod tests {
             calls: 3,
             usd: 0.0,
             unreviewed: false,
+            model: None,
             pose,
             size: Some([1.0, 0.6, 2.0]),
             overview: None,
@@ -615,6 +658,7 @@ mod tests {
                 calls: 3,
                 usd: 0.0,
                 unreviewed: false,
+                model: None,
                 pose: Some([1.0, 2.0, 1.0, 0.0]),
                 size: Some([1.0, 0.6, 2.0]),
                 overview: None,

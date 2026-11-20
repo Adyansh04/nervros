@@ -24,6 +24,10 @@ pub struct Entry {
     /// The next inspection due, `YYYY-MM-DD`.
     #[serde(default)]
     pub next_inspection: Option<String>,
+    /// Its model in the library (`[review] models`), by name: the 3D view draws this one once its
+    /// code is read, instead of the closest by size.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// A register file.

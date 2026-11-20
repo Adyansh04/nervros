@@ -33,6 +33,12 @@ pub struct ReviewConfig {
     /// The image index of an object, relative to a run, `{object}` standing for its id.
     #[serde(default = "default_index")]
     pub index: String,
+    /// The objects found in a run, relative to it, as the robot's recorder writes them
+    /// ([`FoundObject`]s under `objects`): one without an image index gets a `NEEDS_REVIEW` row,
+    /// not inspected, so an object the patrol never reached is not missing from the protocol;
+    /// optional.
+    #[serde(default)]
+    pub found: Option<String>,
     /// The checklist (TOML, [`checklist::Checklist`]).
     pub checklist: PathBuf,
     /// The verdict rules (TOML, [`rules::RulesConfig`]).
@@ -70,6 +76,19 @@ pub struct ReviewConfig {
     /// The detail it sees the photos at: `low`, `medium`, `high` or `ultra_high`.
     #[serde(default = "default_resolution")]
     pub decider_resolution: String,
+}
+
+/// An object of a run's found list.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FoundObject {
+    /// Its id ("L3").
+    pub id: String,
+    /// Its box's centre in the map, m, and heading, rad: x, y, z, yaw.
+    #[serde(default)]
+    pub pose: Option<[f64; 4]>,
+    /// Its box's length, width and height, m.
+    #[serde(default)]
+    pub size: Option<[f64; 3]>,
 }
 
 /// A topic whose messages hold a list of objects, each with an id field.
@@ -125,6 +144,24 @@ impl ReviewConfig {
     #[must_use]
     pub fn index_path(&self, run: &Path, object: &str) -> PathBuf {
         run.join(self.index.replace("{object}", object))
+    }
+
+    /// The objects `run`'s found list names; none without one, or when it cannot be read.
+    #[must_use]
+    pub fn found(&self, run: &Path) -> Vec<FoundObject> {
+        #[derive(Deserialize)]
+        struct FoundList {
+            objects: Vec<FoundObject>,
+        }
+        self.found
+            .as_ref()
+            .and_then(|f| std::fs::read_to_string(run.join(f)).ok())
+            .and_then(|t| serde_json::from_str::<FoundList>(&t).ok())
+            .map(|l| l.objects)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|o| safe_id(&o.id))
+            .collect()
     }
 
     /// The objects of `run` that have an image index, by id (`L2` before `L10`).

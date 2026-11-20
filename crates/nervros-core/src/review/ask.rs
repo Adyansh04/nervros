@@ -364,10 +364,12 @@ fn described(a: &ItemAnswer) -> bool {
     a.status != Said::Ok || a.observation.split_whitespace().count() >= 3
 }
 
-/// The usable part of a reply that failed [`validate`]: the answers to items asked, once each,
-/// citing only images sent and consistent in themselves; regions and closer looks inside the
-/// images; an unknown type for one not listed. Items left out count as unanswered, so keeping
-/// the rest can only add evidence, never a pass. None when no answer is left.
+/// The usable part of a reply that failed [`validate`]: its defect and cannot-see answers to items
+/// asked, once each, citing only images sent and consistent in themselves; regions and closer
+/// looks inside the images; an unknown type for one not listed. A reply that failed is not
+/// trusted to say a part is sound or absent, so its oks and not-applicables go: items left out
+/// count as unanswered, and keeping the rest can only add evidence, never a pass. None when no
+/// answer is left.
 #[must_use]
 pub fn salvage(
     mut reply: Reply,
@@ -386,7 +388,8 @@ pub fn salvage(
     reply.items.sort_by_key(|a| a.status != Said::Defect);
     let mut seen = BTreeSet::new();
     reply.items.retain(|a| {
-        items.contains(&a.item.as_str())
+        matches!(a.status, Said::Defect | Said::CannotSee)
+            && items.contains(&a.item.as_str())
             && described(a)
             && a.images.iter().all(|l| known(l))
             && (a.status == Said::Defect) != (a.defect_kind == DefectKind::None)
@@ -447,6 +450,8 @@ mod tests {
     fn a_failed_reply_keeps_only_its_sound_answers() {
         let mut reply = parse(GOOD).unwrap();
         let letters = vec!["A".to_owned()];
+        // A failed reply's ok is not trusted: the feet are unseen, not sound.
+        reply.items[0].status = Said::CannotSee;
         let mut extra = reply.items[0].clone();
         "x".clone_into(&mut extra.item);
         let mut twice = reply.items[0].clone();
@@ -476,6 +481,11 @@ mod tests {
                 .contains("say what")
         );
         assert!(salvage(bare, &["feet"], &letters, None).is_none());
+        let only_ok = parse(GOOD).unwrap();
+        assert!(
+            salvage(only_ok, &["feet"], &letters, None).is_none(),
+            "an ok alone is not salvaged"
+        );
     }
 
     #[test]

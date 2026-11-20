@@ -850,6 +850,7 @@ mod tests {
                 kind: "step".to_owned(),
                 last_inspection: None,
                 next_inspection: Some(next.to_owned()),
+                model: None,
             }],
         }
     }

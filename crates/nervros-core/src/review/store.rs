@@ -221,6 +221,10 @@ pub struct SiteObject {
     /// No verdict yet: not reviewed, under review, or its review failed (`NEEDS_REVIEW` then).
     #[serde(default)]
     pub unreviewed: bool,
+    /// The model the register names for the object's first readable code, which the 3D view
+    /// draws instead of the closest by size; none without a register entry or a model in it.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// `<run>/review/site.json`: every reviewed object of a run, `FAIL` first, then `NEEDS_REVIEW`,
@@ -235,6 +239,97 @@ pub struct Site {
     pub usd: f64,
 }
 
+/// An object's row: its verdict, or `NEEDS_REVIEW` saying why there is none, with its pose,
+/// size and overview from its image index (or the found list), and the register's model.
+fn site_row(
+    run: &Path,
+    config: &ReviewConfig,
+    register: Option<&super::register::Register>,
+    found: Option<&super::FoundObject>,
+    id: String,
+) -> SiteObject {
+    let index_path = config.index_path(run, &id);
+    let index = super::index::ImageIndex::load(&index_path).ok();
+    let overview = index.as_ref().and_then(|i| {
+        let frame = i.frames.iter().find(|f| f.overview)?;
+        let file = index_path.parent()?.join(&frame.file);
+        Some(file.strip_prefix(run).ok()?.display().to_string())
+    });
+    let path = run.join("review").join(&id).join("verdict.json");
+    // Not inspected: found, with neither evidence nor a review of its own.
+    let inspected = index.is_some()
+        || index_path.parent().is_some_and(Path::is_dir)
+        || run.join("review").join(&id).is_dir();
+    let verdict = std::fs::read_to_string(&path)
+        .map_err(|_| {
+            if inspected {
+                "not reviewed: no verdict yet (not started, under way, or the review \
+                     failed)"
+                    .to_owned()
+            } else {
+                "not inspected: found, but no view of it was saved (the patrol did \
+                     not reach it)"
+                    .to_owned()
+            }
+        })
+        .and_then(|t| {
+            serde_json::from_str::<VerdictFile>(&t)
+                .map_err(|e| format!("its verdict cannot be read: {e}"))
+        });
+    let mut row = match verdict {
+        Ok(v) => SiteObject {
+            object: id,
+            verdict: v.outcome.verdict,
+            final_verdict: v.outcome.final_verdict,
+            decided_by: v.outcome.decided_by.clone(),
+            reasons: v.outcome.reasons.clone(),
+            unmet: v.outcome.unmet.iter().map(|u| u.sentence.clone()).collect(),
+            calls: v.calls,
+            usd: v.usd,
+            pose: None,
+            size: None,
+            overview: None,
+            kind: v.outcome.agreed_type.clone(),
+            unreviewed: false,
+            model: None,
+            defects: v
+                .outcome
+                .criteria
+                .iter()
+                .filter(|c| c.state == super::rules::State::Defect)
+                .map(|c| c.item.clone())
+                .collect(),
+        },
+        Err(why) => SiteObject {
+            object: id,
+            verdict: Verdict::NeedsReview,
+            final_verdict: Verdict::NeedsReview,
+            decided_by: None,
+            reasons: Vec::new(),
+            unmet: vec![why],
+            calls: 0,
+            usd: 0.0,
+            pose: None,
+            size: None,
+            overview: None,
+            kind: None,
+            unreviewed: true,
+            model: None,
+            defects: Vec::new(),
+        },
+    };
+    row.model = index.as_ref().and_then(|i| {
+        i.codes.iter().filter(|c| c.readable).find_map(|c| {
+            let key = super::register::code_key(&c.kind, c.id, &c.payload);
+            register?.lookup(&key)?.model.clone()
+        })
+    });
+    row.pose = index.as_ref().and_then(|i| i.pose).or_else(|| found?.pose);
+    row.size = index.as_ref().and_then(|i| i.size).or_else(|| found?.size);
+    row.overview = overview;
+    row
+}
+
 impl Site {
     /// Gathers the verdicts under `<run>/review/`, with each object's pose from its image index.
     /// Every object with an image index or a review folder has a row: one without a readable
@@ -243,6 +338,18 @@ impl Site {
     #[must_use]
     pub fn gather(run: &Path, config: &ReviewConfig) -> Self {
         let mut ids: std::collections::BTreeSet<String> = config.objects(run).into_iter().collect();
+        // Found but never inspected: a row too, so the protocol does not leave it out.
+        let found: std::collections::BTreeMap<String, super::FoundObject> = config
+            .found(run)
+            .into_iter()
+            .map(|o| (o.id.clone(), o))
+            .collect();
+        ids.extend(found.keys().cloned());
+        // Read again each time: the operator may add a model while the review runs.
+        let register = config
+            .register
+            .as_deref()
+            .and_then(|p| super::register::Register::load(p).ok());
         // An object's folder has calls/ from its first review; protocol-* and site.json do not.
         ids.extend(
             std::fs::read_dir(run.join("review"))
@@ -255,70 +362,7 @@ impl Site {
         );
         let mut objects: Vec<SiteObject> = ids
             .into_iter()
-            .map(|id| {
-                let index_path = config.index_path(run, &id);
-                let index = super::index::ImageIndex::load(&index_path).ok();
-                let overview = index.as_ref().and_then(|i| {
-                    let frame = i.frames.iter().find(|f| f.overview)?;
-                    let file = index_path.parent()?.join(&frame.file);
-                    Some(file.strip_prefix(run).ok()?.display().to_string())
-                });
-                let path = run.join("review").join(&id).join("verdict.json");
-                let verdict = std::fs::read_to_string(&path)
-                    .map_err(|_| {
-                        "not reviewed: no verdict yet (not started, under way, or the review \
-                         failed)"
-                            .to_owned()
-                    })
-                    .and_then(|t| {
-                        serde_json::from_str::<VerdictFile>(&t)
-                            .map_err(|e| format!("its verdict cannot be read: {e}"))
-                    });
-                let mut row = match verdict {
-                    Ok(v) => SiteObject {
-                        object: id,
-                        verdict: v.outcome.verdict,
-                        final_verdict: v.outcome.final_verdict,
-                        decided_by: v.outcome.decided_by.clone(),
-                        reasons: v.outcome.reasons.clone(),
-                        unmet: v.outcome.unmet.iter().map(|u| u.sentence.clone()).collect(),
-                        calls: v.calls,
-                        usd: v.usd,
-                        pose: None,
-                        size: None,
-                        overview: None,
-                        kind: v.outcome.agreed_type.clone(),
-                        unreviewed: false,
-                        defects: v
-                            .outcome
-                            .criteria
-                            .iter()
-                            .filter(|c| c.state == super::rules::State::Defect)
-                            .map(|c| c.item.clone())
-                            .collect(),
-                    },
-                    Err(why) => SiteObject {
-                        object: id,
-                        verdict: Verdict::NeedsReview,
-                        final_verdict: Verdict::NeedsReview,
-                        decided_by: None,
-                        reasons: Vec::new(),
-                        unmet: vec![why],
-                        calls: 0,
-                        usd: 0.0,
-                        pose: None,
-                        size: None,
-                        overview: None,
-                        kind: None,
-                        unreviewed: true,
-                        defects: Vec::new(),
-                    },
-                };
-                row.pose = index.as_ref().and_then(|i| i.pose);
-                row.size = index.as_ref().and_then(|i| i.size);
-                row.overview = overview;
-                row
-            })
+            .map(|id| site_row(run, config, register.as_ref(), found.get(&id), id))
             .collect();
         let rank = |v: Verdict| match v {
             Verdict::Fail => 0,
@@ -666,6 +710,33 @@ mod tests {
                 .iter()
                 .all(|o| o.unmet[0].starts_with("not reviewed"))
         );
+        std::fs::remove_dir_all(run).unwrap();
+    }
+
+    #[test]
+    fn an_object_found_but_never_inspected_has_a_row_saying_so() {
+        let run = std::env::temp_dir().join(format!("review-found-{}", std::process::id()));
+        std::fs::create_dir_all(run.join("evidence/L1")).unwrap();
+        std::fs::write(run.join("evidence/L1/index.json"), b"{}").unwrap();
+        std::fs::write(
+            run.join("evidence/found.json"),
+            br#"{"objects": [{"id": "L1"}, {"id": "L4", "pose": [1.0, 2.0, 0.9, 0.5],
+                "size": [3.0, 0.5, 0.2]}, {"id": "../x"}]}"#,
+        )
+        .unwrap();
+        let config: ReviewConfig = toml::from_str(
+            "runs = \"/r\"\nchecklist = \"c\"\nrules = \"r\"\nprompts = \"p\"\n\
+             found = \"evidence/found.json\"",
+        )
+        .unwrap();
+        let site = Site::gather(&run, &config);
+        let rows: Vec<&str> = site.objects.iter().map(|o| o.object.as_str()).collect();
+        assert_eq!(rows, ["L1", "L4"], "an unsafe id is left out");
+        let l4 = &site.objects[1];
+        assert_eq!(l4.final_verdict, Verdict::NeedsReview);
+        assert!(l4.unreviewed && l4.unmet[0].starts_with("not inspected"));
+        assert_eq!(l4.pose, Some([1.0, 2.0, 0.9, 0.5]));
+        assert!(site.objects[0].unmet[0].starts_with("not reviewed"));
         std::fs::remove_dir_all(run).unwrap();
     }
 }
