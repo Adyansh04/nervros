@@ -22,7 +22,8 @@ pub struct Args {
     /// Only this object.
     #[arg(long)]
     object: Option<String>,
-    /// Answer every call from the run's call logs, never the network.
+    /// Answer every call from the run's call logs, never the network, in a copy of the run's
+    /// review folders under `<run>/replays/<time>/`: the run's own verdicts stay as they are.
     #[arg(long, conflicts_with = "rules_only")]
     replay: bool,
     /// Only re-run the rules over the stored findings.
@@ -112,6 +113,15 @@ pub async fn review(profile_path: &Path, args: Args) -> Result<()> {
             })
             .unwrap_or_else(today)
     };
+    // A replay leaves the run's own verdicts alone: it works in a copy of their call logs.
+    let replay_run;
+    let run = if mode == Mode::Replay {
+        replay_run = replay_folder(run, &config, &objects)?;
+        println!("replaying into {}", replay_run.display());
+        replay_run.as_path()
+    } else {
+        run
+    };
     let mut failed = Vec::new();
     let llm = Llm::new(super::router(profile_path)?);
     let decider = config.decider.clone().map(|model| GeminiDecider {
@@ -148,6 +158,48 @@ pub async fn review(profile_path: &Path, args: Args) -> Result<()> {
             objects.len(),
             failed.join(", ")
         );
+    }
+    Ok(())
+}
+
+/// A folder for replaying `objects` of `run` beside it, `<run>/replays/<time>/`: the evidence
+/// linked, each object's review folder (its call logs and decisions) copied.
+fn replay_folder(run: &Path, config: &ReviewConfig, objects: &[String]) -> Result<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let to = run.join("replays").join(stamp.to_string());
+    std::fs::create_dir_all(&to).with_context(|| format!("creating {}", to.display()))?;
+    let run_abs =
+        std::fs::canonicalize(run).with_context(|| format!("reading {}", run.display()))?;
+    if let Some((evidence, _)) = config.index.split_once("{object}") {
+        let evidence = evidence.trim_end_matches('/');
+        if !evidence.is_empty() {
+            std::os::unix::fs::symlink(run_abs.join(evidence), to.join(evidence))
+                .with_context(|| format!("linking {evidence} into {}", to.display()))?;
+        }
+    }
+    for id in objects {
+        let from = run.join("review").join(id);
+        if from.is_dir() {
+            copy_dir(&from, &to.join("review").join(id))?;
+        }
+    }
+    Ok(to)
+}
+
+/// Copies a folder and everything in it.
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    for entry in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)
+                .with_context(|| format!("copying {}", entry.path().display()))?;
+        }
     }
     Ok(())
 }
