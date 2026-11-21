@@ -170,7 +170,8 @@ cargo run -p nervros-gui -- --profile profiles/example/nervros.toml
 ```
 
 The first build compiles the Rerun viewer, which takes about twenty minutes and 30-odd GB of
-`target/`. The example profile is a template for your own robot. To run everything in the videos on
+`target/`. When an interface changes, `build-overlay.sh` also cleans r2r, so the next build
+regenerates its message types: cargo alone keeps the old ones, which read new messages wrongly. The example profile is a template for your own robot. To run everything in the videos on
 the simulated G1, follow grove-g1's
 [NervROS guide](https://github.com/Adyansh04/grove-g1/blob/main/docs/guides/nervros.md)
 (`./scripts/demos/nervros.sh app`).
