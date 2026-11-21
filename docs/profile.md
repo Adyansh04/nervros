@@ -485,7 +485,10 @@ keep_in = true            # the robot stays inside; not with `slow`
 Keep-in zones join: a walk from one into another stays inside. A keep-out zone inside a keep-in
 zone still keeps the robot out. The operator adds a keep-in zone in chat with `geofence`
 (`keep_in`) only round where the robot stands, and removing one asks every time, as a keep-out
-zone's does.
+zone's does. `geofence` `propose` draws one round the space mapped so far (`[world] map`): the free
+floor the robot stands on, each opening up to 3 m cut where floor runs on beyond it, grown by
+0.3 m; `approve` adds it as `site`. The World tab's Site boundary, Approve boundary and Redraw
+buttons run them, or ask in chat for corners of the operator's own.
 
 A slow zone's speed is a share of the robot's top speed, as Nav2's speed filter takes it. Where
 slow zones overlap, the slowest holds.

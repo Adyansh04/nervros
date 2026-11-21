@@ -263,12 +263,8 @@ pub(super) fn world_view(
     actions
 }
 
-/// The zones, the profile's and the operator's: keep-out zones in red, slow zones in amber with
-/// their speed. Zones change only through the agent, so the buttons ask it: removing one lets the
-/// robot go where or as fast as it could not, and the operator approves that.
-pub(super) fn zones_view(ui: &mut egui::Ui, zones: &[Zone]) -> Vec<Action> {
-    let mut actions = Vec::new();
-    ui.add_space(14.0);
+/// The zones' heading and its buttons, each asking the agent.
+fn zone_buttons(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         theme::section(ui, "Zones");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -285,6 +281,38 @@ pub(super) fn zones_view(ui: &mut egui::Ui, zones: &[Zone]) -> Vec<Action> {
                 ));
             }
             if ui
+                .add(ReButton::new("Approve boundary").small().secondary())
+                .on_hover_text("Add the proposed site boundary as the keep-in zone `site`")
+                .clicked()
+            {
+                actions.push(Action::Send(Command::Run {
+                    tool: "geofence".to_owned(),
+                    args: serde_json::json!({"action": "approve"}),
+                }));
+            }
+            if ui
+                .add(ReButton::new("Site boundary").small().secondary())
+                .on_hover_text(
+                    "Draw a keep-in zone round the space mapped so far, its openings cut; the \
+                     chat shows its corners to approve, or redraw as corners of your own",
+                )
+                .clicked()
+            {
+                actions.push(Action::Send(Command::Run {
+                    tool: "geofence".to_owned(),
+                    args: serde_json::json!({"action": "propose"}),
+                }));
+            }
+            if ui
+                .add(ReButton::new("Redraw").small().secondary())
+                .on_hover_text("Give the site boundary's corners yourself")
+                .clicked()
+            {
+                actions.push(Action::Prefill(
+                    "Keep the robot inside the zone `site` with the corners ".to_owned(),
+                ));
+            }
+            if ui
                 .add(ReButton::new("Keep out").small().secondary())
                 .on_hover_text(
                     "Say where the robot must not go: a room, an object, a place, or corners on \
@@ -296,6 +324,15 @@ pub(super) fn zones_view(ui: &mut egui::Ui, zones: &[Zone]) -> Vec<Action> {
             }
         });
     });
+}
+
+/// The zones, the profile's and the operator's: keep-out zones in red, slow zones in amber with
+/// their speed. Zones change only through the agent, so the buttons ask it: removing one lets the
+/// robot go where or as fast as it could not, and the operator approves that.
+pub(super) fn zones_view(ui: &mut egui::Ui, zones: &[Zone]) -> Vec<Action> {
+    let mut actions = Vec::new();
+    ui.add_space(14.0);
+    zone_buttons(ui, &mut actions);
     if zones.is_empty() {
         ui.label(
             RichText::new("None: the robot may go anywhere on the map, at full speed.")

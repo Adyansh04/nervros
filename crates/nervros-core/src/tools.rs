@@ -6,6 +6,7 @@
 
 pub mod background;
 pub mod bag;
+pub mod boundary;
 pub mod builtins;
 pub mod editor;
 pub mod look;

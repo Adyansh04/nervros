@@ -586,6 +586,8 @@ pub(crate) struct GeofenceTool {
     places: Arc<Places>,
     robot: Arc<dyn RobotPort>,
     profile: Profile,
+    /// The keep-in zone `propose` drew last, until `approve` adds it.
+    proposed: Mutex<Option<Vec<[f64; 2]>>>,
 }
 
 impl GeofenceTool {
@@ -605,13 +607,15 @@ impl GeofenceTool {
              name), an object (id), a place (name) or a polygon of map corners [[x, y], ...]: a \
              keep-out zone, a slow zone when slow_percent or slow_mps is given above 0, or with \
              keep_in a keep-in zone the robot stays inside (where none reaches is kept out); \
-             speed changes a slow zone's speed; remove one the operator added. Removing a zone or \
+             speed changes a slow zone's speed; remove one the operator added; propose draws a \
+             keep-in zone round the mapped space the robot stands in (its openings cut where the \
+             floor runs on beyond them), and approve adds that one (`site` unless named). Removing a zone or \
              speeding one up needs the operator's approval; a zone the profile sets cannot be \
              changed here.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "add", "speed", "remove"]},
+                    "action": {"type": "string", "enum": ["list", "add", "speed", "remove", "propose", "approve"]},
                     "name": {"type": "string", "description": "The zone's name; for add, defaults to what it is around"},
                     "room": {"type": "string"},
                     "object": {"type": "string"},
@@ -632,6 +636,7 @@ impl GeofenceTool {
             places,
             robot,
             profile: profile.clone(),
+            proposed: Mutex::new(None),
         }
     }
 
@@ -654,6 +659,77 @@ impl GeofenceTool {
                 format!("the world model gives it in `{frame}`, and zones are drawn in `{map}`"),
             ),
             _ => Ok(()),
+        }
+    }
+
+    /// Draws a keep-in zone round the mapped space the robot stands in, from `[world] map`, and
+    /// keeps it for `approve`.
+    async fn propose(&self) -> ToolOutcome {
+        let topic = self.profile.world.as_ref().and_then(|w| w.map.as_ref());
+        let map = self.latest(topic).await;
+        if map.is_null() {
+            return ToolOutcome::failed("no map yet on the profile's [world] map".to_owned());
+        }
+        if let Err(why) = self.in_map_frame(&map) {
+            return ToolOutcome::failed(why);
+        }
+        let info = &map["info"];
+        // A map turned on its origin would need its corners turned too; maps are not, in practice.
+        if info["origin"]["orientation"]["z"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .abs()
+            > 1e-6
+        {
+            return ToolOutcome::failed("the map is turned on its origin".to_owned());
+        }
+        let data: Vec<i8> = map["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| v.as_i64().and_then(|v| i8::try_from(v).ok()).unwrap_or(-1))
+            .collect();
+        let size = |key: &str| {
+            info[key]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0)
+        };
+        let grid = super::boundary::Grid {
+            resolution: info["resolution"].as_f64().unwrap_or(0.0),
+            origin: [
+                info["origin"]["position"]["x"].as_f64().unwrap_or(0.0),
+                info["origin"]["position"]["y"].as_f64().unwrap_or(0.0),
+            ],
+            width: size("width"),
+            height: size("height"),
+            data: &data,
+        };
+        let (frame, base) = (&self.profile.ros.map_frame, &self.profile.ros.base_frame);
+        let Ok(t) = self.robot.transform(frame, base) else {
+            return ToolOutcome::refused(
+                "where the robot stands is not known now: the outline starts from it".to_owned(),
+            );
+        };
+        let rule = super::boundary::OutlineRule::default();
+        match super::boundary::outline(&grid, [t.translation[0], t.translation[1]], &rule) {
+            Ok(polygon) => {
+                let area = crate::builtins::area(&polygon);
+                let message = format!(
+                    "drew a keep-in zone round the mapped space: {} corners, {area:.0} m²; approve \
+                     adds it as `site`, or redraw it by its corners",
+                    polygon.len()
+                );
+                *crate::lock(&self.proposed) = Some(polygon.clone());
+                ToolOutcome {
+                    message,
+                    ..ToolOutcome::ok(json!({
+                        "proposed": polygon,
+                        "area_m2": (area * 10.0).round() / 10.0,
+                    }))
+                }
+            }
+            Err(why) => ToolOutcome::failed(why),
         }
     }
 
@@ -982,6 +1058,20 @@ impl Tool for GeofenceTool {
                 ToolOutcome::ok(json!({"frame": self.zones.frame(), "zones": zones}))
             }
             "add" => self.add(&args).await,
+            "propose" => self.propose().await,
+            "approve" => {
+                let Some(polygon) = crate::lock(&self.proposed).clone() else {
+                    return ToolOutcome::failed("nothing is proposed: propose first".to_owned());
+                };
+                let name = args["name"].as_str().unwrap_or("site");
+                let outcome = self
+                    .add(&json!({"action": "add", "name": name, "polygon": polygon, "keep_in": true}))
+                    .await;
+                if outcome.message.starts_with("added") {
+                    crate::lock(&self.proposed).take();
+                }
+                outcome
+            }
             "speed" => {
                 let name = args["name"].as_str().unwrap_or_default();
                 let next = match self.speeds(&args) {
@@ -1210,6 +1300,57 @@ mod tests {
         let listed = tool.call(json!({"action": "list"})).await;
         assert_eq!(listed.data["zones"][0]["kind"], "keep_in");
         assert!(tool.always_asks(&json!({"action": "remove", "name": "site"})));
+    }
+
+    #[tokio::test]
+    async fn a_proposed_site_boundary_is_drawn_from_the_map_and_approved_as_keep_in() {
+        // A 12 x 10 m room at 0.1 m cells round the robot at the origin, walls two cells thick.
+        let (cols, rows) = (120_usize, 100_usize);
+        let data: Vec<i64> = (0..rows)
+            .flat_map(|j| {
+                (0..cols).map(move |i| {
+                    if i < 2 || j < 2 || i >= cols - 2 || j >= rows - 2 {
+                        100
+                    } else {
+                        0
+                    }
+                })
+            })
+            .collect();
+        let map = json!({
+            "header": {"frame_id": "map"},
+            "info": {"resolution": 0.1, "width": cols, "height": rows,
+                     "origin": {"position": {"x": -6.0, "y": -5.0},
+                                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}}},
+            "data": data,
+        });
+        let profile: Profile = toml::from_str(
+            "[robot]\nname = \"x\"\n[models]\nfile = \"m.toml\"\n\
+             [world]\nmap = { topic = \"/map\", type = \"nav_msgs/msg/OccupancyGrid\" }\n",
+        )
+        .unwrap();
+        let robot = nervros_ros::fake::FakeRobot::new()
+            .with_topic("/map", map)
+            .with_transform("map", "base_footprint", nervros_ros::Transform::IDENTITY);
+        let zones = Zones::new(&profile, None);
+        let places = Places::new(&profile, None);
+        let tool = GeofenceTool::new(&profile, Arc::clone(&zones), places, Arc::new(robot));
+        let early = tool.call(json!({"action": "approve"})).await;
+        assert!(early.message.contains("propose first"), "{}", early.message);
+        let proposed = tool.call(json!({"action": "propose"})).await;
+        assert!(proposed.message.starts_with("drew"), "{}", proposed.message);
+        let area = proposed.data["area_m2"].as_f64().unwrap();
+        assert!(
+            (100.0..=140.0).contains(&area),
+            "{area} m² round an 11.6 x 9.6 m floor"
+        );
+        let approved = tool.call(json!({"action": "approve"})).await;
+        assert_eq!(
+            approved.message,
+            "added the keep-in zone `site`: the robot stays inside it"
+        );
+        assert!(zones.at(0.0, 0.0).is_none());
+        assert!(zones.at(8.0, 0.0).is_some(), "beyond the walls is kept out");
     }
 
     #[tokio::test]
