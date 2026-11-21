@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::{ReviewError, read_toml};
+use super::{ReviewError, is_iso_date, read_toml};
 
 /// One known object.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -44,9 +44,23 @@ impl Register {
     ///
     /// # Errors
     ///
-    /// [`ReviewError`] when it cannot be read or parsed, or two entries share a code.
+    /// [`ReviewError`] when it cannot be read or parsed, two entries share a code, or a date is
+    /// not `YYYY-MM-DD` (compared as text, "31.12.2025" would read as in date).
     pub fn load(path: &Path) -> Result<Self, ReviewError> {
         let register: Self = read_toml(path)?;
+        for e in &register.entries {
+            for (field, date) in [
+                ("last_inspection", &e.last_inspection),
+                ("next_inspection", &e.next_inspection),
+            ] {
+                if let Some(date) = date.as_deref().filter(|d| !is_iso_date(d)) {
+                    return Err(ReviewError::Invalid {
+                        path: path.display().to_string(),
+                        message: format!("`{}`: {field} `{date}` is not a YYYY-MM-DD date", e.id),
+                    });
+                }
+            }
+        }
         let mut codes: Vec<&str> = register.entries.iter().map(|e| e.code.as_str()).collect();
         codes.sort_unstable();
         if let Some([code, _]) = codes.windows(2).find(|w| matches!(w, [a, b] if a == b)) {
@@ -98,5 +112,25 @@ mod tests {
         let entry = register.lookup("apriltag:17").unwrap();
         assert_eq!(entry.next_inspection.as_deref(), Some("2027-05-02"));
         assert!(register.lookup("apriltag:18").is_none());
+    }
+
+    #[test]
+    fn a_date_not_written_iso_is_refused() {
+        let file = std::env::temp_dir().join(format!("register-{}.toml", std::process::id()));
+        let write = |date: &str| {
+            std::fs::write(
+                &file,
+                format!(
+                    "[[entry]]\ncode = \"apriltag:1\"\nid = \"L1\"\nnext_inspection = \"{date}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("31.12.2025");
+        let err = Register::load(&file).unwrap_err().to_string();
+        assert!(err.contains("31.12.2025"), "{err}");
+        write("2025-12-31");
+        assert!(Register::load(&file).is_ok());
+        std::fs::remove_file(file).unwrap();
     }
 }

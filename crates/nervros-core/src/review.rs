@@ -374,6 +374,33 @@ pub fn today() -> String {
     civil_date(i64::try_from(days).unwrap_or(0))
 }
 
+/// Whether `text` is a calendar date written `YYYY-MM-DD`, the one form whose text order is its
+/// date order, as the rules compare the register's dates with today.
+#[must_use]
+pub fn is_iso_date(text: &str) -> bool {
+    let shape = text.len() == 10
+        && text.bytes().enumerate().all(|(k, c)| {
+            if k == 4 || k == 7 {
+                c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        });
+    let num = |from: usize, to: usize| text.get(from..to).and_then(|t| t.parse::<u32>().ok());
+    let (Some(year), Some(month), Some(day)) = (num(0, 4), num(5, 7), num(8, 10)) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => 0,
+    };
+    shape && (1..=days).contains(&day)
+}
+
 /// The proleptic Gregorian date `days` after 1970-01-01, as `YYYY-MM-DD` (Howard Hinnant's
 /// `civil_from_days`).
 fn civil_date(days: i64) -> String {
@@ -392,6 +419,28 @@ fn civil_date(days: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_real_iso_dates_pass() {
+        for good in ["2026-11-21", "2028-02-29", "2000-02-29", "1999-12-31"] {
+            assert!(is_iso_date(good), "{good}");
+        }
+        for bad in [
+            "31.12.2025",
+            "2026-02-29",
+            "1900-02-29",
+            "2026-13-01",
+            "2026-04-31",
+            "2026-1-01",
+            "2026-00-10",
+            "2026-01-00",
+            "+026-01-01",
+            "2026_01_01",
+            "",
+        ] {
+            assert!(!is_iso_date(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn civil_dates_match_known_days() {

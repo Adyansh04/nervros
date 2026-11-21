@@ -8,7 +8,7 @@ use nervros_core::llm::Llm;
 use nervros_core::profile::Profile;
 use nervros_core::review::passes::{Decider, GeminiDecider};
 use nervros_core::review::store::{ReviewEvent, StepState, VerdictFile};
-use nervros_core::review::{ReviewConfig, ReviewFiles, protocol, safe_id, today};
+use nervros_core::review::{ReviewConfig, ReviewFiles, is_iso_date, protocol, safe_id, today};
 
 /// `nervros-cli review`'s arguments.
 #[derive(Debug, clap::Args)]
@@ -30,7 +30,7 @@ pub struct Args {
     #[arg(long)]
     rules_only: bool,
     /// The date the rules apply on, YYYY-MM-DD (default today).
-    #[arg(long)]
+    #[arg(long, value_parser = iso_date)]
     today: Option<String>,
     /// Write the run's protocol (HTML, a sheet per object) instead of reviewing.
     #[arg(long, conflicts_with_all = ["replay", "rules_only", "verify"])]
@@ -41,6 +41,15 @@ pub struct Args {
     /// Check the run's evidence against the list the last export sealed.
     #[arg(long, conflicts_with_all = ["replay", "rules_only"])]
     verify: bool,
+}
+
+/// `--today`'s value: a calendar date written YYYY-MM-DD, the form the rules compare.
+fn iso_date(text: &str) -> Result<String, String> {
+    if is_iso_date(text) {
+        Ok(text.to_owned())
+    } else {
+        Err(format!("{text} is not a YYYY-MM-DD date"))
+    }
 }
 
 /// What to do.
