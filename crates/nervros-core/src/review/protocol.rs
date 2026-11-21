@@ -97,6 +97,8 @@ pub struct Texts {
     pub needs_review: String,
     /// Before the evidence list's hash.
     pub footer: String,
+    /// Section title: the views the robot did not take, and why.
+    pub unseen: String,
     /// The rules' English reasons in this language, by their English wording; `{}` stands for
     /// a value (a band, a count, a date), carried over or replaced by `words`.
     pub reasons: BTreeMap<String, String>,
@@ -131,6 +133,7 @@ impl Default for Texts {
             fail: s("FAIL"),
             needs_review: s("NEEDS REVIEW"),
             footer: s("Written from the stored evidence. SHA-256 of the evidence list:"),
+            unseen: s("Views not taken"),
             reasons: BTreeMap::new(),
             words: BTreeMap::new(),
         }
@@ -528,6 +531,15 @@ fn sheet(
         let _ = write!(body, "<h2>{}</h2><ul>", esc(&texts.not_inspected));
         for text in &by_hand {
             let _ = write!(body, "<li>{}</li>", esc(text));
+        }
+        body.push_str("</ul>");
+    }
+    let unseen = index.map(ImageIndex::unseen).unwrap_or_default();
+    if !unseen.is_empty() {
+        let _ = write!(body, "<h2>{}</h2><ul>", esc(&texts.unseen));
+        for line in &unseen {
+            let line = texts.say(line, &files.checklist.items, lang);
+            let _ = write!(body, "<li>{}</li>", esc(&line));
         }
         body.push_str("</ul>");
     }

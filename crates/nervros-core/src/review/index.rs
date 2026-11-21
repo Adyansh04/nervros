@@ -129,6 +129,32 @@ pub struct Code {
     pub position_map: Option<[f64; 3]>,
 }
 
+/// A view of an object that no station served, and why, as the robot's viewpoints found it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gap {
+    /// The side it would have shown.
+    pub side: Side,
+    /// The view of the top from further back, not a near one.
+    #[serde(default)]
+    pub top_in_view: bool,
+    /// Why, in the robot's words ("no way in", "blocked", "taken").
+    pub reason: String,
+}
+
+impl Gap {
+    /// "<side>: <reason>", or "top view: <reason>".
+    #[must_use]
+    pub fn line(&self) -> String {
+        let view = if self.top_in_view {
+            "top view"
+        } else {
+            self.side.name()
+        };
+        format!("{view}: {}", self.reason)
+    }
+}
+
 /// An object's image index.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -155,9 +181,33 @@ pub struct ImageIndex {
     /// The codes seen.
     #[serde(default)]
     pub codes: Vec<Code>,
+    /// The views no station served, and why.
+    #[serde(default)]
+    pub gaps: Vec<Gap>,
 }
 
 impl ImageIndex {
+    /// The views it lacks, a line each ([`Gap::line`]): each gap whose side no frame shows (the
+    /// top view's always), then each side no frame shows that no gap explains, "not reached" (a
+    /// station was planned there and no frame came from it).
+    #[must_use]
+    pub fn unseen(&self) -> Vec<String> {
+        let shown = |side: Side| self.frames.iter().any(|f| f.side == side);
+        let mut lines: Vec<String> = self
+            .gaps
+            .iter()
+            .filter(|g| g.top_in_view || !shown(g.side))
+            .map(Gap::line)
+            .collect();
+        for side in [Side::Front, Side::Left, Side::Back, Side::Right] {
+            let explained = self.gaps.iter().any(|g| !g.top_in_view && g.side == side);
+            if !shown(side) && !explained {
+                lines.push(format!("{}: not reached", side.name()));
+            }
+        }
+        lines
+    }
+
     /// Reads an index file.
     ///
     /// # Errors
@@ -252,6 +302,11 @@ pub(crate) mod tests {
                 frame("L3-002", Side::Left, "look_up"),
             ],
             codes: Vec::new(),
+            gaps: vec![Gap {
+                side: Side::Back,
+                top_in_view: false,
+                reason: "no way in".to_owned(),
+            }],
         };
         let text = serde_json::to_string(&index).unwrap();
         let back: ImageIndex = serde_json::from_str(&text).unwrap();
@@ -263,5 +318,43 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("camera"), "{error}");
+    }
+
+    #[test]
+    fn unseen_views_say_why_and_a_side_shown_needs_none() {
+        let gap = |side, top_in_view, reason: &str| Gap {
+            side,
+            top_in_view,
+            reason: reason.to_owned(),
+        };
+        let index = ImageIndex {
+            object: "L1".to_owned(),
+            type_hint: String::new(),
+            pose: None,
+            size: None,
+            flags: Vec::new(),
+            model: None,
+            frames: vec![frame("L1-001", Side::Front, "neutral")],
+            codes: Vec::new(),
+            gaps: vec![
+                gap(Side::Back, false, "no way in"),
+                gap(Side::Front, false, "blocked"),
+                gap(Side::Front, true, "blocked"),
+            ],
+        };
+        assert_eq!(
+            index.unseen(),
+            [
+                "back: no way in",
+                "top view: blocked",
+                "left: not reached",
+                "right: not reached"
+            ]
+        );
+        // An index written before gaps were recorded still reads.
+        let old = serde_json::json!({ "object": "L2", "frames": [] });
+        let read: ImageIndex = serde_json::from_value(old).unwrap();
+        assert!(read.gaps.is_empty());
+        assert_eq!(read.unseen().len(), 4);
     }
 }

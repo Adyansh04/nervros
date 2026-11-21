@@ -89,6 +89,9 @@ pub struct FoundObject {
     /// Its box's length, width and height, m.
     #[serde(default)]
     pub size: Option<[f64; 3]>,
+    /// The views no station served, and why.
+    #[serde(default)]
+    pub gaps: Vec<index::Gap>,
 }
 
 /// A topic whose messages hold a list of objects, each with an id field.

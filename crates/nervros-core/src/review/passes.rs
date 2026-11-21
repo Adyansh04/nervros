@@ -1313,6 +1313,7 @@ mod tests {
             model: None,
             frames,
             codes: Vec::new(),
+            gaps: Vec::new(),
         };
         std::fs::write(
             folder.join("index.json"),

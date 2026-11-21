@@ -324,6 +324,14 @@ fn site_row(
             register?.lookup(&key)?.model.clone()
         })
     });
+    // Never inspected: why each view went untaken, as the viewpoints found it.
+    if !inspected {
+        row.unmet.extend(
+            found
+                .into_iter()
+                .flat_map(|f| f.gaps.iter().map(super::index::Gap::line)),
+        );
+    }
     row.pose = index.as_ref().and_then(|i| i.pose).or_else(|| found?.pose);
     row.size = index.as_ref().and_then(|i| i.size).or_else(|| found?.size);
     row.overview = overview;
