@@ -331,6 +331,14 @@ fn site_row(
                 .into_iter()
                 .flat_map(|f| f.gaps.iter().map(super::index::Gap::line)),
         );
+    } else if row.unreviewed {
+        // Inspected, not reviewed: whoever checks it sees which views the patrol could not take.
+        row.unmet.extend(
+            index
+                .as_ref()
+                .map(super::index::ImageIndex::unseen)
+                .unwrap_or_default(),
+        );
     }
     row.pose = index.as_ref().and_then(|i| i.pose).or_else(|| found?.pose);
     row.size = index.as_ref().and_then(|i| i.size).or_else(|| found?.size);
@@ -745,6 +753,33 @@ mod tests {
         assert!(l4.unreviewed && l4.unmet[0].starts_with("not inspected"));
         assert_eq!(l4.pose, Some([1.0, 2.0, 0.9, 0.5]));
         assert!(site.objects[0].unmet[0].starts_with("not reviewed"));
+        std::fs::remove_dir_all(run).unwrap();
+    }
+
+    #[test]
+    fn an_object_inspected_but_not_reviewed_lists_the_views_not_taken() {
+        let run = std::env::temp_dir().join(format!("review-unseen-{}", std::process::id()));
+        std::fs::create_dir_all(run.join("evidence/L1")).unwrap();
+        std::fs::write(
+            run.join("evidence/L1/index.json"),
+            br#"{"object": "L1", "frames": [], "gaps": [{"side": "left", "reason": "blocked"}]}"#,
+        )
+        .unwrap();
+        let config: ReviewConfig =
+            toml::from_str("runs = \"/r\"\nchecklist = \"c\"\nrules = \"r\"\nprompts = \"p\"")
+                .unwrap();
+        let site = Site::gather(&run, &config);
+        let unmet = &site.objects[0].unmet;
+        assert!(unmet[0].starts_with("not reviewed"));
+        assert_eq!(
+            unmet[1..],
+            [
+                "left: blocked",
+                "front: not reached",
+                "back: not reached",
+                "right: not reached"
+            ]
+        );
         std::fs::remove_dir_all(run).unwrap();
     }
 }
