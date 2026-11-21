@@ -53,11 +53,11 @@ pub fn load(dir: &Path) -> Vec<ModelEntry> {
 }
 
 /// An object's extent as the model sees it: height along its own up axis, then length and width.
-/// A box higher than it is long stands; otherwise the object lies with its height along the box's
-/// longer side.
+/// A box at least half as high as it is long stands (an open three-step ladder spreads about as
+/// far as it is high); a lower one lies with its height along the box's longer side.
 fn extent(size: [f64; 3]) -> ([f64; 3], bool) {
     let (long, short) = (size[0].max(size[1]), size[0].min(size[1]));
-    if size[2] >= long {
+    if 2.0 * size[2] >= long {
         ([size[2], long, short], false)
     } else {
         ([long, short, size[2]], true)
@@ -202,6 +202,13 @@ mod tests {
         );
         assert_eq!(pick(&lib, [0.6, 0.45, 3.1], None).unwrap().name, "lean_10");
         assert!(pick(&[], [1.0, 1.0, 1.0], None).is_none());
+    }
+
+    #[test]
+    fn a_short_open_stepladder_stands_and_a_flat_ladder_lies() {
+        assert!(!extent([0.8, 0.5, 0.75]).1);
+        assert!(!extent([1.4, 0.7, 0.8]).1);
+        assert!(extent([2.5, 0.45, 0.2]).1);
     }
 
     #[test]
