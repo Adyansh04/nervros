@@ -1423,7 +1423,12 @@ fn gallery(
                         .collect();
                     ui.horizontal(|ui| {
                         if frames.is_empty() {
-                            ui.label(RichText::new("not reached").size(11.5).color(theme::FAINT));
+                            let why = index
+                                .gaps
+                                .iter()
+                                .find(|g| !g.top_in_view && g.side == side)
+                                .map_or("not reached", |g| g.reason.as_str());
+                            ui.label(RichText::new(why).size(11.5).color(theme::FAINT));
                         }
                         for f in frames.iter().take(3) {
                             thumb(ui, f, folder, thumbs, 64.0, enlarged);
