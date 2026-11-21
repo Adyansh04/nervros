@@ -171,7 +171,7 @@ pub(super) fn world_view(
         .collect();
     let mut actions = Vec::new();
     ui.horizontal(|ui| {
-        let mut head = format!("{} rooms · {} objects", list.len(), objects.unwrap_or(0));
+        let mut head = heading(list.len(), objects.unwrap_or(0));
         if !seen.is_empty() {
             #[expect(clippy::cast_precision_loss, reason = "a handful of rooms")]
             let mean = seen.iter().sum::<f64>() / seen.len() as f64;
@@ -263,66 +263,72 @@ pub(super) fn world_view(
     actions
 }
 
-/// The zones' heading and its buttons, each asking the agent.
+/// The World tab's counts, plural unless one: "1 room · 13 objects".
+fn heading(rooms: usize, objects: usize) -> String {
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    format!("{rooms} room{} · {objects} object{}", s(rooms), s(objects))
+}
+
+/// The zones' heading and its buttons, each asking the agent; the buttons wrap onto a second row
+/// in a narrow dock rather than squeeze their labels.
 fn zone_buttons(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        theme::section(ui, "Zones");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(ReButton::new("Slow zone").small().secondary())
-                .on_hover_text(
-                    "Say where the robot must slow down, and how much: a room, an object, a \
-                     place, or corners on the map",
-                )
-                .clicked()
-            {
-                actions.push(Action::Prefill(
-                    "Make a slow zone at 30% around ".to_owned(),
-                ));
-            }
-            if ui
-                .add(ReButton::new("Approve boundary").small().secondary())
-                .on_hover_text("Add the proposed site boundary as the keep-in zone `site`")
-                .clicked()
-            {
-                actions.push(Action::Send(Command::Run {
-                    tool: "geofence".to_owned(),
-                    args: serde_json::json!({"action": "approve"}),
-                }));
-            }
-            if ui
-                .add(ReButton::new("Site boundary").small().secondary())
-                .on_hover_text(
-                    "Draw a keep-in zone round the space mapped so far, its openings cut; the \
-                     chat shows its corners to approve, or redraw as corners of your own",
-                )
-                .clicked()
-            {
-                actions.push(Action::Send(Command::Run {
-                    tool: "geofence".to_owned(),
-                    args: serde_json::json!({"action": "propose"}),
-                }));
-            }
-            if ui
-                .add(ReButton::new("Redraw").small().secondary())
-                .on_hover_text("Give the site boundary's corners yourself")
-                .clicked()
-            {
-                actions.push(Action::Prefill(
-                    "Keep the robot inside the zone `site` with the corners ".to_owned(),
-                ));
-            }
-            if ui
-                .add(ReButton::new("Keep out").small().secondary())
-                .on_hover_text(
-                    "Say where the robot must not go: a room, an object, a place, or corners on \
-                     the map",
-                )
-                .clicked()
-            {
-                actions.push(Action::Prefill("Keep the robot out of ".to_owned()));
-            }
-        });
+    theme::section(ui, "Zones");
+    ui.horizontal_wrapped(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        if ui
+            .add(ReButton::new("Keep out").small().secondary())
+            .on_hover_text(
+                "Say where the robot must not go: a room, an object, a place, or corners on \
+                 the map",
+            )
+            .clicked()
+        {
+            actions.push(Action::Prefill("Keep the robot out of ".to_owned()));
+        }
+        if ui
+            .add(ReButton::new("Slow zone").small().secondary())
+            .on_hover_text(
+                "Say where the robot must slow down, and how much: a room, an object, a \
+                 place, or corners on the map",
+            )
+            .clicked()
+        {
+            actions.push(Action::Prefill(
+                "Make a slow zone at 30% around ".to_owned(),
+            ));
+        }
+        if ui
+            .add(ReButton::new("Site boundary").small().secondary())
+            .on_hover_text(
+                "Draw a keep-in zone round the space mapped so far, its openings cut; the \
+                 chat shows its corners to approve, or redraw as corners of your own",
+            )
+            .clicked()
+        {
+            actions.push(Action::Send(Command::Run {
+                tool: "geofence".to_owned(),
+                args: serde_json::json!({"action": "propose"}),
+            }));
+        }
+        if ui
+            .add(ReButton::new("Approve boundary").small().secondary())
+            .on_hover_text("Add the proposed site boundary as the keep-in zone `site`")
+            .clicked()
+        {
+            actions.push(Action::Send(Command::Run {
+                tool: "geofence".to_owned(),
+                args: serde_json::json!({"action": "approve"}),
+            }));
+        }
+        if ui
+            .add(ReButton::new("Redraw").small().secondary())
+            .on_hover_text("Give the site boundary's corners yourself")
+            .clicked()
+        {
+            actions.push(Action::Prefill(
+                "Keep the robot inside the zone `site` with the corners ".to_owned(),
+            ));
+        }
     });
 }
 

@@ -949,8 +949,9 @@ struct ReportCard {
     tag: Option<String>,
     date: Option<Criterion>,
     texts: Vec<String>,
-    /// The library's closest model, by the fitted box and the agreed type.
-    model: Option<String>,
+    /// The model the 3D view draws and where it comes from: the label's register entry names
+    /// it, else the library's closest by the fitted box and the agreed type.
+    model: Option<(String, &'static str)>,
 }
 
 impl ReportCard {
@@ -981,10 +982,14 @@ impl ReportCard {
             texts: verdict
                 .map(|v| v.texts.into_iter().map(|t| t.text).collect())
                 .unwrap_or_default(),
-            model: site.size.and_then(|size| {
-                nervros_core::review::models::pick(library, size, site.kind.as_deref())
-                    .map(|m| m.name.clone())
-            }),
+            model: site
+                .model
+                .clone()
+                .map(|name| (name, "from the register"))
+                .or_else(|| {
+                    nervros_core::review::models::pick(library, site.size?, site.kind.as_deref())
+                        .map(|m| (m.name.clone(), "closest in the library"))
+                }),
         }
     }
 }
@@ -1054,9 +1059,9 @@ fn report_card(
                         }
                     });
                 }
-                if let Some(model) = &c.model {
+                if let Some((model, source)) = &c.model {
                     ui.label(
-                        RichText::new(format!("Model: {model} (closest in the library)"))
+                        RichText::new(format!("Model: {model} ({source})"))
                             .size(12.0)
                             .color(theme::FAINT),
                     );
