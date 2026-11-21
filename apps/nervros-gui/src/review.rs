@@ -28,7 +28,7 @@ use crate::theme;
 
 /// How often the open run's files are read again, so a review run elsewhere shows up.
 const REREAD: Duration = Duration::from_secs(2);
-/// Thumbnails kept decoded; past this the cache starts over.
+/// Thumbnails kept decoded; past this, those not shown for `REREAD` are dropped.
 const THUMBS: usize = 96;
 
 /// A verdict's colour.
@@ -130,28 +130,37 @@ fn state_chip(ui: &mut egui::Ui, state: State) -> egui::Response {
     )
 }
 
-/// Decoded thumbnails by file.
+/// Decoded thumbnails by file and size, each with when it was last shown (or tried).
 #[derive(Default)]
 pub(crate) struct Thumbs {
-    cache: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    cache: HashMap<(PathBuf, u32), (Option<egui::TextureHandle>, Instant)>,
 }
 
 impl Thumbs {
-    /// The file as a texture at most `max_px` on its long side; none when it cannot be read.
+    /// The file as a texture at most `max_px` on its long side; none when it cannot be read,
+    /// tried again after `REREAD` (a frame may still be being written).
     pub(crate) fn get(
         &mut self,
         ctx: &egui::Context,
         path: &Path,
         max_px: u32,
     ) -> Option<egui::TextureHandle> {
-        // ponytail: starts over when full; least recently used if the page ever thrashes it.
-        if self.cache.len() >= THUMBS {
-            self.cache.clear();
+        let now = Instant::now();
+        let key = (path.to_path_buf(), max_px);
+        if let Some((texture, at)) = self.cache.get_mut(&key)
+            && (texture.is_some() || at.elapsed() < REREAD)
+        {
+            if texture.is_some() {
+                *at = now;
+            }
+            return texture.clone();
         }
-        self.cache
-            .entry(path.to_path_buf())
-            .or_insert_with(|| thumbnail(ctx, path, max_px))
-            .clone()
+        if self.cache.len() >= THUMBS {
+            self.cache.retain(|_, (_, at)| at.elapsed() < REREAD);
+        }
+        let texture = thumbnail(ctx, path, max_px);
+        self.cache.insert(key, (texture.clone(), now));
+        texture
     }
 }
 
@@ -205,6 +214,10 @@ pub struct ReviewView {
     operator: String,
     /// Where the last protocol went, or why it did not.
     exported: Option<String>,
+    /// The export under way, off the window's thread: sealing hashes every evidence file.
+    exporting: Option<std::thread::JoinHandle<String>>,
+    /// The site report's cards, built once per read of the run's files, not every frame.
+    cards: Option<Vec<ReportCard>>,
     /// How many objects `[review] objects` lists now; none before its first message.
     found: Arc<Mutex<Option<usize>>>,
     /// Reads `found`, stopped with the view.
@@ -219,6 +232,10 @@ impl Drop for ReviewView {
     fn drop(&mut self) {
         if let Some(w) = &self.watcher {
             w.abort();
+        }
+        // An export under way finishes its files before the window goes.
+        if let Some(export) = self.exporting.take() {
+            let _ = export.join();
         }
     }
 }
@@ -258,6 +275,8 @@ impl ReviewView {
             files,
             operator,
             exported: None,
+            exporting: None,
+            cards: None,
             config,
             run: None,
             runs: Vec::new(),
@@ -302,6 +321,7 @@ impl ReviewView {
             return;
         }
         self.read = Some(Instant::now());
+        self.cards = None;
         let runs = std::fs::read_dir(&self.config.runs)
             .map_err(|e| format!("{}: {e}", self.config.runs.display()))
             .map(|dir| {
@@ -545,24 +565,63 @@ impl ReviewView {
     fn protocol(&mut self, ui: &mut egui::Ui) {
         ui.add_space(10.0);
         theme::section(ui, "Protocol");
+        if self
+            .exporting
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+            && let Some(done) = self.exporting.take()
+        {
+            self.exported = Some(
+                done.join()
+                    .unwrap_or_else(|_| "Not written: the export failed".to_owned()),
+            );
+        }
+        let busy = self.exporting.is_some();
         let mut export = None;
         ui.horizontal(|ui| {
             for (label, lang) in [("Export, Deutsch", Lang::De), ("Export, English", Lang::En)] {
-                if ui.add(ReButton::new(label).small()).clicked() {
+                if ui
+                    .add_enabled(!busy, ReButton::new(label).small())
+                    .clicked()
+                {
                     export = Some(lang);
                 }
             }
         });
-        if let Some(note) = &self.exported {
+        if busy {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+            ui.label(
+                RichText::new("Writing the protocol…")
+                    .size(12.0)
+                    .color(theme::DIM),
+            );
+        } else if let Some(note) = &self.exported {
             ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme::DIM)).wrap());
         }
-        if let Some(lang) = export {
-            self.exported = Some(match (&self.files, &self.run) {
-                (Ok(files), Some(run)) => protocol::export(run, &self.config, files, lang)
-                    .map_or_else(|e| format!("Not written: {e}"), |p| p.display().to_string()),
-                (Err(e), _) => format!("Not written: {e}"),
-                (Ok(_), None) => "No run to export".to_owned(),
-            });
+        let Some(lang) = export else {
+            return;
+        };
+        match (&self.files, &self.run) {
+            (Ok(_), Some(run)) => {
+                let (config, run) = (self.config.clone(), run.clone());
+                // The files are read again in the thread, as the command line's export does.
+                let spawned = std::thread::Builder::new()
+                    .name("protocol-export".to_owned())
+                    .spawn(move || {
+                        ReviewFiles::load(&config)
+                            .and_then(|files| protocol::export(&run, &config, &files, lang))
+                            .map_or_else(
+                                |e| format!("Not written: {e}"),
+                                |p| p.display().to_string(),
+                            )
+                    });
+                match spawned {
+                    Ok(handle) => self.exporting = Some(handle),
+                    Err(e) => self.exported = Some(format!("Not written: {e}")),
+                }
+            }
+            (Err(e), _) => self.exported = Some(format!("Not written: {e}")),
+            (Ok(_), None) => self.exported = Some("No run to export".to_owned()),
         }
     }
 
@@ -720,12 +779,13 @@ impl ReviewView {
         let noun = self.config.noun.clone();
         let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let mut open = None;
-        let cards: Vec<ReportCard> = self
-            .site
-            .objects
-            .iter()
-            .map(|o| ReportCard::load(&self.config, &run, o, &self.library))
-            .collect();
+        let cards: Vec<ReportCard> = self.cards.take().unwrap_or_else(|| {
+            self.site
+                .objects
+                .iter()
+                .map(|o| ReportCard::load(&self.config, &run, o, &self.library))
+                .collect()
+        });
         let item_name = |id: &str| id.replace('_', " ");
         egui::Frame::new()
             .fill(theme::BG)
@@ -783,6 +843,7 @@ impl ReviewView {
                         }
                     });
             });
+        self.cards = Some(cards);
         if let Some(object) = open {
             self.page = Some(self.load(&run, &object));
         }
