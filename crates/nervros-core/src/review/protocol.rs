@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use super::checklist::Item;
 use super::index::ImageIndex;
 use super::rules::{Criterion, State, Verdict};
 use super::store::{Site, VerdictFile, sha256};
@@ -96,6 +97,11 @@ pub struct Texts {
     pub needs_review: String,
     /// Before the evidence list's hash.
     pub footer: String,
+    /// The rules' English reasons in this language, by their English wording; `{}` stands for
+    /// a value (a band, a count, a date), carried over or replaced by `words`.
+    pub reasons: BTreeMap<String, String>,
+    /// Single words that fill a reason's `{}` (band names, confidences, flags), in this language.
+    pub words: BTreeMap<String, String>,
 }
 
 impl Default for Texts {
@@ -125,6 +131,8 @@ impl Default for Texts {
             fail: s("FAIL"),
             needs_review: s("NEEDS REVIEW"),
             footer: s("Written from the stored evidence. SHA-256 of the evidence list:"),
+            reasons: BTreeMap::new(),
+            words: BTreeMap::new(),
         }
     }
 }
@@ -156,6 +164,39 @@ impl Texts {
         .unwrap_or_default())
     }
 
+    /// `line`, a reason the rules wrote in English, in this language: as "<item>: <reason>" with
+    /// the item's text in this language, else whole by `reasons`; unchanged when nothing matches
+    /// (a model's own words stay as it gave them). The item goes first: a reason that starts with
+    /// a value (`{}`) would otherwise take the item's English text as that value.
+    fn say(&self, line: &str, items: &[Item], lang: Lang) -> String {
+        for item in items {
+            let rest = [&item.en, &item.id]
+                .into_iter()
+                .find_map(|name| line.strip_prefix(name.as_str())?.strip_prefix(": "));
+            if let Some(rest) = rest {
+                let text = if lang == Lang::De { &item.de } else { &item.en };
+                let rest = self.reworded(rest).unwrap_or_else(|| rest.to_owned());
+                return format!("{text}: {rest}");
+            }
+        }
+        self.reworded(line).unwrap_or_else(|| line.to_owned())
+    }
+
+    /// `line` by the first of `reasons` whose shape it has.
+    fn reworded(&self, line: &str) -> Option<String> {
+        self.reasons.iter().find_map(|(from, to)| {
+            let values = values(from, line)?;
+            let mut out = String::with_capacity(to.len() + line.len());
+            for (k, part) in to.split("{}").enumerate() {
+                if let Some(v) = k.checked_sub(1).and_then(|k| values.get(k)) {
+                    out.push_str(self.words.get(*v).map_or(*v, String::as_str));
+                }
+                out.push_str(part);
+            }
+            Some(out)
+        })
+    }
+
     fn verdict(&self, v: Verdict) -> &str {
         match v {
             Verdict::Pass => &self.pass,
@@ -163,6 +204,25 @@ impl Texts {
             Verdict::NeedsReview => &self.needs_review,
         }
     }
+}
+
+/// The values `{}` stands for in `template` when `text` has its shape; a template without `{}`
+/// matches only itself.
+fn values<'t>(template: &str, text: &'t str) -> Option<Vec<&'t str>> {
+    let mut parts = template.split("{}");
+    let mut rest = text.strip_prefix(parts.next()?)?;
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty().then(Vec::new);
+    };
+    let mut out = Vec::with_capacity(parts.len());
+    for literal in middle {
+        let at = rest.find(literal)?;
+        out.push(&rest[..at]);
+        rest = &rest[at + literal.len()..];
+    }
+    out.push(rest.strip_suffix(last)?);
+    Some(out)
 }
 
 /// Text made safe inside HTML.
@@ -409,7 +469,7 @@ fn rows(
             mark(c.state == State::Ok || c.state == State::NotApplicable),
             mark(c.state == State::Defect),
             mark(c.state == State::Uncertain),
-            esc(&c.reason)
+            esc(&texts.say(&c.reason, &files.checklist.items, lang))
         );
     }
     body.push_str("</table>");
@@ -432,8 +492,8 @@ fn sheet(
         body,
         "<h2>{}</h2><p>{}</p><p>{}</p><p>{}</p>",
         esc(&texts.label),
-        esc(&o.label_present.reason),
-        esc(&o.label_in_date.reason),
+        esc(&texts.say(&o.label_present.reason, &files.checklist.items, lang)),
+        esc(&texts.say(&o.label_in_date.reason, &files.checklist.items, lang)),
         esc(&due)
     );
     // The frames the label's codes were read in, so the label too rests on named evidence.
@@ -460,7 +520,8 @@ fn sheet(
         esc(texts.verdict(o.final_verdict))
     );
     for line in o.reasons.iter().chain(o.unmet.iter().map(|u| &u.sentence)) {
-        let _ = write!(body, "<li>{}</li>", esc(line));
+        let line = texts.say(line, &files.checklist.items, lang);
+        let _ = write!(body, "<li>{}</li>", esc(&line));
     }
     body.push_str("</ul>");
     if !by_hand.is_empty() {
@@ -532,7 +593,7 @@ pub fn export(
             .reasons
             .first()
             .or_else(|| o.unmet.first())
-            .cloned()
+            .map(|line| texts.say(line, &files.checklist.items, lang))
             .unwrap_or_default();
         let text =
             std::fs::read_to_string(run.join("review").join(&o.object).join("verdict.json")).ok();
@@ -586,6 +647,65 @@ pub fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasons_are_said_in_the_sheets_language() {
+        let texts: Texts = toml::from_str(
+            r#"
+            [reasons]
+            "its {} part was seen ok in {} of {} image sets" = "Bereich {}: {} von {} Bildsätzen"
+            "{} was only {} sure" = "{}: nur {} Sicherheit"
+            "lying" = "liegt am Boden"
+            "defect, decided by {}" = "Mangel, festgestellt von {}"
+            "Read {}." = "Gelesen: {}."
+            [words]
+            bottom = "unten"
+            "#,
+        )
+        .unwrap();
+        let items: Vec<Item> = vec![
+            toml::from_str(
+                r#"
+            id = "feet"
+            ref = "1"
+            part = "Füße"
+            de = "Füße da"
+            en = "Feet there"
+            applies_to = ["all"]
+            bands = ["bottom"]
+            sides_required = 1
+            photo = "yes"
+            mandatory = true
+            review_question = "?"
+            "#,
+            )
+            .unwrap(),
+        ];
+        let say = |line: &str| texts.say(line, &items, Lang::De);
+        assert_eq!(
+            say("its bottom part was seen ok in 1 of 2 image sets"),
+            "Bereich unten: 1 von 2 Bildsätzen"
+        );
+        assert_eq!(say("lying"), "liegt am Boden");
+        assert_eq!(say("lying down"), "lying down");
+        assert_eq!(say("Read apriltag:18."), "Gelesen: apriltag:18.");
+        assert_eq!(
+            say("feet: defect, decided by Ana (bent)"),
+            "Füße da: Mangel, festgestellt von Ana (bent)"
+        );
+        // A model's own words stay as it gave them, under the item's text.
+        assert_eq!(
+            say("Feet there: rubber worn off"),
+            "Füße da: rubber worn off"
+        );
+        assert_eq!(
+            say("Feet there: haiku was only low sure"),
+            "Füße da: haiku: nur low Sicherheit"
+        );
+        assert_eq!(Texts::default().say("lying", &items, Lang::En), "lying");
+        assert_eq!(values("a {} b {}", "a 1 b 2"), Some(vec!["1", "2"]));
+        assert_eq!(values("a {} b", "a 1 c"), None);
+    }
 
     #[test]
     fn html_is_escaped_and_a_changed_byte_fails_the_check() {
