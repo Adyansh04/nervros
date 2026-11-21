@@ -152,10 +152,20 @@ impl Llm {
                 params = Some(serde_json::Value::Object(map));
             }
         }
+        // A cap the API names otherwise goes out under its own name, beside the other fields.
+        if let (Some(max), Some(field)) = (model.max_tokens, model.max_tokens_field.as_deref()) {
+            let mut map = params
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            map.insert(field.to_owned(), max.into());
+            params = Some(serde_json::Value::Object(map));
+        }
         if let Some(params) = params {
             builder = builder.additional_params(params);
         }
-        if let Some(max) = model.max_tokens {
+        if let (Some(max), None) = (model.max_tokens, &model.max_tokens_field) {
             builder = builder.max_tokens(max);
         }
         Ok(builder.record_content_telemetry(crate::telemetry::content()))

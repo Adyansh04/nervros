@@ -103,6 +103,7 @@ privacy = { trains = true }                     # free endpoints may train on wh
 | `stream` | `false` | Its replies appear word by word in the window. |
 | `price` | none | US dollars per million tokens: `input`, `output`, `cache_read`, `cache_write`; needed on a budgeted provider. |
 | `max_tokens` | none | The longest reply, in tokens; needed on `anthropic`, and the bound on a streamed reply. |
+| `max_tokens_field` | none | The request field `max_tokens` goes out in when the API names it otherwise: `"max_completion_tokens"` for OpenAI's reasoning models, which refuse `max_tokens`. Their `reasoning_effort` goes in `params`. |
 
 With `context` set, the conversation is condensed before a turn once it passes half the window.
 Tool results before the operator's newest message are cut to a line, and when that is not enough,

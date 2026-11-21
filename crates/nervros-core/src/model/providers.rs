@@ -149,6 +149,9 @@ pub struct ModelConfig {
     pub price: Option<Price>,
     /// The longest reply it may give, in tokens, where the API needs a figure (Anthropic's does).
     pub max_tokens: Option<u64>,
+    /// The request field `max_tokens` goes out in, where the API names it otherwise: OpenAI's
+    /// reasoning models take only `max_completion_tokens`.
+    pub max_tokens_field: Option<String>,
 }
 
 /// A shared daily budget.
