@@ -295,10 +295,10 @@ pub(super) fn notice(ui: &mut egui::Ui, text: &str) {
 
 /// An alert: its name and words in the severity's colour, and where it is when known.
 pub(super) fn alert_card(ui: &mut egui::Ui, alert: &nervros_core::alerts::Alert) {
-    let (colour, icon) = match alert.severity.as_str() {
-        "error" => (theme::ERROR, &icons::ERROR),
-        "info" => (theme::INFO, &icons::INFO),
-        _ => (theme::WARN, &icons::WARNING),
+    let (colour, icon) = match alert.severity {
+        nervros_core::alerts::Severity::Error => (theme::ERROR, &icons::ERROR),
+        nervros_core::alerts::Severity::Info => (theme::INFO, &icons::INFO),
+        nervros_core::alerts::Severity::Warning => (theme::WARN, &icons::WARNING),
     };
     theme::status_card(ui, colour, |ui| {
         ui.set_width(ui.available_width());

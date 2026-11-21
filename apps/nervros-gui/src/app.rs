@@ -629,7 +629,7 @@ impl Gui {
     /// it: the operator may be looking at the viewer or away.
     fn toast(&mut self, e: &Event) {
         if let Event::Alert { alert } = e {
-            let kind = if alert.severity == "info" {
+            let kind = if alert.severity == nervros_core::alerts::Severity::Info {
                 Kind::Info
             } else {
                 Kind::Failure

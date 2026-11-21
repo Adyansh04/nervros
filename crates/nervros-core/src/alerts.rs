@@ -35,22 +35,31 @@ pub struct AlertConfig {
     pub each: String,
     /// The element's field that names it (dotted path).
     pub key: String,
-    /// What an element must meet, every condition.
+    /// What an element must meet, every condition; none raises every element once.
     #[serde(default)]
     pub when: Vec<Condition>,
     /// The words, `{field}` standing for an element's field ("Ladder {id} is lying").
     pub text: String,
     /// The element's field holding a position with `x`, `y` and `z`; none draws no pin.
     pub position: Option<String>,
-    /// `info`, `warning` or `error`.
-    #[serde(default = "default_severity")]
-    pub severity: String,
+    /// How much it matters; a word the profile misspells is refused when it loads.
+    #[serde(default)]
+    pub severity: Severity,
     /// Where the pins are published (`visualization_msgs/msg/MarkerArray`, latched); optional.
     pub markers: Option<String>,
 }
 
-fn default_severity() -> String {
-    "warning".to_owned()
+/// How much an alert matters: its colour in the window and on the pins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    /// For the record.
+    Info,
+    /// The operator should look.
+    #[default]
+    Warning,
+    /// The operator should act.
+    Error,
 }
 
 /// One condition on an element's field.
@@ -93,8 +102,8 @@ pub struct Alert {
     pub key: String,
     /// The filled-in words.
     pub text: String,
-    /// `info`, `warning` or `error`.
-    pub severity: String,
+    /// How much it matters.
+    pub severity: Severity,
     /// Where, in `frame`, m; none when the element has no position.
     pub position: Option<[f64; 3]>,
     /// The message's frame.
@@ -162,7 +171,7 @@ pub(crate) fn check(
                 name: config.name.clone(),
                 key,
                 text: fill(&config.text, e),
-                severity: config.severity.clone(),
+                severity: config.severity,
                 position: config
                     .position
                     .as_deref()
@@ -183,10 +192,10 @@ fn pins(alerts: &[&Alert]) -> Value {
             continue;
         };
         let header = json!({ "frame_id": a.frame, "stamp": { "sec": 0, "nanosec": 0 } });
-        let (red, green, blue) = match a.severity.as_str() {
-            "error" => (0.949, 0.376, 0.365),
-            "info" => (0.400, 0.600, 0.950),
-            _ => (0.953, 0.651, 0.169),
+        let (red, green, blue) = match a.severity {
+            Severity::Error => (0.949, 0.376, 0.365),
+            Severity::Info => (0.400, 0.600, 0.950),
+            Severity::Warning => (0.953, 0.651, 0.169),
         };
         let at = |height_m: f64| {
             json!({ "position": { "x": x, "y": y, "z": z + height_m },
@@ -445,7 +454,11 @@ mod tests {
         let alerts = check(&config, &msg, &mut raised);
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].text, "Battery at 0.1, {missing} kept");
-        assert_eq!(alerts[0].severity, "warning");
+        assert_eq!(alerts[0].severity, Severity::Warning);
+        let typo = toml::from_str::<AlertConfig>(
+            "name = \"n\"\ntopic = \"/t\"\ntype = \"m\"\nkey = \"k\"\ntext = \"t\"\nseverity = \"warn\"",
+        );
+        assert!(typo.is_err());
         assert_eq!(alerts[0].position, None);
     }
 
