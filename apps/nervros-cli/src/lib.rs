@@ -14,6 +14,7 @@ use nervros_core::providers::{Role, free_only, openrouter};
 #[cfg(feature = "ros")]
 mod eval;
 mod mcp;
+mod photos;
 #[cfg(feature = "ros")]
 mod record;
 mod records;
@@ -111,6 +112,9 @@ enum Command {
     /// Review a run's objects against the profile's checklist ([review]): every object with an
     /// image index, or one; --replay answers from the call logs, --rules-only re-runs the rules.
     Review(review::Args),
+    /// Ask photos of real objects the review's checklist, one at a time, and score the answers
+    /// against their labels (paid calls: --max-usd caps them).
+    ReviewPhotos(photos::Args),
     /// Print a session log as it happened: a `.ndjson` path, or `last`.
     Replay {
         /// The log.
@@ -353,6 +357,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Review(args) => review::review(&cli.profile, args).await,
+        Command::ReviewPhotos(args) => photos::review_photos(&cli.profile, args).await,
         Command::Replay { log } => records::replay(&log),
         Command::Missions { id, limit } => records::missions(&cli.profile, id.as_deref(), limit),
         Command::Digest { hours } => records::digest(&cli.profile, hours),

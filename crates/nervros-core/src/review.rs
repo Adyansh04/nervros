@@ -10,6 +10,7 @@ pub mod index;
 pub mod live;
 pub mod models;
 pub mod passes;
+pub mod photos;
 pub mod protocol;
 pub mod register;
 pub mod rules;
