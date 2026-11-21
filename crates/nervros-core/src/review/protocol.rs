@@ -610,14 +610,21 @@ pub fn export(
         let text =
             std::fs::read_to_string(run.join("review").join(&o.object).join("verdict.json")).ok();
         let Some(v) = text.and_then(|t| serde_json::from_str::<VerdictFile>(&t).ok()) else {
-            // Listed without a sheet: a found object is never left off the protocol.
+            // Listed without a sheet: a found object is never left off the protocol, with every
+            // remark (why it has no verdict, then each view the patrol could not take).
+            let remarks: Vec<String> = o
+                .reasons
+                .iter()
+                .chain(&o.unmet)
+                .map(|line| esc(&texts.say(line, &files.checklist.items, lang)))
+                .collect();
             let _ = write!(
                 rows,
                 "<tr><td>{}</td><td class=\"{}\">{}</td><td>{}</td></tr>",
                 esc(&o.object),
                 class(o.final_verdict),
                 esc(texts.verdict(o.final_verdict)),
-                esc(&why)
+                remarks.join("<br>")
             );
             continue;
         };
