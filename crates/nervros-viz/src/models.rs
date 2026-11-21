@@ -159,11 +159,11 @@ pub(super) async fn object_models(
     loop {
         tick.tick().await;
         let mut objects = match &review.objects {
-            Some(t) => robot
-                .latest_shared(&t.topic, &t.msg_type, PERIOD)
-                .await
-                .map(|msg| found(&msg, &t.list, &t.id))
-                .unwrap_or_default(),
+            // A read that fails keeps what is drawn: no message is not an empty list.
+            Some(t) => match robot.latest_shared(&t.topic, &t.msg_type, PERIOD).await {
+                Ok(msg) => found(&msg, &t.list, &t.id),
+                Err(_) => continue,
+            },
             None => BTreeMap::new(),
         };
         if let Some(topic) = &review.verdicts
@@ -199,8 +199,22 @@ pub(super) async fn object_models(
                     || (was.yaw - o.yaw).abs() > 0.05
             });
             if moved {
-                draw(&rec, &format!("{}/{id}", layer.path), &dir, m, o);
-                shown.insert(id.clone(), (m.name.clone(), o.clone()));
+                // The model files are megabytes: read them off the async workers.
+                let (rec, path, dir, m, o) = (
+                    rec.clone(),
+                    format!("{}/{id}", layer.path),
+                    dir.clone(),
+                    m.clone(),
+                    o.clone(),
+                );
+                let name = m.name.clone();
+                let drawn = o.clone();
+                if let Err(err) =
+                    tokio::task::spawn_blocking(move || draw(&rec, &path, &dir, &m, &o)).await
+                {
+                    tracing::warn!(error = %err, "drawing an object model failed");
+                }
+                shown.insert(id.clone(), (name, drawn));
             }
         }
         for gone in shown
