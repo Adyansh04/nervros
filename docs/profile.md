@@ -449,7 +449,8 @@ place first, as it walks to any object the world model knows.
 ### `[geofence]`
 
 Zones: polygons on the map. A keep-out zone the robot may not be sent into; a slow zone it may
-enter no faster than a speed.
+enter no faster than a speed; a keep-in zone it stays inside, such as a site's boundary with
+openings in its walls: where no keep-in zone reaches is kept out.
 
 - The profile's zones are fixed. The operator adds more in chat with `geofence` ("keep the robot
   out of the kitchen", "keep it a metre from the vase", "make the corridor a slow zone at 30%"),
@@ -474,7 +475,17 @@ polygon = [[4.0, 0.0], [5.0, 0.0], [5.0, 2.5], [4.0, 2.5]]   # map frame, metres
 name = "corridor"
 polygon = [[0.0, 3.0], [6.0, 3.0], [6.0, 4.2], [0.0, 4.2]]
 slow = { percent = 50 }   # or { mps = 0.3 }
+
+[[geofence.zone]]
+name = "site"
+polygon = [[-1.0, -1.0], [12.0, -1.0], [12.0, 9.0], [-1.0, 9.0]]
+keep_in = true            # the robot stays inside; not with `slow`
 ```
+
+Keep-in zones join: a walk from one into another stays inside. A keep-out zone inside a keep-in
+zone still keeps the robot out. The operator adds a keep-in zone in chat with `geofence`
+(`keep_in`) only round where the robot stands, and removing one asks every time, as a keep-out
+zone's does.
 
 A slow zone's speed is a share of the robot's top speed, as Nav2's speed filter takes it. Where
 slow zones overlap, the slowest holds.
@@ -534,7 +545,7 @@ info = "/speed_filter_info"             # optional: NervROS publishes the filter
 | Key | Default | |
 |---|---|---|
 | `namespace` | none | Where Nav2's nodes and servers run, such as `/robot1`. |
-| `keepout_mask` | none | Where the keep-out zones go out for Nav2's `KeepoutFilter`: an `OccupancyGrid` the size of `[world] map`, the zones' cells at 100, latched (transient local), published again whenever the zones or the map's grid change. A `costmap_filter_info_server` names it to the filter. |
+| `keepout_mask` | none | Where the keep-out zones go out for Nav2's `KeepoutFilter`: an `OccupancyGrid` the size of `[world] map`, the zones' cells at 100, latched (transient local), published again whenever the zones or the map's grid change. With keep-in zones, every cell no keep-in zone holds whole is 100 too. A `costmap_filter_info_server` names it to the filter. |
 | `speed_zones.mask` | none | Where the slow zones go out for Nav2's `SpeedFilter`: the same grid, each cell the per cent of the top speed the slowest zone over it allows, 0 (no limit) elsewhere. |
 | `speed_zones.info` | none | Where NervROS publishes the speed filter's `CostmapFilterInfo` (in per cent, base 0, multiplier 1), latched, so the robot needs no filter info server for it. Leave it out when the robot runs its own. |
 | `lifecycle_manager` | `lifecycle_manager_navigation` | The lifecycle manager of the navigation servers: `is_active` for the status, `manage_nodes` for `nav_admin`. |

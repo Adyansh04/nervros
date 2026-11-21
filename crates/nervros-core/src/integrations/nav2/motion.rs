@@ -173,8 +173,8 @@ impl Motions {
         // A route's edges are the graph's, which Nav2's keep-out filter never sees.
         if let Some(zone) = self.crossed(path, &goal) {
             return Err(format!(
-                "the route graph's way there crosses the keep-out zone `{zone}`: walk with \
-                 {GO_TO_PLACE}, which plans around it"
+                "the route graph's way there would {zone}: walk with {GO_TO_PLACE}, which plans \
+                 around it"
             ));
         }
         let mut poses: Vec<Value> = along_lane(path)
@@ -246,7 +246,7 @@ impl Motions {
         points
             .windows(2)
             .find_map(|w| self.zones.crossed(w[0], w[1]))
-            .map(|(zone, _)| zone.name)
+            .map(|(zone, _)| zone.broken_by())
     }
 
     /// Sends `goal` to Nav2's action `name` and follows it to its end, as [`run_goal`] does.

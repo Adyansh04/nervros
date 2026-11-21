@@ -408,8 +408,13 @@ impl Tool for NavStatus {
         }
         let mut out = seen.json();
         let zones = self.zones.all();
-        let slow = zones.iter().filter(|z| !z.keeps_out()).count();
-        out["zones"] = json!({"keep_out": zones.len() - slow, "slow": slow});
+        let count =
+            |keep: fn(&crate::zones::Zone) -> bool| zones.iter().filter(|z| keep(z)).count();
+        out["zones"] = json!({
+            "keep_out": count(crate::zones::Zone::keeps_out),
+            "keep_in": count(crate::zones::Zone::keeps_in),
+            "slow": zones.len() - count(crate::zones::Zone::keeps_out) - count(crate::zones::Zone::keeps_in),
+        });
         ToolOutcome::ok(out)
     }
 }

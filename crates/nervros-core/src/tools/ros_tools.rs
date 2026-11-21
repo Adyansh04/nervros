@@ -196,7 +196,7 @@ impl Ctx {
             Destinations::Poses(poses) => poses,
             // A mission step is checked for entering a keep-out zone, which a move with no pose
             // on the map cannot be here; a slow zone refuses no move, there or here.
-            Destinations::Unchecked if !zones.keep_out().is_empty() => {
+            Destinations::Unchecked if !zones.fences().is_empty() => {
                 return Some(ToolOutcome::refused(
                     "with keep-out zones set, a move with no pose on the map is checked against \
                      them only as a mission step: walk with run_mission",
@@ -237,9 +237,11 @@ impl Ctx {
             };
             if let Some(zone) = zones.at(at[0], at[1]) {
                 return Some(ToolOutcome::refused(format!(
-                    "({:.2}, {:.2}) is inside the keep-out zone `{}`: the robot may not go \
-                     there; geofence lists the zones, and only the operator removes one",
-                    at[0], at[1], zone.name
+                    "({:.2}, {:.2}) is {}: the robot may not go there; geofence lists the zones, \
+                     and only the operator removes one",
+                    at[0],
+                    at[1],
+                    zone.kept_from()
                 )));
             }
             points.push((at[0], at[1]));
@@ -248,9 +250,13 @@ impl Ctx {
         if ty == "nav2_msgs/action/FollowPath"
             && let Some((zone, _)) = points.windows(2).find_map(|w| zones.crossed(w[0], w[1]))
         {
+            let crosses = if zone.keeps_in() {
+                format!("the path leaves the keep-in zone `{}`", zone.name)
+            } else {
+                format!("the path crosses the keep-out zone `{}`", zone.name)
+            };
             return Some(ToolOutcome::refused(format!(
-                "the path crosses the keep-out zone `{}`: the robot may not go through it",
-                zone.name
+                "{crosses}: the robot may not go that way"
             )));
         }
         None

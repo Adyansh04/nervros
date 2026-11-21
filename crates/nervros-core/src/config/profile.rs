@@ -190,7 +190,8 @@ pub struct WatchedTopic {
     pub name: String,
 }
 
-/// A zone the profile sets: a keep-out zone, or a slow one with `slow`.
+/// A zone the profile sets: a keep-out zone, a slow one with `slow`, or a keep-in one with
+/// `keep_in`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ZoneConfig {
@@ -201,6 +202,9 @@ pub struct ZoneConfig {
     /// How fast the robot may go in it, `{ percent = 30 }` or `{ mps = 0.2 }`; a keep-out zone
     /// without it.
     pub slow: Option<crate::zones::SpeedLimit>,
+    /// The robot stays inside it: where no keep-in zone reaches is kept out. Not with `slow`.
+    #[serde(default)]
+    pub keep_in: bool,
 }
 
 /// An MCP server: how to reach it, and which of its tools the agent may use.
@@ -867,9 +871,13 @@ impl Profile {
                 });
             }
             let zone = crate::zones::Zone::from(z);
-            let speed = z.slow.map_or(Ok(()), |limit| {
-                limit.check(self.geofence.slowest_percent, self.geofence.top_speed_mps)
-            });
+            let speed = match (z.slow, z.keep_in) {
+                (Some(_), true) => Err("a keep-in zone has no speed".to_owned()),
+                (Some(limit), false) => {
+                    limit.check(self.geofence.slowest_percent, self.geofence.top_speed_mps)
+                }
+                (None, _) => Ok(()),
+            };
             zone.check().and(speed).map_err(|why| {
                 ProfileError::Invalid(format!("[[geofence.zone]] `{}`: {why}", z.name))
             })?;
@@ -1079,6 +1087,14 @@ mod tests {
     const BASE: &str = "[robot]\nname = \"r\"\n[models]\nfile = \"m.toml\"\n";
     const LOOK: &str = "[look]\nname = \"chest\"\nimage = \"/chest\"\n\
         detections = { topic = \"/d\", type = \"canopy_msgs/msg/InstanceMaskArray\" }\n";
+
+    #[test]
+    fn a_keep_in_zone_has_no_speed() {
+        let zone = "[[geofence.zone]]\nname = \"site\"\npolygon = [[0, 0], [10, 0], [10, 10]]\n";
+        assert!(check(&format!("{BASE}{zone}keep_in = true\n")).is_ok());
+        let slow = format!("{BASE}{zone}keep_in = true\nslow = {{ percent = 50 }}\n");
+        assert!(check(&slow).is_err_and(|e| e.to_string().contains("no speed")));
+    }
 
     #[test]
     fn arms_are_lent_only_to_an_agent_that_beats() {

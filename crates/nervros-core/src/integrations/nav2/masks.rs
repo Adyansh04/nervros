@@ -110,7 +110,59 @@ pub(super) fn mask(map: &Value, zones: &[Zone], layer: Layer) -> Option<Value> {
             tracing::warn!(zone = %zone.name, "the zone covers no cell of the map, so Nav2 does not hold it");
         }
     }
+    if matches!(layer, Layer::KeepOut) {
+        keep_in(&mut data, zones, &into_grid, (resolution, width, height));
+    }
     Some(json!({"header": map["header"], "info": info, "data": data}))
+}
+
+/// Marks kept out every cell of the grid that no keep-in zone holds whole (all four corners in
+/// one zone), when the zones have any: the robot stays inside, the cells on the edge included.
+fn keep_in(
+    data: &mut [i8],
+    zones: &[Zone],
+    into_grid: &nervros_ros::Transform,
+    (resolution, width, height): (f64, usize, usize),
+) {
+    let polygons: Vec<Vec<[f64; 2]>> = zones
+        .iter()
+        .filter(|z| z.keeps_in())
+        .map(|z| {
+            z.polygon
+                .iter()
+                .map(|[x, y]| {
+                    let p = into_grid.apply([*x, *y, 0.0]);
+                    [p[0] / resolution, p[1] / resolution]
+                })
+                .collect()
+        })
+        .collect();
+    if polygons.is_empty() {
+        return;
+    }
+    for j in 0..height {
+        for i in 0..width {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "cell indices are far below 2^52"
+            )]
+            let (x, y) = (i as f64, j as f64);
+            // A hair inside the cell: a corner on the zone's edge counts as inside it.
+            let (lo, hi) = (1e-6, 1.0 - 1e-6);
+            let corners = [
+                [x + lo, y + lo],
+                [x + hi, y + lo],
+                [x + hi, y + hi],
+                [x + lo, y + hi],
+            ];
+            let held = polygons
+                .iter()
+                .any(|p| corners.iter().all(|c| crate::builtins::inside(*c, p)));
+            if !held {
+                data[j * width + i] = KEEP_OUT;
+            }
+        }
+    }
 }
 
 /// Whether the polygon of `corners`, in cells, overlaps cell `(i, j)`: holds its centre, has a
@@ -333,6 +385,26 @@ mod tests {
         let m = mask(&grid(), &zones, Layer::KeepOut).unwrap();
         assert_eq!(m["data"], json!([0, 100, 100, 0, 0, 0, 0, 0]));
         assert_eq!(m["header"]["frame_id"], "map");
+    }
+
+    #[test]
+    fn a_keep_in_zone_keeps_out_every_cell_it_does_not_hold_whole() {
+        // Holds the first row's middle two cells whole, the edge of a third.
+        let zones = [
+            zone(
+                &[[1.0, 0.0], [3.0, 0.0], [3.0, 1.0], [1.0, 1.0]],
+                Rule::KeepIn,
+            ),
+            zone(
+                &[[2.0, 0.0], [3.0, 0.0], [3.0, 1.0], [2.0, 1.0]],
+                Rule::KeepOut,
+            ),
+        ];
+        let m = mask(&grid(), &zones, Layer::KeepOut).unwrap();
+        assert_eq!(m["data"], json!([100, 0, 100, 100, 100, 100, 100, 100]));
+        // The speed mask knows nothing of it.
+        let m = mask(&grid(), &zones, Layer::Speed { top_mps: Some(0.6) }).unwrap();
+        assert_eq!(m["data"], json!([0, 0, 0, 0, 0, 0, 0, 0]));
     }
 
     #[test]

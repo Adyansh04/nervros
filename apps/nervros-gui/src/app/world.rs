@@ -307,6 +307,7 @@ pub(super) fn zones_view(ui: &mut egui::Ui, zones: &[Zone]) -> Vec<Action> {
     for zone in zones {
         let (colour, kind) = match zone.rule {
             Rule::KeepOut => (theme::ERROR, "keep-out"),
+            Rule::KeepIn => (theme::SUCCESS, "keep-in"),
             Rule::Slow(_) => (theme::WARN, "slow"),
         };
         let corners = zone

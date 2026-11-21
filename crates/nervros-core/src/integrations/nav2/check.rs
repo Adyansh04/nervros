@@ -327,7 +327,7 @@ impl Way {
                 Some((zone, percent)) => {
                     let words = match zone.rule {
                         Rule::Slow(limit) => limit.words(),
-                        Rule::KeepOut => String::new(),
+                        Rule::KeepOut | Rule::KeepIn => String::new(),
                     };
                     match inside.iter_mut().find(|(n, _, _)| *n == zone.name) {
                         Some(entry) => entry.2 += d,
