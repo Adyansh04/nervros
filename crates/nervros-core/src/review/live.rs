@@ -379,7 +379,14 @@ impl Tool for ReviewTool {
         };
         let run = args.get("run").and_then(Value::as_str);
         let reviewed = match self.shared.run_dir(run) {
-            Ok(dir) => self.shared.review(&dir, object, None).await,
+            // Its own task, so a turn stopped at its time limit does not stop the review half
+            // way: that left the object with no verdict, the last one cleared at the start.
+            Ok(dir) => {
+                let (shared, object) = (Arc::clone(&self.shared), object.to_owned());
+                tokio::spawn(async move { shared.review(&dir, &object, None).await })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("the review stopped: {e}")))
+            }
             Err(e) => Err(e),
         };
         match reviewed {
