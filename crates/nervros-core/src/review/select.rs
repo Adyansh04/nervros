@@ -171,7 +171,7 @@ pub fn zoom_rect(
 }
 
 /// Corners clamped into a `w` x `h` image, as a rectangle at least one pixel on a side.
-fn rect(u0: f64, v0: f64, u1: f64, v1: f64, w: f64, h: f64) -> Rect {
+pub(super) fn rect(u0: f64, v0: f64, u1: f64, v1: f64, w: f64, h: f64) -> Rect {
     let px = |v: f64, max: f64| {
         let v = v.clamp(0.0, (max - 1.0).max(0.0)).floor();
         // Clamped into the image above, so the value fits.

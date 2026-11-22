@@ -9,6 +9,7 @@ pub mod checklist;
 pub mod index;
 pub mod live;
 pub mod models;
+pub mod parts;
 pub mod passes;
 pub mod photos;
 pub mod protocol;

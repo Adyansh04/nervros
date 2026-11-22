@@ -25,6 +25,10 @@ pub struct ModelEntry {
     /// Each checklist item's parts as a model of their own, relative to the library.
     #[serde(default)]
     pub parts: BTreeMap<String, PathBuf>,
+    /// Each checklist item's meshes as boxes in the model's own frame: where its parts lie, for
+    /// the review's part crops. Empty in a manifest written before they were.
+    #[serde(default)]
+    pub part_boxes: BTreeMap<String, Vec<PartBox>>,
     /// The defects built into it; a defective variant is never offered as a match.
     #[serde(default)]
     pub defects: Vec<String>,
@@ -140,8 +144,17 @@ pub fn placement(
     )
 }
 
+/// One mesh of a model's part, as an axis-aligned box in the model's own frame.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct PartBox {
+    /// Its lowest corner, m.
+    pub min_m: [f64; 3],
+    /// Its size, m.
+    pub size_m: [f64; 3],
+}
+
 /// A vector rotated by a unit quaternion (x y z w).
-fn rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+pub(super) fn rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let axis = [q[0], q[1], q[2]];
     let cross = |a: [f64; 3], b: [f64; 3]| {
         [
@@ -171,6 +184,7 @@ mod tests {
             min_m: [-size[0] / 2.0, -size[1] / 2.0, 0.0],
             model: PathBuf::from(format!("{name}.glb")),
             parts: BTreeMap::new(),
+            part_boxes: BTreeMap::new(),
             defects: defects.iter().map(|d| (*d).to_owned()).collect(),
         }
     }
