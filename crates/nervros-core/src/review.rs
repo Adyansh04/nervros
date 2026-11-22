@@ -58,6 +58,10 @@ pub struct ReviewConfig {
     /// optional.
     #[serde(default)]
     pub models: Option<PathBuf>,
+    /// Ask each checklist item once more on crops of its own parts: the object's closest model
+    /// placed at the fitted pose and projected into the frames (`models` with part boxes).
+    #[serde(default)]
+    pub part_crops: bool,
     /// The topic listing the objects found, for the found count and the pins' poses before a
     /// review exists; optional.
     #[serde(default)]

@@ -20,7 +20,7 @@ use super::select::{self, Rect};
 use super::store::{
     CallLog, Findings, ObjectDir, ReviewEvent, SeenText, StepImage, StepState, VerdictFile, sha256,
 };
-use super::{ReviewConfig, ReviewError};
+use super::{ReviewConfig, ReviewError, models, parts};
 use crate::llm::{Answer, Ask, ImageFormat, ImageInput, Llm, Shot};
 use crate::providers::Role;
 use crate::providers::budget::Tokens;
@@ -339,6 +339,9 @@ impl Reviewer<'_> {
                             .await;
                     }
                 }
+            }
+            if self.config.part_crops {
+                self.parts(&mut st, on_event, &index, (&a, &b)).await;
             }
             self.confirm(&mut st, on_event, &index, (&usable, &a, &b))
                 .await;
@@ -774,6 +777,73 @@ impl Reviewer<'_> {
         }
     }
 
+    /// Each checklist item asked once more on crops of its own parts (`[review] part_crops`): the
+    /// object's closest model placed at the fitted pose and projected into each set's frames, the
+    /// largest crops per set. A part a band's view shows small or in part, a foot or a spreader's
+    /// lock, is then asked on its own. Nothing when the index has no fitted box or no model fits.
+    async fn parts<'f>(
+        &self,
+        st: &mut State,
+        on_event: &(dyn Fn(&ReviewEvent) + Sync),
+        index: &ImageIndex,
+        (a, b): (&[&'f Frame], &[&'f Frame]),
+    ) {
+        let (Some(pose), Some(size)) = (index.pose, index.size) else {
+            return;
+        };
+        let library = self
+            .config
+            .models
+            .as_deref()
+            .map(models::load)
+            .unwrap_or_default();
+        let kind = agreed_kind(&st.types);
+        let Some(model) = models::pick(&library, size, kind.as_deref()) else {
+            return;
+        };
+        let placement = models::placement(model, [pose[0], pose[1], pose[2]], pose[3], size);
+        let mut asked = std::collections::BTreeSet::new();
+        for band in Band::ALL {
+            for item in self.checklist.asked_in(band) {
+                let Some(boxes) = model.part_boxes.get(&item.id) else {
+                    continue;
+                };
+                if !asked.insert(item.id.clone()) {
+                    continue;
+                }
+                for (set, frames) in [(ImageSet::A, a), (ImageSet::B, b)] {
+                    let mut crops: Vec<(&'f Frame, Rect, String)> = frames
+                        .iter()
+                        .filter_map(|f| {
+                            parts::part_rect(boxes, placement, f, PART_MARGIN).map(|r| {
+                                (*f, r, format!("the {} where the model puts it", item.en))
+                            })
+                        })
+                        .collect();
+                    crops.sort_by_key(|(_, r, _)| {
+                        std::cmp::Reverse(u64::from(r.2) * u64::from(r.3))
+                    });
+                    crops.truncate(PART_CROPS);
+                    if !crops.is_empty() {
+                        self.send(
+                            st,
+                            on_event,
+                            Pass::Zoom,
+                            set,
+                            Some(band),
+                            &[],
+                            &crops,
+                            &[item],
+                            false,
+                            PART_NOTE,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
     /// One call with no closer views.
     #[expect(clippy::too_many_arguments, reason = "one call's whole description")]
     async fn call<'f>(
@@ -1205,6 +1275,29 @@ fn images<'f>(
         batch.rects.push(rect);
     }
     Ok(batch)
+}
+
+/// A part crop's margin round the projected part, a share of its size on every side: the fitted
+/// pose and the model may be a few centimetres off.
+const PART_MARGIN: f64 = 0.2;
+/// The part crops sent per image set, the largest first.
+const PART_CROPS: usize = 2;
+/// What a part pass's call adds to the task.
+const PART_NOTE: &str = "\n\nThe images are crops of one part, cut where the object's model, placed at the fitted pose, puts it: the part may sit a few centimetres off a crop's centre. Answer this check from them.";
+
+/// The type most answers agreed on so far, `unknown` left out.
+fn agreed_kind(types: &[TypeAnswer]) -> Option<String> {
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for t in types
+        .iter()
+        .filter(|t| t.kind != "unknown" && !t.kind.is_empty())
+    {
+        *counts.entry(t.kind.as_str()).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .map(|(k, _)| k.to_owned())
 }
 
 #[cfg(test)]
