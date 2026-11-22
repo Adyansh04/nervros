@@ -51,6 +51,12 @@ impl Layer {
         }
     }
 
+    /// Whether this mask carries `zone`: a keep-in zone writes no cells of its own, but the
+    /// keep-out mask keeps out every cell outside it.
+    fn carries(self, zone: &Zone) -> bool {
+        self.value(zone).is_some() || (matches!(self, Self::KeepOut) && zone.keeps_in())
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::KeepOut => "keep-out",
@@ -266,7 +272,7 @@ pub(super) fn spawn(
                 let mine: Vec<Zone> = zones
                     .all()
                     .into_iter()
-                    .filter(|z| layer.value(z).is_some())
+                    .filter(|z| layer.carries(z))
                     .collect();
                 drop(zones);
                 let info = &grid["info"];
@@ -405,6 +411,13 @@ mod tests {
         // The speed mask knows nothing of it.
         let m = mask(&grid(), &zones, Layer::Speed { top_mps: Some(0.6) }).unwrap();
         assert_eq!(m["data"], json!([0, 0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn only_the_keep_out_mask_carries_a_keep_in_zone() {
+        let site = zone(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], Rule::KeepIn);
+        assert!(Layer::KeepOut.carries(&site));
+        assert!(!Layer::Speed { top_mps: Some(0.6) }.carries(&site));
     }
 
     #[test]
