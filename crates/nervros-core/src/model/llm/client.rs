@@ -133,15 +133,17 @@ impl Llm {
         let mut builder = self.bare_builder(model)?;
         let mut params = model.params.clone();
         if let Some(schema) = schema {
-            builder = builder.output_schema_raw(schema.clone());
+            let kind = self.router.config().provider_of(model).map(|p| p.kind);
+            // Anthropic's native structured output decodes the properties in the schema's order,
+            // which is alphabetical (a status before its observation): its review replies
+            // collapsed to one item with no observation (22 Nov). The reply's shape stays in the
+            // preamble, and the caller checks every reply.
+            if kind != Some(ProviderKind::Anthropic) {
+                builder = builder.output_schema_raw(schema.clone());
+            }
             // rig maps the schema on Gemini's generateContent wire only; the Interactions wire
             // takes it as a response format.
-            let interactions = self
-                .router
-                .config()
-                .provider_of(model)
-                .is_some_and(|p| p.kind == ProviderKind::GeminiInteractions);
-            if interactions {
+            if kind == Some(ProviderKind::GeminiInteractions) {
                 let mut map = params
                     .as_ref()
                     .and_then(serde_json::Value::as_object)
