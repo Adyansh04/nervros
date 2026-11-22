@@ -41,6 +41,12 @@ impl Missions {
                 PREVIEW_TIMEOUT,
             )
             .await;
+        // The service is optional: an executor without one leaves the card without a route,
+        // which needs no word to the operator on every plan.
+        if let Err(nervros_ros::RosError::Unavailable(service)) = &reply {
+            tracing::debug!(%service, "no preview service");
+            return;
+        }
         match reply
             .map_err(|e| e.to_string())
             .and_then(|r| preview::parse(&r))
