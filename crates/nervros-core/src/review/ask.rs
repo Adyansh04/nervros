@@ -282,7 +282,8 @@ pub fn types_text(checklist: &Checklist) -> String {
     out
 }
 
-/// The reply in a model's text: the JSON object, with any code fence or text round it dropped.
+/// The reply in a model's text: the JSON object, with any code fence or text round it dropped, and
+/// without an answer to `kind` among its checks.
 ///
 /// # Errors
 ///
@@ -290,7 +291,12 @@ pub fn types_text(checklist: &Checklist) -> String {
 pub fn parse(text: &str) -> Result<Reply, String> {
     let start = text.find('{').ok_or("the answer holds no JSON object")?;
     let end = text.rfind('}').ok_or("the answer holds no JSON object")?;
-    serde_json::from_str(text.get(start..=end).unwrap_or_default()).map_err(|e| e.to_string())
+    let mut reply: Reply = serde_json::from_str(text.get(start..=end).unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    // The type question is listed like a check (types_text), and a model at times answers it among
+    // the checks as well as in `kind`, which holds the answer.
+    reply.items.retain(|a| a.item != "kind");
+    Ok(reply)
 }
 
 /// Checks a reply against what was asked: every item once, no other, letters that were sent,
@@ -446,6 +452,19 @@ mod tests {
                 .contains("image A")
         );
         assert!(validate(&reply, &["feet"], &letters, Some(&["lean"])).is_err());
+    }
+
+    #[test]
+    fn a_type_answered_among_the_checks_too_is_dropped_from_them() {
+        let echoed = GOOD.replace(
+            r#""region": null}],"#,
+            r#""region": null}, {"item": "kind", "observation": "a stepladder", "status": "ok",
+               "defect_kind": "none", "confidence": "high", "images": ["A"], "region": null}],"#,
+        );
+        let reply = parse(&echoed).unwrap();
+        assert_eq!(reply.items.len(), 1);
+        assert_eq!(reply.kind, "step");
+        validate(&reply, &["feet"], &["A".to_owned()], Some(&["step"])).unwrap();
     }
 
     #[test]
