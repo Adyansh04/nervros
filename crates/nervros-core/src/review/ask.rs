@@ -140,7 +140,9 @@ pub struct Reply {
     pub images: Vec<ImageNote>,
     /// One answer per item asked.
     pub items: Vec<ItemAnswer>,
-    /// Regions to see closer before deciding; empty when none.
+    /// Regions to see closer before deciding; empty when none, or left out by a model that
+    /// writes the shape from the prompt rather than a bound schema.
+    #[serde(default)]
     pub look_closer: Vec<LookCloser>,
     /// The object's type id, `unknown`, or empty when not asked.
     pub kind: String,
@@ -444,6 +446,13 @@ mod tests {
                 .contains("image A")
         );
         assert!(validate(&reply, &["feet"], &letters, Some(&["lean"])).is_err());
+    }
+
+    #[test]
+    fn a_reply_without_regions_to_look_closer_at_parses() {
+        let reply = parse(&GOOD.replace(r#""look_closer": [], "#, "")).unwrap();
+        assert!(reply.look_closer.is_empty());
+        assert_eq!(reply.items.len(), 1);
     }
 
     #[test]
