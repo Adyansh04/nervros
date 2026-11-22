@@ -71,6 +71,18 @@ pub fn part_rect(
     (crop.2 >= MIN_SIDE_PX && crop.3 >= MIN_SIDE_PX).then_some(crop)
 }
 
+/// The part of a box between the heights `lo_m` and `hi_m` (the model's z), or None when it lies
+/// wholly outside them.
+#[must_use]
+pub fn clip_z(b: &PartBox, lo_m: f64, hi_m: f64) -> Option<PartBox> {
+    let low = b.min_m[2].max(lo_m);
+    let high = (b.min_m[2] + b.size_m[2]).min(hi_m);
+    (high > low).then_some(PartBox {
+        min_m: [b.min_m[0], b.min_m[1], low],
+        size_m: [b.size_m[0], b.size_m[1], high - low],
+    })
+}
+
 /// A box's eight corners.
 fn corners(b: &PartBox) -> [[f64; 3]; 8] {
     let (lo, s) = (b.min_m, b.size_m);
@@ -146,6 +158,26 @@ mod tests {
             size_m: [0.2, 0.2, 0.2],
         };
         assert_eq!(part_rect(&[aside], IDENTITY, &frame, 0.0), None);
+    }
+
+    #[test]
+    fn a_box_is_cut_to_a_band_of_heights() {
+        // A 1.8 m stile, its bottom band 0 to 0.4 m and its top band 1.4 to 1.8 m.
+        let stile = PartBox {
+            min_m: [0.1, -0.3, 0.0],
+            size_m: [0.05, 0.08, 1.8],
+        };
+        let bottom = clip_z(&stile, 0.0, 0.4).expect("the stile reaches the floor");
+        assert!(bottom.min_m[2].abs() < 1e-12 && (bottom.min_m[0] - 0.1).abs() < 1e-12);
+        assert!((bottom.size_m[2] - 0.4).abs() < 1e-12, "{bottom:?}");
+        let top = clip_z(&stile, 1.4, 1.8).expect("the stile reaches the top");
+        assert!((top.min_m[2] - 1.4).abs() < 1e-12 && (top.size_m[2] - 0.4).abs() < 1e-12);
+        // A foot 5 cm high has no part in the middle band.
+        let foot = PartBox {
+            min_m: [0.0, 0.0, 0.0],
+            size_m: [0.06, 0.06, 0.05],
+        };
+        assert_eq!(clip_z(&foot, 0.4, 1.4), None);
     }
 
     #[test]
