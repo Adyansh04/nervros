@@ -348,6 +348,8 @@ pub struct Gui {
     /// The world editor, when the profile names one; `editing` shows it in place of the viewer.
     editor: Option<crate::editor::WorldEditor>,
     editing: bool,
+    /// The run and object whose page the 3D view shows beside it, while one is open.
+    focused: Option<String>,
     /// Ctrl+K, and the commands it lists.
     palette: CommandPalette,
     commands: Vec<palette::Entry>,
@@ -371,6 +373,53 @@ pub struct Gui {
 }
 
 impl Gui {
+    /// The centre of the window: an object's page with its model beside it, the site report, the
+    /// world editor, or the viewer; returns what the operator did on a page.
+    fn centre(
+        &mut self,
+        ui: &mut egui::Ui,
+        frame: &mut eframe::Frame,
+        reviewing: bool,
+    ) -> Vec<Action> {
+        // An object's page has its model beside it, the review's marks on it, in the 3D view.
+        let paged = self
+            .review
+            .as_ref()
+            .and_then(crate::review::ReviewView::paged);
+        if paged != self.focused {
+            let focus = self
+                .review
+                .as_ref()
+                .and_then(crate::review::ReviewView::focus);
+            self.bridge.focus(paged.as_ref().and(focus.as_ref()));
+            self.focused = paged;
+        }
+        let mut actions = Vec::new();
+        match (&mut self.editor, self.editing, &mut self.review) {
+            (_, _, Some(review)) if reviewing && self.focused.is_some() => {
+                // The object on its model across the top, its page scrolling below.
+                let height = ui.available_height();
+                egui::Panel::top("review_model")
+                    .default_size(height * 0.45)
+                    .size_range(220.0..=(height * 0.75).max(240.0))
+                    .show(ui, |ui| eframe::App::ui(&mut self.viewer, ui, frame));
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    review.page(ui, &mut actions);
+                });
+            }
+            (_, _, Some(review)) if reviewing => {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    review.page(ui, &mut actions);
+                });
+            }
+            (Some(editor), true, _) => {
+                egui::CentralPanel::no_frame().show(ui, |ui| editor.canvas(ui));
+            }
+            _ => eframe::App::ui(&mut self.viewer, ui, frame),
+        }
+        actions
+    }
+
     /// Sets up the viewer and the tasks that keep the window current, around a running agent.
     ///
     /// # Errors
@@ -462,6 +511,7 @@ impl Gui {
             bridge: feed.bridge,
             editor,
             editing: false,
+            focused: None,
             palette: CommandPalette::default(),
             commands: palette::entries(),
             toasts: Toasts::default(),
@@ -1010,18 +1060,7 @@ impl eframe::App for Gui {
             .review
             .as_ref()
             .is_some_and(crate::review::ReviewView::is_open);
-        let mut actions = Vec::new();
-        match (&mut self.editor, self.editing, &mut self.review) {
-            (_, _, Some(review)) if reviewing => {
-                egui::CentralPanel::no_frame().show(ui, |ui| {
-                    review.page(ui, &mut actions);
-                });
-            }
-            (Some(editor), true, _) => {
-                egui::CentralPanel::no_frame().show(ui, |ui| editor.canvas(ui));
-            }
-            _ => self.viewer.ui(ui, frame),
-        }
+        let actions = self.centre(ui, frame, reviewing);
         self.act(ui.ctx(), actions);
         let (editor, viewing) = (self.editor.is_some(), self.viewing.is_some());
         let (running, paused) = (self.mission_running(), self.mission_paused());

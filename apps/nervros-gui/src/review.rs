@@ -408,6 +408,37 @@ impl ReviewView {
         self.page.is_some() || self.report
     }
 
+    /// The open page's run and object, while one is open: what the 3D view beside it shows.
+    pub fn paged(&self) -> Option<String> {
+        let (run, page) = (self.run.as_ref()?, self.page.as_ref()?);
+        Some(format!("{}/{}", run.display(), page.object))
+    }
+
+    /// The open page's object on its model with the review's marks, for the 3D view beside the
+    /// page; none without a page, a fitted box, a model for it or the library's folder.
+    pub fn focus(&self) -> Option<nervros_viz::Focus> {
+        let (run, page) = (self.run.as_ref()?, self.page.as_ref()?);
+        let row = self.site.objects.iter().find(|o| o.object == page.object)?;
+        let (pose, size) = (row.pose?, row.size?);
+        let entry = row
+            .model
+            .as_deref()
+            .and_then(|name| self.library.iter().find(|m| m.name == name))
+            .or_else(|| {
+                nervros_core::review::models::pick(&self.library, size, row.kind.as_deref())
+            })?
+            .clone();
+        let bands = self.files.as_ref().ok()?.checklist.bands;
+        let marks =
+            nervros_core::review::locate::marks(run, &page.object, &entry, pose, size, &bands);
+        Some(nervros_viz::Focus {
+            id: page.object.clone(),
+            dir: self.config.models.clone()?,
+            entry,
+            marks,
+        })
+    }
+
     /// Opens the site report.
     pub fn open_report(&mut self) {
         self.report = true;

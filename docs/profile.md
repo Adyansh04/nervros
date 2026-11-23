@@ -698,6 +698,12 @@ verdicts = "/inspection/verdicts"        # optional: the run's verdicts as JSON,
   newest run's objects, and an object's page shows why it is not a PASS, the checklist, the
   label and every frame by side and posture. The pins sit 0.4 m above each object in its
   verdict's colour, with a red marker per defect at its checklist item's band height.
+- With `models`, an object's page has its model above it, in a 3D view to orbit and zoom, with the
+  review's findings where they are: a defect's parts solid red, cut to the height bands its
+  answers were about and further to the meshes a narrower crop of a cited frame shows; an unsettled
+  item's parts outlined amber; the label blue, at its code's measured position; flags such as
+  `lying` above the model, which is then drawn lying. Each is named, with what was found. They are
+  read from the run's files, so a past run shows them too.
 - `nervros-cli review <run> [--object ID]` reviews a run's objects; `--replay` answers every call
   from its log without the network, and `--rules-only` re-runs only the rules. `--export [--lang
   de]` writes the protocol (`<run>/review/protocol-<lang>/`, a printable sheet per object) and
