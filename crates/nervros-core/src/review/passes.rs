@@ -829,11 +829,7 @@ impl Reviewer<'_> {
                 continue;
             };
             for &band in &item.bands {
-                let (lo, hi) = match band {
-                    Band::Bottom => (floor, floor + heights.bottom_m),
-                    Band::Middle => (floor + heights.bottom_m, top - heights.top_m),
-                    Band::Top => (top - heights.top_m, top),
-                };
+                let (lo, hi) = heights.range(band, floor, top);
                 let cut: Vec<models::PartBox> = boxes
                     .iter()
                     .filter_map(|m| parts::clip_z(m, lo, hi))

@@ -8,6 +8,7 @@ pub mod ask;
 pub mod checklist;
 pub mod index;
 pub mod live;
+pub mod locate;
 pub mod models;
 pub mod parts;
 pub mod passes;

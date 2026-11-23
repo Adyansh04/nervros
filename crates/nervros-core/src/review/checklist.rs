@@ -56,6 +56,19 @@ pub struct Bands {
     pub top_m: f64,
 }
 
+impl Bands {
+    /// A band's heights, low and high, m, on an object whose lowest point is `floor` and whose
+    /// top is `top`.
+    #[must_use]
+    pub fn range(&self, band: Band, floor: f64, top: f64) -> (f64, f64) {
+        match band {
+            Band::Bottom => (floor, floor + self.bottom_m),
+            Band::Middle => (floor + self.bottom_m, top - self.top_m),
+            Band::Top => (top - self.top_m, top),
+        }
+    }
+}
+
 /// A kind of object the checklist knows.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

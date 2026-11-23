@@ -154,7 +154,8 @@ pub struct PartBox {
 }
 
 /// A vector rotated by a unit quaternion (x y z w).
-pub(super) fn rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+#[must_use]
+pub fn rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let axis = [q[0], q[1], q[2]];
     let cross = |a: [f64; 3], b: [f64; 3]| {
         [

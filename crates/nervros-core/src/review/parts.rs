@@ -24,6 +24,37 @@ pub fn part_rect(
     frame: &Frame,
     margin: f64,
 ) -> Option<Rect> {
+    let [lo0, lo1, hi0, hi1] = project(boxes, placement, frame)?;
+    let (lo, hi) = ([lo0, lo1], [hi0, hi1]);
+    let lens = &frame.intrinsics;
+    let (width, height) = (f64::from(lens.width), f64::from(lens.height));
+    let area = (hi[0] - lo[0]) * (hi[1] - lo[1]);
+    let inside = (hi[0].min(width) - lo[0].max(0.0)).max(0.0)
+        * (hi[1].min(height) - lo[1].max(0.0)).max(0.0);
+    if !area.is_finite() || area <= 0.0 || inside < area / 2.0 {
+        return None;
+    }
+    let grow = [(hi[0] - lo[0]) * margin, (hi[1] - lo[1]) * margin];
+    let crop = select::rect(
+        lo[0] - grow[0],
+        lo[1] - grow[1],
+        hi[0] + grow[0],
+        hi[1] + grow[1],
+        width,
+        height,
+    );
+    (crop.2 >= MIN_SIDE_PX && crop.3 >= MIN_SIDE_PX).then_some(crop)
+}
+
+/// The pixel bounds `[x0, y0, x1, y1]` of `boxes` projected into `frame`, the model placed in the
+/// map by `placement`, unclipped to the image; None when a corner lies behind or within
+/// `MIN_DEPTH_M` of the camera.
+#[must_use]
+pub fn project(
+    boxes: &[PartBox],
+    placement: ([f64; 4], [f64; 3]),
+    frame: &Frame,
+) -> Option<[f64; 4]> {
     let (rotation, translation) = placement;
     let pose = frame.camera_pose_map;
     let origin = [pose[0][3], pose[1][3], pose[2][3]];
@@ -52,23 +83,8 @@ pub fn part_rect(
         lo = [lo[0].min(px[0]), lo[1].min(px[1])];
         hi = [hi[0].max(px[0]), hi[1].max(px[1])];
     }
-    let (width, height) = (f64::from(lens.width), f64::from(lens.height));
-    let area = (hi[0] - lo[0]) * (hi[1] - lo[1]);
-    let inside = (hi[0].min(width) - lo[0].max(0.0)).max(0.0)
-        * (hi[1].min(height) - lo[1].max(0.0)).max(0.0);
-    if !area.is_finite() || area <= 0.0 || inside < area / 2.0 {
-        return None;
-    }
-    let grow = [(hi[0] - lo[0]) * margin, (hi[1] - lo[1]) * margin];
-    let crop = select::rect(
-        lo[0] - grow[0],
-        lo[1] - grow[1],
-        hi[0] + grow[0],
-        hi[1] + grow[1],
-        width,
-        height,
-    );
-    (crop.2 >= MIN_SIDE_PX && crop.3 >= MIN_SIDE_PX).then_some(crop)
+    let bounds = [lo[0], lo[1], hi[0], hi[1]];
+    bounds.iter().all(|v| v.is_finite()).then_some(bounds)
 }
 
 /// The part of a box between the heights `lo_m` and `hi_m` (the model's z), or None when it lies
