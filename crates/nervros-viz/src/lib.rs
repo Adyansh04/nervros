@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 
 mod agent;
 mod blueprint;
+mod focus;
 mod grid;
 mod layers;
 mod models;
@@ -30,6 +31,7 @@ mod spawner;
 mod tasks;
 mod zones;
 
+pub use focus::Focus;
 pub use layers::Layers;
 
 use agent::agent;
@@ -112,6 +114,7 @@ pub struct Bridge {
     /// Every layer the viewer draws, which the operator can hide.
     pub layers: Arc<Layers>,
     layout: Arc<Layout>,
+    rec: RecordingStream,
     _tasks: JoinSet<()>,
 }
 
@@ -131,6 +134,26 @@ impl Bridge {
     #[must_use]
     pub fn following(&self) -> bool {
         self.layout.following()
+    }
+
+    /// Shows one object alone, its model with the review's marks on it, in a 3D view of its own
+    /// in place of the layout; `None` puts the layout back. Reads the model's files on the
+    /// calling thread.
+    pub fn focus(&self, object: Option<&Focus>) {
+        let Some(object) = object else {
+            focus::clear(&self.rec);
+            self.layout.focus(None);
+            return;
+        };
+        focus::draw(&self.rec, object);
+        let (centre, reach, floor) = object.extent();
+        self.layout.focus(Some(blueprint::FocusView {
+            name: format!("{} on its model", object.id),
+            origin: object.origin(),
+            centre,
+            reach,
+            floor,
+        }));
     }
 }
 
@@ -172,6 +195,7 @@ pub fn spawn(
     Bridge {
         layers: bridge.layers,
         layout,
+        rec: rec.clone(),
         _tasks: bridge.tasks,
     }
 }
