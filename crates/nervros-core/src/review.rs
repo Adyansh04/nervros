@@ -6,6 +6,7 @@
 
 pub mod ask;
 pub mod checklist;
+pub mod form;
 pub mod index;
 pub mod live;
 pub mod locate;
@@ -54,6 +55,10 @@ pub struct ReviewConfig {
     /// The exported protocol's texts; optional.
     #[serde(default)]
     pub protocol: Option<PathBuf>,
+    /// The printed form the protocol and the object pages fill (TOML, [`form::Form`]); optional:
+    /// without it a sheet lists the checklist's own items.
+    #[serde(default)]
+    pub form: Option<PathBuf>,
     /// A folder of object models, one `<name>.json` manifest each ([`models::ModelEntry`]): the
     /// 3D view shows every found object as its closest model, its defective parts tinted;
     /// optional.
@@ -141,9 +146,14 @@ impl ReviewConfig {
         at(&mut self.checklist);
         at(&mut self.rules);
         at(&mut self.prompts);
-        for p in [&mut self.register, &mut self.protocol, &mut self.models]
-            .into_iter()
-            .flatten()
+        for p in [
+            &mut self.register,
+            &mut self.protocol,
+            &mut self.form,
+            &mut self.models,
+        ]
+        .into_iter()
+        .flatten()
         {
             at(p);
         }
@@ -233,6 +243,8 @@ pub struct ReviewFiles {
     pub prompts: ask::Prompts,
     /// The register, if the profile names one.
     pub register: Option<register::Register>,
+    /// The printed form, if the profile names one.
+    pub form: Option<form::Form>,
     /// The checklist's, the rules' and the system prompt's hashes, for each verdict file.
     pub hashes: Vec<(String, String)>,
 }
@@ -252,8 +264,15 @@ impl ReviewFiles {
         .into_iter()
         .map(|p| Ok((p.display().to_string(), store::sha256(read(p)?.as_bytes()))))
         .collect::<Result<_, ReviewError>>()?;
+        let checklist = checklist::Checklist::load(&config.checklist)?;
+        let ids: Vec<&str> = checklist.items.iter().map(|i| i.id.as_str()).collect();
+        let form = config
+            .form
+            .as_deref()
+            .map(|p| form::Form::load(p, &ids))
+            .transpose()?;
         Ok(Self {
-            checklist: checklist::Checklist::load(&config.checklist)?,
+            checklist,
             rules: read_toml(&config.rules)?,
             prompts: ask::Prompts::load(&config.prompts)?,
             register: config
@@ -261,6 +280,7 @@ impl ReviewFiles {
                 .as_deref()
                 .map(register::Register::load)
                 .transpose()?,
+            form,
             hashes,
         })
     }

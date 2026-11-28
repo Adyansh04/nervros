@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod form;
+
 use nervros_core::profile::Profile;
 use nervros_core::review::index::{Frame, ImageIndex};
 use nervros_core::review::protocol::{self, Lang};
@@ -191,6 +193,8 @@ struct Page {
     timeline: Vec<ReviewEvent>,
     /// A frame shown large, by its file.
     enlarged: Option<(PathBuf, String)>,
+    /// The inspection form's label reading and texts, read when the page opens.
+    form: form::FormData,
 }
 
 /// The newest run's review, as the window shows it.
@@ -226,6 +230,8 @@ pub struct ReviewView {
     report: bool,
     /// The object models, for naming each card's closest model.
     library: Vec<nervros_core::review::models::ModelEntry>,
+    /// The language of the inspection form on an object's page.
+    form_lang: Lang,
 }
 
 impl Drop for ReviewView {
@@ -237,6 +243,40 @@ impl Drop for ReviewView {
         if let Some(export) = self.exporting.take() {
             let _ = export.join();
         }
+    }
+}
+
+/// The inspection form when the profile has one, then the review's own checklist collapsed below.
+fn form_and_details(
+    ui: &mut egui::Ui,
+    (v, index, data): (&VerdictFile, Option<&ImageIndex>, &form::FormData),
+    (files, lang): (Option<&ReviewFiles>, &mut Lang),
+    folder: &Path,
+    (thumbs, enlarged): (&mut Thumbs, &mut Option<(PathBuf, String)>),
+) {
+    if let Some((files, form)) = files.and_then(|f| Some((f, f.form.as_ref()?))) {
+        let view = form::FormView {
+            form,
+            files,
+            verdict: v,
+            index,
+            data,
+            folder,
+        };
+        form::show(ui, &view, lang, (thumbs, enlarged));
+        ui.add_space(12.0);
+    }
+    // Collapsed under the form, which says the same in the sheet's words.
+    egui::CollapsingHeader::new(RichText::new("REVIEW DETAILS").size(11.5))
+        .default_open(false)
+        .show(ui, |ui| checklist(ui, v, index, folder, thumbs, enlarged));
+}
+
+/// Opens `path` in the system's viewer without waiting for it; the child is reaped off the
+/// window's thread.
+fn open_with_viewer(path: &Path) {
+    if let Ok(mut child) = std::process::Command::new("xdg-open").arg(path).spawn() {
+        std::thread::spawn(move || child.wait());
     }
 }
 
@@ -291,6 +331,7 @@ impl ReviewView {
             watcher: None,
             report: false,
             library,
+            form_lang: Lang::De,
         })
     }
 
@@ -369,6 +410,10 @@ impl ReviewView {
             index: ImageIndex::load(&self.config.index_path(run, object)).ok(),
             timeline: dir.map(|d| d.timeline()).unwrap_or_default(),
             enlarged: None,
+            form: form::FormData::load(
+                self.config.index_path(run, object).parent().unwrap_or(run),
+                &self.config,
+            ),
         }
     }
 
@@ -629,6 +674,19 @@ impl ReviewView {
         } else if let Some(note) = &self.exported {
             ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme::DIM)).wrap());
         }
+        if let Some(run) = &self.run {
+            ui.horizontal(|ui| {
+                for (label, code) in [("Open PDF, Deutsch", "de"), ("Open PDF, English", "en")] {
+                    let pdf = run
+                        .join("review")
+                        .join(format!("protocol-{code}"))
+                        .join(format!("protocol-{code}.pdf"));
+                    if pdf.exists() && ui.add(ReButton::new(label).small()).clicked() {
+                        open_with_viewer(&pdf);
+                    }
+                }
+            });
+        }
         let Some(lang) = export else {
             return;
         };
@@ -715,6 +773,8 @@ impl ReviewView {
             .map(Path::to_path_buf)
             .unwrap_or_default();
         let thumbs = &mut self.thumbs;
+        let form_files = self.files.as_ref().ok();
+        let form_lang = &mut self.form_lang;
         egui::Frame::new()
             .fill(theme::BG)
             .inner_margin(egui::Margin::symmetric(24, 16))
@@ -737,13 +797,12 @@ impl ReviewView {
                                 decide = queue(ui, v, &questions, operator);
                                 ui.add_space(12.0);
                             }
-                            checklist(
+                            form_and_details(
                                 ui,
-                                v,
-                                page.index.as_ref(),
+                                (v, page.index.as_ref(), &page.form),
+                                (form_files, form_lang),
                                 &folder,
-                                thumbs,
-                                &mut page.enlarged,
+                                (thumbs, &mut page.enlarged),
                             );
                         } else {
                             ui.label(RichText::new("Not reviewed yet.").color(theme::DIM));
