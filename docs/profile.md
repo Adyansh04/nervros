@@ -713,6 +713,10 @@ after_review = ["read-tags", "{run}", "--object", "{object}"]  # optional: run a
   its words filled in: a label reader, say, writing what the object's page and the protocol show.
   Its output goes to `<run>/review/<object>/after.log`; it changes no verdict, and a replay does
   not run it.
+- `auto = { skill = "InspectLadder", arg = "ladder" }` starts an object's review by itself when a
+  mission step of that skill ends (success or failure) on the object its `arg` names: one at a
+  time, queued behind a review that runs, and not again for evidence already reviewed. Without
+  it, a review runs only when the agent calls `review_object` or a plan has a `ReviewObject` step.
 - Clicking a pin in the 3D view opens that object's page.
 
 ### `[[alert]]`

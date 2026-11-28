@@ -16,9 +16,10 @@ use super::checklist::{Band, Checklist};
 use super::passes::{Decider, GeminiDecider};
 use super::rules::Verdict;
 use super::store::{ReviewEvent, Site, SiteObject, VerdictFile};
-use super::{ReviewConfig, ReviewFiles, today};
+use super::{AutoReview, ReviewConfig, ReviewFiles, today};
 use crate::integrations::{Control, Integration, NativeSkill};
 use crate::llm::Llm;
+use crate::mission::plan::{PlannedStep, arg};
 use crate::session::{Event, SessionHandle};
 use crate::tools::{Risk, Tool, ToolOutcome, ToolSpec};
 
@@ -204,6 +205,88 @@ impl Shared {
 
     fn noun(&self) -> &str {
         &self.config.noun
+    }
+
+    /// Reviews each object whose inspection ends, from the session's mission events, one at a
+    /// time (`busy` queues them); an object reviewed since its evidence last changed is left.
+    async fn review_inspected(
+        self: Arc<Self>,
+        auto: AutoReview,
+        mut events: tokio::sync::broadcast::Receiver<Event>,
+    ) {
+        let mut seen = Inspections::default();
+        loop {
+            let event = match events.recv().await {
+                Ok(e) => e,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return,
+            };
+            let Some(object) = seen.ended(&auto, &event) else {
+                continue;
+            };
+            let shared = Arc::clone(&self);
+            tokio::spawn(async move {
+                let Ok(run) = shared.run_dir(None) else {
+                    return;
+                };
+                let index = shared.config.index_path(&run, &object);
+                if reviewed_since(&index, &run, &object) {
+                    return;
+                }
+                if let Err(e) = shared.review(&run, &object, None).await {
+                    tracing::warn!(object = %object, error = %e, "the automatic review");
+                }
+            });
+        }
+    }
+}
+
+/// Whether the object's verdict is newer than its image index, so its evidence is reviewed.
+fn reviewed_since(index: &std::path::Path, run: &std::path::Path, object: &str) -> bool {
+    let modified = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let verdict = modified(&run.join("review").join(object).join("verdict.json"));
+    verdict.zip(modified(index)).is_some_and(|(v, i)| v > i)
+}
+
+/// The plans and missions seen on the event stream, to tell which step of which skill ended.
+#[derive(Default)]
+struct Inspections {
+    plans: std::collections::VecDeque<(String, Vec<PlannedStep>)>,
+    missions: BTreeMap<String, String>,
+}
+
+impl Inspections {
+    /// The object an inspection step of `auto.skill` just ended on (success or failure: a cut-off
+    /// inspection leaves evidence to review), when `event` says so.
+    fn ended(&mut self, auto: &AutoReview, event: &Event) -> Option<String> {
+        match event {
+            Event::MissionPlanned { hash, steps, .. } => {
+                self.plans.retain(|(h, _)| h != hash);
+                self.plans.push_back((hash.clone(), steps.clone()));
+                if self.plans.len() > 16 {
+                    self.plans.pop_front();
+                }
+            }
+            Event::MissionStarted { id, hash } => {
+                self.missions.insert(id.clone(), hash.clone());
+            }
+            Event::MissionProgress {
+                id,
+                step,
+                node,
+                status,
+                ..
+            } if node.is_empty() && matches!(status.as_str(), "success" | "failure") => {
+                let hash = self.missions.get(id)?;
+                let steps = &self.plans.iter().find(|(h, _)| h == hash)?.1;
+                let planned = steps.iter().find(|s| &s.id == step)?;
+                let object = arg(&planned.args, &auto.arg)?;
+                return (planned.skill == auto.skill && super::safe_id(object))
+                    .then(|| object.to_owned());
+            }
+            _ => {}
+        }
+        None
     }
 }
 
@@ -585,6 +668,10 @@ impl Integration for Review {
 
     fn attach(&self, session: &SessionHandle) {
         let _ = self.shared.session.set(session.clone());
+        if let Some(auto) = self.shared.config.auto.clone() {
+            let shared = Arc::clone(&self.shared);
+            tokio::spawn(shared.review_inspected(auto, session.subscribe()));
+        }
     }
 
     fn natives(&self) -> Vec<Arc<dyn NativeSkill>> {
@@ -597,6 +684,60 @@ impl Integration for Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ended_inspection_step_names_the_object_to_review() {
+        let auto = AutoReview {
+            skill: "InspectLadder".to_owned(),
+            arg: "ladder".to_owned(),
+        };
+        let step = |id: &str, skill: &str, ladder: &str| PlannedStep {
+            id: id.to_owned(),
+            skill: skill.to_owned(),
+            args: vec![crate::mission::plan::StepArg {
+                name: "ladder".to_owned(),
+                value: ladder.to_owned(),
+            }],
+            ..PlannedStep::default()
+        };
+        let progress = |step: &str, node: &str, status: &str| Event::MissionProgress {
+            id: "m1".to_owned(),
+            step: step.to_owned(),
+            node: node.to_owned(),
+            path: String::new(),
+            status: status.to_owned(),
+            elapsed_s: 1.0,
+        };
+        let mut seen = Inspections::default();
+        seen.ended(
+            &auto,
+            &Event::MissionPlanned {
+                hash: "h".to_owned(),
+                intent: String::new(),
+                steps: vec![
+                    step("s1", "GoToLadder", "L1"),
+                    step("s2", "InspectLadder", "L2"),
+                ],
+                worst_case_s: 1.0,
+                concerns: Vec::new(),
+                by_job: false,
+            },
+        );
+        seen.ended(
+            &auto,
+            &Event::MissionStarted {
+                id: "m1".to_owned(),
+                hash: "h".to_owned(),
+            },
+        );
+        assert_eq!(seen.ended(&auto, &progress("s2", "", "running")), None);
+        assert_eq!(seen.ended(&auto, &progress("s2", "Wait", "success")), None);
+        assert_eq!(seen.ended(&auto, &progress("s1", "", "success")), None);
+        assert_eq!(
+            seen.ended(&auto, &progress("s2", "", "success")),
+            Some("L2".to_owned())
+        );
+    }
 
     #[test]
     fn a_second_review_of_an_object_under_review_is_refused_until_it_ends() {
