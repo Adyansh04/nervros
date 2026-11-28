@@ -4,7 +4,9 @@
 //! `review/evidence.sha256`, the hash of every file the verdicts rest on, whose own hash each page
 //! prints so that a change after export shows ([`verify`]). It is tamper evidence, not a
 //! signature. Texts come from the profile's `[review] protocol` file, item texts from the
-//! checklist.
+//! checklist. With a printed form (`[review] form`, [`super::form`]) each sheet is that form
+//! filled: the object's data, the criteria and the result, a photo per row; `all.html` holds every
+//! sheet, and where `weasyprint` is installed both become A4 PDFs beside them.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -13,6 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::checklist::Item;
+use super::form::{self, Form, FormResult, LabelValue, RowState};
 use super::index::ImageIndex;
 use super::rules::{Criterion, State, Verdict};
 use super::store::{Site, VerdictFile, sha256};
@@ -99,6 +102,16 @@ pub struct Texts {
     pub footer: String,
     /// Section title: the views the robot did not take, and why.
     pub unseen: String,
+    /// A form field the label reading did not find.
+    pub not_read: String,
+    /// After a value only one source read.
+    pub one_source: String,
+    /// After values the sources disagree on.
+    pub conflict: String,
+    /// The form's criteria column for this inspection.
+    pub this_inspection: String,
+    /// The heading of the marks' legend.
+    pub legend: String,
     /// The rules' English reasons in this language, by their English wording; `{}` stands for
     /// a value (a band, a count, a date), carried over or replaced by `words`.
     pub reasons: BTreeMap<String, String>,
@@ -134,6 +147,11 @@ impl Default for Texts {
             needs_review: s("NEEDS REVIEW"),
             footer: s("Written from the stored evidence. SHA-256 of the evidence list:"),
             unseen: s("Views not taken"),
+            not_read: s("not read"),
+            one_source: s("one source only"),
+            conflict: s("the sources disagree: check by hand"),
+            this_inspection: s("This inspection"),
+            legend: s("Marks"),
             reasons: BTreeMap::new(),
             words: BTreeMap::new(),
         }
@@ -356,17 +374,12 @@ fn class(v: Verdict) -> &'static str {
     }
 }
 
-/// The head of a sheet (the object, its tag and type, where, when, by whom) and the label's
-/// due date from the register, if the register knows its code.
-fn head(
-    v: &VerdictFile,
+/// The register's entry for the first readable code: the site's own number and due date.
+fn register_entry<'f>(
     index: Option<&ImageIndex>,
-    files: &ReviewFiles,
-    texts: &Texts,
-) -> (String, String) {
-    let o = &v.outcome;
-    // The register's entry for the first readable code: the site's own number and due date.
-    let entry = index
+    files: &'f ReviewFiles,
+) -> Option<(String, &'f super::register::Entry)> {
+    index
         .into_iter()
         .flat_map(|i| i.codes.iter())
         .filter(|c| c.readable)
@@ -377,7 +390,19 @@ fn head(
                 .as_ref()?
                 .lookup(&key)
                 .map(|e| (key.clone(), e))
-        });
+        })
+}
+
+/// The head of a sheet (the object, its tag and type, where, when, by whom) and the label's
+/// due date from the register, if the register knows its code.
+fn head(
+    v: &VerdictFile,
+    index: Option<&ImageIndex>,
+    files: &ReviewFiles,
+    texts: &Texts,
+) -> (String, String) {
+    let o = &v.outcome;
+    let entry = register_entry(index, files);
     let tag = entry
         .as_ref()
         .map_or_else(String::new, |(key, e)| format!("{} ({key})", e.id));
@@ -572,8 +597,361 @@ fn sheet(
     )
 }
 
+/// The form's own style: A4 pages, the object's data portrait and the rest landscape, as printed.
+const FORM_STYLE: &str = "@page{size:A4;margin:12mm}section{break-after:page}\
+table.form{border-collapse:collapse;width:100%;margin:6px 0}\
+table.form td,table.form th{border:1px solid #000;padding:3px 6px;font-size:11px;\
+vertical-align:top;text-align:left}tr.grp td{background:#d9d9d9;font-weight:bold}\
+td.mk{text-align:center;font-size:15px;width:16mm}td.photo{width:60mm}\
+td.photo img{height:24mm;margin-right:2px}\
+span.box{display:inline-block;width:10px;height:10px;border:1px solid #000;margin:0 4px 0 10px;\
+font-size:9px;line-height:10px;text-align:center;vertical-align:middle}\
+p.basis,p.note{font-size:10px;color:#333}";
+
+fn form_page(title: &str, body: &str, seal: &str, texts: &Texts, lang: Lang) -> String {
+    format!(
+        "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><title>{}</title>\
+         <style>{STYLE}{FORM_STYLE}</style></head><body>{body}<footer>{} {seal}</footer></body>\
+         </html>\n",
+        lang.code(),
+        esc(title),
+        esc(&texts.footer)
+    )
+}
+
+/// A field of the object's data as printed: its boxes, one ticked, for a field with choices, else
+/// its value with how sure it is. The label reading comes first, then the review and the register.
+fn form_value(
+    f: &form::Field,
+    v: &VerdictFile,
+    index: Option<&ImageIndex>,
+    label: &BTreeMap<String, LabelValue>,
+    entry: Option<&(String, &super::register::Entry)>,
+    (texts, lang): (&Texts, Lang),
+) -> String {
+    let read = |key: &str| -> Option<String> {
+        let l = label.get(key)?;
+        let note = match l.status.as_str() {
+            "confirmed" => String::new(),
+            "conflict" => format!(" <i>({})</i>", esc(&texts.conflict)),
+            _ => format!(" <i>({})</i>", esc(&texts.one_source)),
+        };
+        Some(format!("{}{note}", esc(&l.value)))
+    };
+    if !f.choices.is_empty() {
+        let chosen = match f.from.as_str() {
+            "type" => v.outcome.agreed_type.clone(),
+            "material" => label.get("material").map(|l| l.value.to_lowercase()),
+            _ => None,
+        };
+        return f
+            .choices
+            .iter()
+            .map(|c| {
+                let on = chosen.as_deref() == Some(c.id.as_str());
+                let name = if lang == Lang::De { &c.de } else { &c.en };
+                format!(
+                    "<span class=\"box\">{}</span>{}",
+                    if on { "X" } else { "" },
+                    esc(name)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let value = match f.from.as_str() {
+        "place" => index
+            .and_then(|i| i.pose)
+            .map(|[x, y, _, _]| format!("x {x:.2} m, y {y:.2} m ({})", esc(&texts.place))),
+        "operator" => Some(esc(&v.outcome.decided_by.as_ref().map_or_else(
+            || texts.robot.clone(),
+            |by| format!("{}, {by}", texts.robot),
+        ))),
+        "next_due" => read("next_due").or_else(|| {
+            entry
+                .and_then(|(_, e)| e.next_inspection.as_deref())
+                .map(esc)
+        }),
+        "none" => Some(String::new()),
+        from => from.strip_prefix("label.").and_then(|key| {
+            read(key).or_else(|| {
+                // The site's own number from the register, when a code named the object.
+                (key == "inventory")
+                    .then(|| entry.map(|(code, e)| format!("{} ({})", esc(&e.id), esc(code))))
+                    .flatten()
+            })
+        }),
+    };
+    value.unwrap_or_else(|| format!("<i>{}</i>", esc(&texts.not_read)))
+}
+
+/// The inputs every page of a form sheet reads.
+struct Sheet<'a> {
+    form: &'a Form,
+    v: &'a VerdictFile,
+    index: Option<&'a ImageIndex>,
+    label: &'a BTreeMap<String, LabelValue>,
+    entry: Option<(String, &'a super::register::Entry)>,
+    items: &'a [Item],
+    texts: &'a Texts,
+    lang: Lang,
+    frames_at: &'a dyn Fn(&str) -> Option<String>,
+}
+
+/// One object's sheet on the profile's form, as a page body: the object's data, the criteria with
+/// a mark, the reason and a photo per row, then the result with the remarks and the evidence.
+fn form_sheet(
+    form: &Form,
+    v: &VerdictFile,
+    (index, label): (Option<&ImageIndex>, &BTreeMap<String, LabelValue>),
+    files: &ReviewFiles,
+    (texts, lang): (&Texts, Lang),
+    frames_at: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let material = label.get("material").map(|l| l.value.to_lowercase());
+    let filled = form::fill(form, &v.outcome, material.as_deref());
+    let s = Sheet {
+        form,
+        v,
+        index,
+        label,
+        entry: register_entry(index, files),
+        items: &files.checklist.items,
+        texts,
+        lang,
+        frames_at,
+    };
+    format!(
+        "{}{}{}",
+        data_page(&s),
+        criteria_page(&s, &filled),
+        result_page(&s, &filled)
+    )
+}
+
+/// The form's first page: the object's data.
+fn data_page(s: &Sheet<'_>) -> String {
+    let (form, v, texts, lang) = (s.form, s.v, s.texts, s.lang);
+    let (index, label) = (s.index, s.label);
+    let entry = s.entry.as_ref();
+    let t = |text: &form::Text| esc(text.get(lang));
+    let mut body = String::new();
+    let _ = write!(
+        body,
+        "<section><h1>{}</h1><p class=\"basis\">{}</p><p><b>{}</b> · {} {} · {}</p>\
+         <table class=\"form\">",
+        t(&form.title),
+        t(&form.basis),
+        esc(&v.object),
+        esc(&texts.date),
+        esc(&v.today),
+        esc(&texts.company)
+    );
+    for f in &form.field {
+        let name = if lang == Lang::De { &f.de } else { &f.en };
+        let _ = write!(
+            body,
+            "<tr><th>{}</th><td>{}</td></tr>",
+            esc(name),
+            form_value(f, v, index, label, entry, (texts, lang))
+        );
+    }
+    body.push_str("</table></section>");
+    body
+}
+
+/// The form's criteria: a mark, the reason and a photo per row, and the marks' legend.
+fn criteria_page(s: &Sheet<'_>, filled: &form::Filled) -> String {
+    let (form, v, texts, lang, items, frames_at) =
+        (s.form, s.v, s.texts, s.lang, s.items, s.frames_at);
+    let mut body = String::new();
+    let _ = write!(
+        body,
+        "<section><table class=\"form\"><tr><th>{}</th><th>{} {}</th><th>{}</th>\
+         <th>{}</th></tr>",
+        esc(&texts.check),
+        esc(&texts.this_inspection),
+        esc(&v.today),
+        esc(&texts.remark),
+        esc(&texts.evidence)
+    );
+    for (group, rows) in form.group.iter().zip(&filled.groups) {
+        let _ = write!(body, "<tr class=\"grp\"><td colspan=\"4\">{}</td></tr>", {
+            esc(if lang == Lang::De {
+                &group.de
+            } else {
+                &group.en
+            })
+        });
+        for (row, filled) in group.rows.iter().zip(rows) {
+            let mut reasons: Vec<String> = Vec::new();
+            if filled.state != RowState::Ok {
+                for (_, reason) in &filled.reasons {
+                    let said = texts.say(reason, items, lang);
+                    if !reasons.contains(&said) {
+                        reasons.push(said);
+                    }
+                }
+            }
+            let photo = filled
+                .evidence
+                .first()
+                .and_then(|id| frames_at(id))
+                .map_or_else(String::new, |src| {
+                    format!(
+                        "<img src=\"{}\" alt=\"{}\"><div class=\"ids\">{}</div>",
+                        esc(&src),
+                        esc(&filled.evidence[0]),
+                        esc(&shown_ids(&filled.evidence))
+                    )
+                });
+            let _ = write!(
+                body,
+                "<tr><td>{}</td><td class=\"mk\">{}</td><td>{}</td><td class=\"photo\">{photo}</td>\
+                 </tr>",
+                esc(if lang == Lang::De { &row.de } else { &row.en }),
+                esc(&form.marks.of(filled.state).mark),
+                esc(&reasons.join("; "))
+            );
+        }
+    }
+    body.push_str("</table>");
+    let legend: Vec<String> = [
+        RowState::Ok,
+        RowState::Defect,
+        RowState::Uncertain,
+        RowState::ByHand,
+        RowState::NotApplicable,
+    ]
+    .into_iter()
+    .map(|s| {
+        let m = form.marks.of(s);
+        format!(
+            "{} {}",
+            esc(&m.mark),
+            esc(if lang == Lang::De { &m.de } else { &m.en })
+        )
+    })
+    .collect();
+    let _ = write!(
+        body,
+        "<p class=\"note\"><b>{}:</b> {}</p></section>",
+        esc(&texts.legend),
+        legend.join(" · ")
+    );
+    body
+}
+
+/// The form's result: one of its three boxes or the fourth line for a person, the remarks, the
+/// next inspection, the date and every photo.
+fn result_page(s: &Sheet<'_>, filled: &form::Filled) -> String {
+    let (form, v, texts, lang, items, frames_at) =
+        (s.form, s.v, s.texts, s.lang, s.items, s.frames_at);
+    let (index, label) = (s.index, s.label);
+    let entry = s.entry.as_ref();
+    let o = &v.outcome;
+    let t = |text: &form::Text| esc(text.get(lang));
+    let mut body = String::new();
+    // The result: one of the form's three boxes, or the fourth line for a person.
+    let tick = |r: FormResult| if filled.result == r { "X" } else { "" };
+    let out = &form.outcome;
+    let _ = write!(
+        body,
+        "<section><table class=\"form\"><tr class=\"grp\"><td colspan=\"2\">{}</td>\
+         </tr><tr><td>{}</td><td class=\"mk\">{}</td></tr><tr><td>{}</td><td class=\"mk\">{}</td>\
+         </tr><tr><td>{}</td><td class=\"mk\">{}</td></tr><tr><td><b>{}</b></td>\
+         <td class=\"mk\">{}</td></tr>",
+        t(&out.heading),
+        t(&out.ok),
+        tick(FormResult::Ok),
+        t(&out.repair),
+        tick(FormResult::Repair),
+        t(&out.take_out_now),
+        tick(FormResult::TakeOut),
+        t(&out.needs_review),
+        tick(FormResult::NeedsReview)
+    );
+    let mut remarks: Vec<String> = filled
+        .uncovered
+        .iter()
+        .map(|(item, reason)| texts.say(&format!("{item}: {reason}"), items, lang))
+        .collect();
+    remarks.extend(o.reasons.iter().map(|line| texts.say(line, items, lang)));
+    let open = filled
+        .groups
+        .iter()
+        .flatten()
+        .filter(|r| r.state == RowState::Uncertain)
+        .count();
+    if open > 0 {
+        remarks.push(out.open_rows.get(lang).replace("{}", &open.to_string()));
+    }
+    if filled.by_hand {
+        remarks.push(out.by_hand_note.get(lang).to_owned());
+    }
+    let next_due = form
+        .field
+        .iter()
+        .find(|f| f.from == "next_due")
+        .map_or_else(String::new, |f| {
+            form_value(f, v, index, label, entry, (texts, lang))
+        });
+    let _ = write!(
+        body,
+        "<tr><td>{}</td><td>{next_due}</td></tr><tr><td>{}</td><td>{}</td></tr></table>\
+         <h2>{}</h2><ul>",
+        t(&out.next_due),
+        t(&out.checked_on),
+        esc(&v.today),
+        t(&out.remarks)
+    );
+    for r in &remarks {
+        let _ = write!(body, "<li>{}</li>", esc(r));
+    }
+    body.push_str("</ul>");
+    if let Some(index) = index {
+        let _ = write!(body, "<h2>{}</h2><p>", esc(&texts.evidence));
+        for f in &index.frames {
+            if let Some(src) = frames_at(&f.id) {
+                let _ = write!(
+                    body,
+                    "<figure><img src=\"{}\" alt=\"{}\"><figcaption>{}</figcaption></figure>",
+                    esc(&src),
+                    esc(&f.id),
+                    esc(&f.id)
+                );
+            }
+        }
+        body.push_str("</p>");
+    }
+    body.push_str("</section>");
+    body
+}
+
+/// The first three ids of a row's evidence, and how many more there are.
+fn shown_ids(ids: &[String]) -> String {
+    let mut text = ids.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    if ids.len() > 3 {
+        let _ = write!(text, " +{}", ids.len() - 3);
+    }
+    text
+}
+
+/// Prints `html` to `pdf` with `weasyprint` when it is installed; false when it is not, or fails.
+fn print_pdf(html: &Path, pdf: &Path) -> bool {
+    std::process::Command::new("weasyprint")
+        .arg(html)
+        .arg(pdf)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Writes the protocol of `run` in `lang` to `<run>/review/protocol-<lang>/` (`index.html` and a
-/// sheet per reviewed object), sealing the evidence first; returns the site page's path.
+/// sheet per reviewed object; with a form, `all.html` with every sheet, and PDFs of the sheets and
+/// of `all.html` where `weasyprint` is installed), sealing the evidence first; returns the site
+/// page's path.
 ///
 /// # Errors
 ///
@@ -600,6 +978,8 @@ pub fn export(
     };
     let site = Site::gather(run, config);
     let mut rows = String::new();
+    // Every form sheet's body, for `all.html`.
+    let mut all = String::new();
     for o in &site.objects {
         let why = o
             .reasons
@@ -636,18 +1016,29 @@ pub fn export(
             // The sheets sit two folders below the run.
             Some(format!("../../{}", file.strip_prefix(run).ok()?.display()))
         };
+        let name = format!("{}.html", o.object);
+        if let Some(form) = &files.form {
+            let label = form::label_reading(&folder.with_file_name("label.json"));
+            let body = form_sheet(
+                form,
+                &v,
+                (index.as_ref(), &label),
+                files,
+                (&texts, lang),
+                &frames_at,
+            );
+            let title = format!("{} {}", texts.title, v.object);
+            write(&name, &form_page(&title, &body, &seal, &texts, lang))?;
+            all.push_str(&body);
+            print_pdf(&out.join(&name), &out.join(format!("{}.pdf", o.object)));
+            continue_rows(&mut rows, o, &texts, &why);
+            continue;
+        }
         write(
-            &format!("{}.html", o.object),
+            &name,
             &sheet(&v, index.as_ref(), files, (&texts, lang, &seal), &frames_at),
         )?;
-        let _ = write!(
-            rows,
-            "<tr><td><a href=\"{0}.html\">{0}</a></td><td class=\"{1}\">{2}</td><td>{3}</td></tr>",
-            esc(&o.object),
-            class(o.final_verdict),
-            esc(texts.verdict(o.final_verdict)),
-            esc(&why)
-        );
+        continue_rows(&mut rows, o, &texts, &why);
     }
     let body = format!(
         "<h1>{}</h1><p>{}</p><table><tr><th></th><th>{}</th><th>{}</th></tr>{rows}</table>",
@@ -660,7 +1051,28 @@ pub fn export(
         "index.html",
         &page(&texts.site_title, &body, &seal, &texts, lang),
     )?;
+    if files.form.is_some() {
+        let body = format!("<section>{body}</section>{all}");
+        write(
+            "all.html",
+            &form_page(&texts.site_title, &body, &seal, &texts, lang),
+        )?;
+        let pdf = out.join(format!("protocol-{}.pdf", lang.code()));
+        print_pdf(&out.join("all.html"), &pdf);
+    }
     Ok(out.join("index.html"))
+}
+
+/// The site page's row of a reviewed object, linking its sheet.
+fn continue_rows(rows: &mut String, o: &super::store::SiteObject, texts: &Texts, why: &str) {
+    let _ = write!(
+        rows,
+        "<tr><td><a href=\"{0}.html\">{0}</a></td><td class=\"{1}\">{2}</td><td>{3}</td></tr>",
+        esc(&o.object),
+        class(o.final_verdict),
+        esc(texts.verdict(o.final_verdict)),
+        esc(why)
+    );
 }
 
 #[cfg(test)]
