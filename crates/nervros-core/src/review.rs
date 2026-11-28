@@ -88,6 +88,12 @@ pub struct ReviewConfig {
     /// The detail it sees the photos at: `low`, `medium`, `high` or `ultra_high`.
     #[serde(default = "default_resolution")]
     pub decider_resolution: String,
+    /// A command run once an object's verdict is written, `{run}` and `{object}` in its words
+    /// standing for the run folder and the object's id: a label reader writing the object's
+    /// `label.json` for the form, say. Its output goes to the object's `after.log`; it informs
+    /// the protocol only, so a failure changes no verdict. Not run on a replay; none by default.
+    #[serde(default)]
+    pub after_review: Vec<String>,
 }
 
 /// An object of a run's found list.

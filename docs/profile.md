@@ -684,6 +684,7 @@ register = "review/register.toml"        # optional: label codes to records and 
 protocol = "review/protocol.toml"        # optional: the exported sheet's texts, de and en
 markers = "/inspection/markers"          # optional: verdict pins, a latched MarkerArray
 verdicts = "/inspection/verdicts"        # optional: the run's verdicts as JSON, latched
+after_review = ["read-tags", "{run}", "--object", "{object}"]  # optional: run after each verdict
 ```
 
 - The image index is written by whatever saved the images: per frame its camera, pose, the side
@@ -708,6 +709,10 @@ verdicts = "/inspection/verdicts"        # optional: the run's verdicts as JSON,
   from its log without the network, and `--rules-only` re-runs only the rules. `--export [--lang
   de]` writes the protocol (`<run>/review/protocol-<lang>/`, a printable sheet per object) and
   seals the evidence in `review/evidence.sha256`; `--verify` names any file changed since.
+- `after_review` runs a command once an object's verdict is written, `{run}` and `{object}` in
+  its words filled in: a label reader, say, writing what the object's page and the protocol show.
+  Its output goes to `<run>/review/<object>/after.log`; it changes no verdict, and a replay does
+  not run it.
 - Clicking a pin in the 3D view opens that object's page.
 
 ### `[[alert]]`
