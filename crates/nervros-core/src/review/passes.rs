@@ -718,6 +718,12 @@ impl Reviewer<'_> {
             types: &st.types,
             findings: &st.findings,
             codes: &index.codes,
+            model_parts: models::matched_parts(
+                self.config.models.as_deref(),
+                index.matched_model.as_ref(),
+                self.rules.model_fit_max_error_m,
+            )
+            .as_ref(),
             register: self.register,
             decisions,
             today: &self.today,

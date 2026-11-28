@@ -94,6 +94,10 @@ pub struct ReviewConfig {
     /// the protocol only, so a failure changes no verdict. Not run on a replay; none by default.
     #[serde(default)]
     pub after_review: Vec<String>,
+    /// Starts an object's review by itself when its inspection ends; none leaves reviewing to the
+    /// agent's `review_object` and the plan's `ReviewObject` step.
+    #[serde(default)]
+    pub auto: Option<AutoReview>,
     /// How far off a library model may be and still give its facts to an object's form
     /// ([`models::pick_scored`]'s error): further off, the form says only what was read.
     #[serde(default = "default_match_max_error")]
@@ -102,6 +106,16 @@ pub struct ReviewConfig {
     /// reaches the form only when every candidate gives it alike ([`models::match_facts`]).
     #[serde(default = "default_match_margin")]
     pub match_margin: f64,
+}
+
+/// When a review starts by itself: a mission step ending.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoReview {
+    /// The skill whose steps are inspections (`InspectLadder`).
+    pub skill: String,
+    /// Its argument naming the object inspected (`ladder`).
+    pub arg: String,
 }
 
 fn default_match_max_error() -> f64 {
@@ -344,6 +358,12 @@ impl ReviewFiles {
             types: &found.types,
             findings: &found.findings,
             codes: &index.codes,
+            model_parts: models::matched_parts(
+                config.models.as_deref(),
+                index.matched_model.as_ref(),
+                self.rules.model_fit_max_error_m,
+            )
+            .as_ref(),
             register: self.register.as_ref(),
             decisions: &decisions,
             today: &today,
