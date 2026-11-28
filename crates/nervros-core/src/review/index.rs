@@ -155,6 +155,22 @@ impl Gap {
     }
 }
 
+/// The asset library's model the robot's localizer matched an object's points to by shape.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchedModel {
+    /// The model's name in the library.
+    pub name: String,
+    /// The points' trimmed mean distance to its surface, m.
+    pub error_m: f64,
+    /// How much worse the best model with other facts fits, m.
+    pub margin_m: f64,
+    /// Where the model's frame sits in the map, m.
+    pub position_m: [f64; 3],
+    /// The model frame's orientation in the map: x, y, z, w.
+    pub orientation_xyzw: [f64; 4],
+}
+
 /// An object's image index.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -176,6 +192,10 @@ pub struct ImageIndex {
     /// A cloud or mesh of the object, relative to the index's folder.
     #[serde(default)]
     pub model: Option<String>,
+    /// The library model the robot's localizer matched the object's points to by shape, when it
+    /// named one.
+    #[serde(default)]
+    pub matched_model: Option<MatchedModel>,
     /// The frames.
     pub frames: Vec<Frame>,
     /// The codes seen.
@@ -297,6 +317,7 @@ pub(crate) mod tests {
             size: Some([0.9, 0.6, 1.8]),
             flags: vec!["lying".to_owned()],
             model: None,
+            matched_model: None,
             frames: vec![
                 frame("L3-001", Side::Front, "neutral"),
                 frame("L3-002", Side::Left, "look_up"),
@@ -334,6 +355,7 @@ pub(crate) mod tests {
             size: None,
             flags: Vec::new(),
             model: None,
+            matched_model: None,
             frames: vec![frame("L1-001", Side::Front, "neutral")],
             codes: Vec::new(),
             gaps: vec![

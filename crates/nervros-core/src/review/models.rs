@@ -32,6 +32,11 @@ pub struct ModelEntry {
     /// The defects built into it; a defective variant is never offered as a match.
     #[serde(default)]
     pub defects: Vec<String>,
+    /// What the object it models is, by the form's field ids (`steps`, `material`, `length_m`,
+    /// `maker`, `article`): what a matched object's form shows where its label says nothing.
+    /// Empty in a manifest written before them.
+    #[serde(default)]
+    pub facts: BTreeMap<String, serde_json::Value>,
 }
 
 /// Reads every manifest in a folder; one that does not parse is left out with a warning.
@@ -77,17 +82,105 @@ pub fn pick<'a>(
     size: [f64; 3],
     kind: Option<&str>,
 ) -> Option<&'a ModelEntry> {
-    let (fitted, _) = extent(size);
-    let err = |m: &ModelEntry| {
-        let (model, _) = extent(m.size_m);
-        let rel = |k: usize| (model[k] - fitted[k]).abs() / fitted[k].max(0.05);
-        let wrong_type = kind.is_some_and(|k| !m.kind.is_empty() && m.kind != k);
-        rel(0) + 0.5 * rel(1) + 0.25 * rel(2) + if wrong_type { 1.0 } else { 0.0 }
-    };
+    pick_scored(library, size, kind).map(|(m, _)| m)
+}
+
+/// [`pick`]'s match with the error it ranked by: 0 for a perfect fit, 1 for a model of another
+/// type or as far off as the whole height.
+#[must_use]
+pub fn pick_scored<'a>(
+    library: &'a [ModelEntry],
+    size: [f64; 3],
+    kind: Option<&str>,
+) -> Option<(&'a ModelEntry, f64)> {
     library
         .iter()
         .filter(|m| m.defects.is_empty())
-        .min_by(|a, b| err(a).total_cmp(&err(b)))
+        .map(|m| (m, misfit(m, size, kind)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// How far a model is from a fitted box: relative error in height, then half in length and a
+/// quarter in width, plus 1 for a model of another type than an agreed one.
+fn misfit(m: &ModelEntry, size: [f64; 3], kind: Option<&str>) -> f64 {
+    let (fitted, _) = extent(size);
+    let (model, _) = extent(m.size_m);
+    let rel = |k: usize| (model[k] - fitted[k]).abs() / fitted[k].max(0.05);
+    let wrong_type = kind.is_some_and(|k| !m.kind.is_empty() && m.kind != k);
+    rel(0) + 0.5 * rel(1) + 0.25 * rel(2) + if wrong_type { 1.0 } else { 0.0 }
+}
+
+/// Facts the library's models of an object agree on, and where they came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchedFacts {
+    /// The model's name, or how many models of the type agreed.
+    pub source: String,
+    /// Each fact every candidate model gives the same value.
+    pub facts: BTreeMap<String, serde_json::Value>,
+}
+
+/// The facts an object's form takes from the library: the whole card of the model the
+/// localizer named by shape when the library has it, else what the size match gives
+/// ([`match_facts`]).
+#[must_use]
+pub fn object_facts(
+    library: &[ModelEntry],
+    named: Option<&str>,
+    size: Option<[f64; 3]>,
+    kind: Option<&str>,
+    max_error: f64,
+    margin: f64,
+) -> Option<MatchedFacts> {
+    named
+        .and_then(|name| library.iter().find(|m| m.name == name))
+        .map(|m| MatchedFacts {
+            source: m.name.clone(),
+            facts: m.facts.clone(),
+        })
+        .or_else(|| size.and_then(|s| match_facts(library, s, kind, max_error, margin)))
+}
+
+/// The facts an object's form may take from the library. None without an agreed type: size
+/// alone confuses ladders of one height. Otherwise the sound models of that type within
+/// `max_error` and within `margin` of the best one are the candidates, and a fact counts only
+/// when every candidate has it alike, so a near tie gives the facts both share and no more.
+#[must_use]
+pub fn match_facts(
+    library: &[ModelEntry],
+    size: [f64; 3],
+    kind: Option<&str>,
+    max_error: f64,
+    margin: f64,
+) -> Option<MatchedFacts> {
+    let kind = kind?;
+    let scored: Vec<(&ModelEntry, f64)> = library
+        .iter()
+        .filter(|m| m.defects.is_empty() && m.kind == kind)
+        .map(|m| (m, misfit(m, size, None)))
+        .collect();
+    let best = scored.iter().map(|(_, e)| *e).min_by(f64::total_cmp)?;
+    let limit = (best + margin).min(max_error);
+    let candidates: Vec<&ModelEntry> = scored
+        .iter()
+        .filter(|(_, e)| *e <= limit)
+        .map(|(m, _)| *m)
+        .collect();
+    let (first, rest) = candidates.split_first()?;
+    let facts: BTreeMap<String, serde_json::Value> = first
+        .facts
+        .iter()
+        .filter(|(k, v)| rest.iter().all(|m| m.facts.get(*k) == Some(*v)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if facts.is_empty() {
+        return None;
+    }
+    let source = if rest.is_empty() {
+        first.name.clone()
+    } else {
+        format!("{} {kind} models", candidates.len())
+    };
+    Some(MatchedFacts { source, facts })
 }
 
 /// Where a model goes: a rotation (quaternion x y z w) and translation that put its box on the
@@ -187,7 +280,67 @@ mod tests {
             parts: BTreeMap::new(),
             part_boxes: BTreeMap::new(),
             defects: defects.iter().map(|d| (*d).to_owned()).collect(),
+            facts: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn facts_come_only_with_a_type_and_only_what_near_ties_share() {
+        let fact = |steps: u32, material: &str| -> BTreeMap<String, serde_json::Value> {
+            serde_json::from_str(&format!(
+                r#"{{"steps": {steps}, "material": "{material}"}}"#
+            ))
+            .unwrap()
+        };
+        let mut six = entry("six", "stehleiter", [1.0, 0.6, 1.8], &[]);
+        six.facts = fact(6, "aluminium");
+        let mut seven = entry("seven", "stehleiter", [1.0, 0.6, 1.83], &[]);
+        seven.facts = fact(7, "aluminium");
+        let mut lean = entry("lean", "anlegeleiter", [0.5, 0.1, 1.8], &[]);
+        lean.facts = fact(6, "holz");
+        let lib = vec![six, seven, lean];
+        // No agreed type: nothing, however well the size fits.
+        assert!(match_facts(&lib, [1.0, 0.6, 1.8], None, 0.3, 0.05).is_none());
+        // Two stepladders within the margin: only the material they share.
+        let tie = match_facts(&lib, [1.0, 0.6, 1.81], Some("stehleiter"), 0.3, 0.05).unwrap();
+        assert_eq!(tie.facts.keys().collect::<Vec<_>>(), ["material"]);
+        assert_eq!(tie.source, "2 stehleiter models");
+        // A clear winner gives all its facts; a poor fit gives none.
+        let clear = match_facts(&lib, [1.0, 0.6, 1.8], Some("stehleiter"), 0.3, 0.0).unwrap();
+        assert_eq!(
+            (clear.source.as_str(), clear.facts["steps"].as_u64()),
+            ("six", Some(6))
+        );
+        assert!(match_facts(&lib, [3.0, 0.5, 3.0], Some("stehleiter"), 0.3, 0.05).is_none());
+    }
+
+    #[test]
+    fn the_model_the_localizer_named_gives_all_its_facts_before_the_size_match() {
+        let mut six = entry("six", "stehleiter", [1.0, 0.6, 1.8], &[]);
+        six.facts = serde_json::from_str(r#"{"steps": 6, "material": "aluminium"}"#).unwrap();
+        let mut seven = entry("seven", "stehleiter", [1.0, 0.6, 1.83], &[]);
+        seven.facts = serde_json::from_str(r#"{"steps": 7, "material": "aluminium"}"#).unwrap();
+        let lib = vec![six, seven];
+        // Named by shape: its card, though the size alone ties it with another.
+        let named =
+            object_facts(&lib, Some("seven"), Some([1.0, 0.6, 1.81]), None, 0.3, 0.05).unwrap();
+        assert_eq!(
+            (named.source.as_str(), named.facts["steps"].as_u64()),
+            ("seven", Some(7))
+        );
+        // A name the library lacks falls back to the size match, which needs a type.
+        assert!(object_facts(&lib, Some("gone"), Some([1.0, 0.6, 1.8]), None, 0.3, 0.05).is_none());
+        let sized = object_facts(
+            &lib,
+            Some("gone"),
+            Some([1.0, 0.6, 1.81]),
+            Some("stehleiter"),
+            0.3,
+            0.05,
+        )
+        .unwrap();
+        assert_eq!(sized.facts.keys().collect::<Vec<_>>(), ["material"]);
+        assert!(object_facts(&lib, None, None, Some("stehleiter"), 0.3, 0.05).is_none());
     }
 
     fn library() -> Vec<ModelEntry> {

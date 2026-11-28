@@ -221,8 +221,9 @@ pub struct SiteObject {
     /// No verdict yet: not reviewed, under review, or its review failed (`NEEDS_REVIEW` then).
     #[serde(default)]
     pub unreviewed: bool,
-    /// The model the register names for the object's first readable code, which the 3D view
-    /// draws instead of the closest by size; none without a register entry or a model in it.
+    /// The model the register names for the object's first readable code, else the one the
+    /// localizer matched by shape, which the 3D view draws instead of the closest by size; none
+    /// without either.
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -318,11 +319,16 @@ fn site_row(
             defects: Vec::new(),
         },
     };
+    // The register names the ladder itself by its code; the localizer's shape match comes next.
     row.model = index.as_ref().and_then(|i| {
-        i.codes.iter().filter(|c| c.readable).find_map(|c| {
-            let key = super::register::code_key(&c.kind, c.id, &c.payload);
-            register?.lookup(&key)?.model.clone()
-        })
+        i.codes
+            .iter()
+            .filter(|c| c.readable)
+            .find_map(|c| {
+                let key = super::register::code_key(&c.kind, c.id, &c.payload);
+                register?.lookup(&key)?.model.clone()
+            })
+            .or_else(|| i.matched_model.as_ref().map(|m| m.name.clone()))
     });
     // Never inspected: why each view went untaken, as the viewpoints found it.
     if !inspected {

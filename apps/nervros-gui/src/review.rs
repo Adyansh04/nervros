@@ -400,20 +400,38 @@ impl ReviewView {
 
     fn load(&self, run: &Path, object: &str) -> Page {
         let dir = ObjectDir::open(run, object);
-        let verdict = dir.as_ref().and_then(|d| {
+        let verdict: Option<VerdictFile> = dir.as_ref().and_then(|d| {
             let text = std::fs::read_to_string(d.path().join("verdict.json")).ok()?;
             serde_json::from_str(&text).ok()
         });
+        let index = ImageIndex::load(&self.config.index_path(run, object)).ok();
+        // The library model the localizer named, or the ones it matches by size, add what its
+        // label did not read.
+        let matched = nervros_core::review::models::object_facts(
+            &self.library,
+            index
+                .as_ref()
+                .and_then(|i| i.matched_model.as_ref())
+                .map(|m| m.name.as_str()),
+            index.as_ref().and_then(|i| i.size),
+            verdict
+                .as_ref()
+                .and_then(|v| v.outcome.agreed_type.as_deref()),
+            self.config.match_max_error,
+            self.config.match_margin,
+        );
+        let form = form::FormData::load(
+            self.config.index_path(run, object).parent().unwrap_or(run),
+            &self.config,
+            matched.as_ref(),
+        );
         Page {
             object: object.to_owned(),
             verdict,
-            index: ImageIndex::load(&self.config.index_path(run, object)).ok(),
+            index,
             timeline: dir.map(|d| d.timeline()).unwrap_or_default(),
             enlarged: None,
-            form: form::FormData::load(
-                self.config.index_path(run, object).parent().unwrap_or(run),
-                &self.config,
-            ),
+            form,
         }
     }
 

@@ -27,13 +27,18 @@ pub(super) struct FormData {
 }
 
 impl FormData {
-    /// Reads the label reading in `folder` and the protocol texts of `config`.
-    pub(super) fn load(folder: &Path, config: &nervros_core::review::ReviewConfig) -> Self {
+    /// Reads the label reading in `folder`, with the facts of the library model the object matches
+    /// where it gives them, and the protocol texts of `config`.
+    pub(super) fn load(
+        folder: &Path,
+        config: &nervros_core::review::ReviewConfig,
+        matched: Option<&nervros_core::review::models::MatchedFacts>,
+    ) -> Self {
         let texts = Texts::load(config, Lang::De)
             .and_then(|de| Texts::load(config, Lang::En).map(|en| (de, en)))
             .ok();
         Self {
-            label: label_reading(&folder.join("label.json")),
+            label: form::with_model(label_reading(&folder.join("label.json")), matched),
             texts,
         }
     }
@@ -72,6 +77,7 @@ fn written(f: &form::Field, v: &FormView<'_>, texts: &Texts) -> String {
         let note = match l.status.as_str() {
             "confirmed" => String::new(),
             "conflict" => format!(" ({})", texts.conflict),
+            "matched" => format!(" ({})", texts.matched_model),
             _ => format!(" ({})", texts.one_source),
         };
         Some(format!("{}{note}", l.value))
