@@ -189,7 +189,8 @@ impl Texts {
     /// the item's text in this language, else whole by `reasons`; unchanged when nothing matches
     /// (a model's own words stay as it gave them). The item goes first: a reason that starts with
     /// a value (`{}`) would otherwise take the item's English text as that value.
-    fn say(&self, line: &str, items: &[Item], lang: Lang) -> String {
+    #[must_use]
+    pub fn say(&self, line: &str, items: &[Item], lang: Lang) -> String {
         for item in items {
             let rest = [&item.en, &item.id]
                 .into_iter()
@@ -375,7 +376,8 @@ fn class(v: Verdict) -> &'static str {
 }
 
 /// The register's entry for the first readable code: the site's own number and due date.
-fn register_entry<'f>(
+#[must_use]
+pub fn register_entry<'f>(
     index: Option<&ImageIndex>,
     files: &'f ReviewFiles,
 ) -> Option<(String, &'f super::register::Entry)> {
