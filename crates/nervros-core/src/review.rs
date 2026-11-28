@@ -94,6 +94,22 @@ pub struct ReviewConfig {
     /// the protocol only, so a failure changes no verdict. Not run on a replay; none by default.
     #[serde(default)]
     pub after_review: Vec<String>,
+    /// How far off a library model may be and still give its facts to an object's form
+    /// ([`models::pick_scored`]'s error): further off, the form says only what was read.
+    #[serde(default = "default_match_max_error")]
+    pub match_max_error: f64,
+    /// How close to the best model another of the agreed type counts as a candidate too; a fact
+    /// reaches the form only when every candidate gives it alike ([`models::match_facts`]).
+    #[serde(default = "default_match_margin")]
+    pub match_margin: f64,
+}
+
+fn default_match_max_error() -> f64 {
+    0.3
+}
+
+fn default_match_margin() -> f64 {
+    0.05
 }
 
 /// An object of a run's found list.

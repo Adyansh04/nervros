@@ -17,6 +17,7 @@ use serde::Deserialize;
 use super::checklist::Item;
 use super::form::{self, Form, FormResult, LabelValue, RowState};
 use super::index::ImageIndex;
+use super::models;
 use super::rules::{Criterion, State, Verdict};
 use super::store::{Site, VerdictFile, sha256};
 use super::{ReviewConfig, ReviewError, ReviewFiles, read_toml};
@@ -108,6 +109,8 @@ pub struct Texts {
     pub one_source: String,
     /// After values the sources disagree on.
     pub conflict: String,
+    /// After a value only the matched library model gives.
+    pub matched_model: String,
     /// The form's criteria column for this inspection.
     pub this_inspection: String,
     /// The heading of the marks' legend.
@@ -150,6 +153,7 @@ impl Default for Texts {
             not_read: s("not read"),
             one_source: s("one source only"),
             conflict: s("the sources disagree: check by hand"),
+            matched_model: s("from the matched model"),
             this_inspection: s("This inspection"),
             legend: s("Marks"),
             reasons: BTreeMap::new(),
@@ -636,6 +640,7 @@ fn form_value(
         let note = match l.status.as_str() {
             "confirmed" => String::new(),
             "conflict" => format!(" <i>({})</i>", esc(&texts.conflict)),
+            "matched" => format!(" <i>({})</i>", esc(&texts.matched_model)),
             _ => format!(" <i>({})</i>", esc(&texts.one_source)),
         };
         Some(format!("{}{note}", esc(&l.value)))
@@ -685,6 +690,30 @@ fn form_value(
         }),
     };
     value.unwrap_or_else(|| format!("<i>{}</i>", esc(&texts.not_read)))
+}
+
+/// An object's label reading with the facts of the library models it matches, close enough,
+/// where the label did not read them.
+fn object_label(
+    folder: &Path,
+    index: Option<&ImageIndex>,
+    v: &VerdictFile,
+    library: &[models::ModelEntry],
+    config: &ReviewConfig,
+) -> BTreeMap<String, LabelValue> {
+    let matched = index.and_then(|i| i.size).and_then(|size| {
+        models::match_facts(
+            library,
+            size,
+            v.outcome.agreed_type.as_deref(),
+            config.match_max_error,
+            config.match_margin,
+        )
+    });
+    form::with_model(
+        form::label_reading(&folder.with_file_name("label.json")),
+        matched.as_ref(),
+    )
 }
 
 /// The inputs every page of a form sheet reads.
@@ -966,6 +995,11 @@ pub fn export(
 ) -> Result<PathBuf, ReviewError> {
     let texts = Texts::load(config, lang)?;
     let seal = seal(run, config)?;
+    let library = config
+        .models
+        .as_deref()
+        .map(models::load)
+        .unwrap_or_default();
     let out = run.join("review").join(format!("protocol-{}", lang.code()));
     std::fs::create_dir_all(&out).map_err(|source| ReviewError::Read {
         path: out.display().to_string(),
@@ -1020,7 +1054,7 @@ pub fn export(
         };
         let name = format!("{}.html", o.object);
         if let Some(form) = &files.form {
-            let label = form::label_reading(&folder.with_file_name("label.json"));
+            let label = object_label(&folder, index.as_ref(), &v, &library, config);
             let body = form_sheet(
                 form,
                 &v,

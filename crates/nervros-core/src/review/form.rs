@@ -403,6 +403,59 @@ pub struct LabelValue {
     pub evidence: Vec<String>,
 }
 
+/// The label reading with a matched model's facts added (the form's field ids; `length_m` as
+/// `length`, written as the parser writes it): a fact the label did not read comes in `matched`,
+/// its source `model <name>`; one it read alike turns `confirmed`; one it read otherwise turns a
+/// `conflict` holding both values.
+#[must_use]
+pub fn with_model(
+    mut label: BTreeMap<String, LabelValue>,
+    matched: Option<&super::models::MatchedFacts>,
+) -> BTreeMap<String, LabelValue> {
+    let Some(m) = matched else {
+        return label;
+    };
+    for (key, fact) in &m.facts {
+        let (field, value) = match (key.as_str(), fact) {
+            ("length_m", serde_json::Value::Number(n)) => (
+                "length".to_owned(),
+                format!("{:.2} m", n.as_f64().unwrap_or_default()),
+            ),
+            (k, serde_json::Value::String(text)) => (k.to_owned(), text.clone()),
+            (k, serde_json::Value::Number(n)) => (k.to_owned(), n.to_string()),
+            _ => continue,
+        };
+        let source = format!("model {}", m.source);
+        match label.get_mut(&field) {
+            None => {
+                label.insert(
+                    field,
+                    LabelValue {
+                        value,
+                        status: "matched".to_owned(),
+                        sources: vec![source],
+                        evidence: Vec::new(),
+                    },
+                );
+            }
+            Some(read) => {
+                if read.status != "conflict" && read.value.eq_ignore_ascii_case(&value) {
+                    "confirmed".clone_into(&mut read.status);
+                } else if !read
+                    .value
+                    .split(" / ")
+                    .any(|v| v.eq_ignore_ascii_case(&value))
+                {
+                    read.value = format!("{} / {value}", read.value);
+                    "conflict".clone_into(&mut read.status);
+                }
+                read.sources.push(source);
+            }
+        }
+    }
+    label
+}
+
 /// Reads an object's label reading; none when the file is missing or does not parse.
 #[must_use]
 pub fn label_reading(path: &Path) -> BTreeMap<String, LabelValue> {
@@ -415,6 +468,40 @@ pub fn label_reading(path: &Path) -> BTreeMap<String, LabelValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_matched_models_facts_fill_confirm_or_contradict_the_label() {
+        let read = |value: &str| LabelValue {
+            value: value.to_owned(),
+            status: "single".to_owned(),
+            sources: vec!["rapidocr".to_owned()],
+            evidence: Vec::new(),
+        };
+        let label = BTreeMap::from([
+            ("maker".to_owned(), read("Layher")),
+            ("steps".to_owned(), read("6")),
+        ]);
+        let model = super::super::models::MatchedFacts {
+            source: "step_7".to_owned(),
+            facts: serde_json::from_str(
+                r#"{"maker": "Layher", "steps": 7, "material": "aluminium", "length_m": 1.95}"#,
+            )
+            .unwrap(),
+        };
+        let merged = with_model(label.clone(), Some(&model));
+        assert_eq!(merged["maker"].status, "confirmed");
+        assert_eq!(
+            (
+                merged["steps"].value.as_str(),
+                merged["steps"].status.as_str()
+            ),
+            ("6 / 7", "conflict")
+        );
+        assert_eq!(merged["material"].status, "matched");
+        assert_eq!(merged["length"].value, "1.95 m");
+        assert_eq!(merged["material"].sources, ["model step_7"]);
+        assert_eq!(with_model(label.clone(), None), label);
+    }
 
     fn criterion(item: &str, state: State, evidence: &[&str]) -> Criterion {
         Criterion {
