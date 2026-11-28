@@ -119,6 +119,27 @@ pub struct MatchedFacts {
     pub facts: BTreeMap<String, serde_json::Value>,
 }
 
+/// The facts an object's form takes from the library: the whole card of the model the
+/// localizer named by shape when the library has it, else what the size match gives
+/// ([`match_facts`]).
+#[must_use]
+pub fn object_facts(
+    library: &[ModelEntry],
+    named: Option<&str>,
+    size: Option<[f64; 3]>,
+    kind: Option<&str>,
+    max_error: f64,
+    margin: f64,
+) -> Option<MatchedFacts> {
+    named
+        .and_then(|name| library.iter().find(|m| m.name == name))
+        .map(|m| MatchedFacts {
+            source: m.name.clone(),
+            facts: m.facts.clone(),
+        })
+        .or_else(|| size.and_then(|s| match_facts(library, s, kind, max_error, margin)))
+}
+
 /// The facts an object's form may take from the library. None without an agreed type: size
 /// alone confuses ladders of one height. Otherwise the sound models of that type within
 /// `max_error` and within `margin` of the best one are the candidates, and a fact counts only
@@ -291,6 +312,35 @@ mod tests {
             ("six", Some(6))
         );
         assert!(match_facts(&lib, [3.0, 0.5, 3.0], Some("stehleiter"), 0.3, 0.05).is_none());
+    }
+
+    #[test]
+    fn the_model_the_localizer_named_gives_all_its_facts_before_the_size_match() {
+        let mut six = entry("six", "stehleiter", [1.0, 0.6, 1.8], &[]);
+        six.facts = serde_json::from_str(r#"{"steps": 6, "material": "aluminium"}"#).unwrap();
+        let mut seven = entry("seven", "stehleiter", [1.0, 0.6, 1.83], &[]);
+        seven.facts = serde_json::from_str(r#"{"steps": 7, "material": "aluminium"}"#).unwrap();
+        let lib = vec![six, seven];
+        // Named by shape: its card, though the size alone ties it with another.
+        let named =
+            object_facts(&lib, Some("seven"), Some([1.0, 0.6, 1.81]), None, 0.3, 0.05).unwrap();
+        assert_eq!(
+            (named.source.as_str(), named.facts["steps"].as_u64()),
+            ("seven", Some(7))
+        );
+        // A name the library lacks falls back to the size match, which needs a type.
+        assert!(object_facts(&lib, Some("gone"), Some([1.0, 0.6, 1.8]), None, 0.3, 0.05).is_none());
+        let sized = object_facts(
+            &lib,
+            Some("gone"),
+            Some([1.0, 0.6, 1.81]),
+            Some("stehleiter"),
+            0.3,
+            0.05,
+        )
+        .unwrap();
+        assert_eq!(sized.facts.keys().collect::<Vec<_>>(), ["material"]);
+        assert!(object_facts(&lib, None, None, Some("stehleiter"), 0.3, 0.05).is_none());
     }
 
     fn library() -> Vec<ModelEntry> {

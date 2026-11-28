@@ -692,8 +692,8 @@ fn form_value(
     value.unwrap_or_else(|| format!("<i>{}</i>", esc(&texts.not_read)))
 }
 
-/// An object's label reading with the facts of the library models it matches, close enough,
-/// where the label did not read them.
+/// An object's label reading with the facts of the library model the localizer named, or of the
+/// models it matches by size close enough, where the label did not read them.
 fn object_label(
     folder: &Path,
     index: Option<&ImageIndex>,
@@ -701,15 +701,16 @@ fn object_label(
     library: &[models::ModelEntry],
     config: &ReviewConfig,
 ) -> BTreeMap<String, LabelValue> {
-    let matched = index.and_then(|i| i.size).and_then(|size| {
-        models::match_facts(
-            library,
-            size,
-            v.outcome.agreed_type.as_deref(),
-            config.match_max_error,
-            config.match_margin,
-        )
-    });
+    let matched = models::object_facts(
+        library,
+        index
+            .and_then(|i| i.matched_model.as_ref())
+            .map(|m| m.name.as_str()),
+        index.and_then(|i| i.size),
+        v.outcome.agreed_type.as_deref(),
+        config.match_max_error,
+        config.match_margin,
+    );
     form::with_model(
         form::label_reading(&folder.with_file_name("label.json")),
         matched.as_ref(),

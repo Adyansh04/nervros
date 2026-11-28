@@ -405,18 +405,21 @@ impl ReviewView {
             serde_json::from_str(&text).ok()
         });
         let index = ImageIndex::load(&self.config.index_path(run, object)).ok();
-        // The library model it matches, close enough, adds what its label did not read.
-        let matched = index.as_ref().and_then(|i| i.size).and_then(|size| {
-            nervros_core::review::models::match_facts(
-                &self.library,
-                size,
-                verdict
-                    .as_ref()
-                    .and_then(|v| v.outcome.agreed_type.as_deref()),
-                self.config.match_max_error,
-                self.config.match_margin,
-            )
-        });
+        // The library model the localizer named, or the ones it matches by size, add what its
+        // label did not read.
+        let matched = nervros_core::review::models::object_facts(
+            &self.library,
+            index
+                .as_ref()
+                .and_then(|i| i.matched_model.as_ref())
+                .map(|m| m.name.as_str()),
+            index.as_ref().and_then(|i| i.size),
+            verdict
+                .as_ref()
+                .and_then(|v| v.outcome.agreed_type.as_deref()),
+            self.config.match_max_error,
+            self.config.match_margin,
+        );
         let form = form::FormData::load(
             self.config.index_path(run, object).parent().unwrap_or(run),
             &self.config,

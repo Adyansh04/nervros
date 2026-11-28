@@ -847,7 +847,14 @@ impl Reviewer<'_> {
             .as_deref()
             .map(models::load)
             .unwrap_or_default();
-        let Some(model) = models::pick(&library, size, interim.agreed_type.as_deref()) else {
+        // The model the localizer named by shape, else the closest by size.
+        let named = index
+            .matched_model
+            .as_ref()
+            .and_then(|m| library.iter().find(|e| e.name == m.name));
+        let Some(model) =
+            named.or_else(|| models::pick(&library, size, interim.agreed_type.as_deref()))
+        else {
             return;
         };
         let placement = models::placement(model, [pose[0], pose[1], pose[2]], pose[3], size);
@@ -1463,6 +1470,7 @@ mod tests {
             size: None,
             flags: Vec::new(),
             model: None,
+            matched_model: None,
             frames,
             codes: Vec::new(),
             gaps: Vec::new(),
