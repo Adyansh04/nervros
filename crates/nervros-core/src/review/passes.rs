@@ -226,6 +226,41 @@ pub struct Reviewer<'a> {
     pub decider: Option<&'a dyn Decider>,
 }
 
+/// Runs the profile's `after_review` command for an object whose verdict is written: `{run}`
+/// and `{object}` in its words stand for the run folder and the object's id, and its output goes
+/// to the object's `after.log` in `dir`. A command that fails or cannot start is logged there,
+/// never raised: it informs the protocol only.
+async fn after_review(command: &[String], dir: &Path, object: &str) {
+    let Some((program, args)) = command.split_first() else {
+        return;
+    };
+    let run = dir
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(dir)
+        .display()
+        .to_string();
+    let fill = |word: &String| word.replace("{run}", &run).replace("{object}", object);
+    let (program, args): (String, Vec<String>) = (fill(program), args.iter().map(fill).collect());
+    let done = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(program).args(args).output()
+    })
+    .await;
+    let log = match done {
+        Ok(Ok(out)) => format!(
+            "{}\n{}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Ok(Err(e)) => format!("not started: {e}\n"),
+        Err(e) => format!("not finished: {e}\n"),
+    };
+    if let Err(e) = std::fs::write(dir.join("after.log"), log) {
+        tracing::warn!(error = %e, "after-review log not written");
+    }
+}
+
 /// A call's images: the frames' crops, then any closer views, each with the frame it came from.
 struct Sent<'f> {
     shots: Vec<Shot>,
@@ -369,6 +404,9 @@ impl Reviewer<'_> {
             texts: st.texts.clone(),
         };
         st.dir.verdict(&verdict)?;
+        if !self.replay {
+            after_review(&self.config.after_review, st.dir.path(), object).await;
+        }
         emit(
             &st,
             on_event,
@@ -1592,6 +1630,10 @@ mod tests {
             ..reviewer
         };
         let again = replay.review_object(&run, "L1", &|_| {}).await.unwrap();
+        assert!(
+            !run.join("after.txt").exists(),
+            "a replay runs no after-review command"
+        );
         assert_eq!(again.outcome.criteria, verdict.outcome.criteria);
         std::fs::remove_dir_all(run).unwrap();
     }
@@ -1680,7 +1722,10 @@ mod tests {
     #[tokio::test]
     async fn a_sound_object_is_screened_confirmed_and_held_back_only_by_its_label() {
         let run = std::env::temp_dir().join(format!("review-passes-{}", std::process::id()));
-        let (config, rules, prompts) = fixture(&run);
+        let (mut config, rules, prompts) = fixture(&run);
+        config.after_review = ["sh", "-c", "echo {object} > {run}/after.txt"]
+            .map(str::to_owned)
+            .to_vec();
         let checklist = small();
         let reviewer = Reviewer {
             config: &config,
@@ -1700,6 +1745,14 @@ mod tests {
             .review_object(&run, "L1", &|_| *seen.lock().unwrap() += 1)
             .await
             .unwrap();
+        // The after-review command ran once the verdict was written, its words filled in.
+        assert_eq!(
+            std::fs::read_to_string(run.join("after.txt")).unwrap(),
+            "L1\n"
+        );
+        let log = std::fs::read_to_string(run.join("review/L1/after.log")).unwrap();
+        assert!(log.starts_with("exit status: 0"), "{log}");
+        std::fs::remove_file(run.join("after.txt")).unwrap();
         let o = &verdict.outcome;
         assert_eq!(o.agreed_type.as_deref(), Some("step"));
         assert!(
@@ -1727,6 +1780,10 @@ mod tests {
             ..reviewer
         };
         let again = replay.review_object(&run, "L1", &|_| {}).await.unwrap();
+        assert!(
+            !run.join("after.txt").exists(),
+            "a replay runs no after-review command"
+        );
         assert_eq!(again.outcome.criteria, verdict.outcome.criteria);
         assert_eq!(again.outcome.verdict, verdict.outcome.verdict);
         assert_eq!(again.calls, verdict.calls);
