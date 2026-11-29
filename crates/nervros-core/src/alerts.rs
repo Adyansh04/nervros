@@ -1,6 +1,6 @@
 //! Alerts on topics (`[[alert]]`): conditions on each element of a list in a topic's messages,
 //! raised once per element's key as an [`Event::Alert`] with a note for the model, and drawn as a
-//! pin on a marker topic. An alert says something the operator should know now, such as a ladder
+//! pin on a marker topic. An alert says something the operator should know now, such as a cart
 //! lying on the floor; it decides nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +23,7 @@ const POLL: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlertConfig {
-    /// Its name, as the window shows it ("fallen ladder").
+    /// Its name, as the window shows it ("fallen cart").
     pub name: String,
     /// The topic.
     pub topic: String,
@@ -38,7 +38,7 @@ pub struct AlertConfig {
     /// What an element must meet, every condition; none raises every element once.
     #[serde(default)]
     pub when: Vec<Condition>,
-    /// The words, `{field}` standing for an element's field ("Ladder {id} is lying").
+    /// The words, `{field}` standing for an element's field ("Cart {id} is lying").
     pub text: String,
     /// The element's field holding a position with `x`, `y` and `z`; none draws no pin.
     pub position: Option<String>,
@@ -368,13 +368,13 @@ mod tests {
     fn fallen() -> AlertConfig {
         toml::from_str(
             r#"
-            name = "fallen ladder"
-            topic = "/ladders"
-            type = "sighthound_msgs/msg/LadderArray"
-            each = "ladders"
+            name = "fallen cart"
+            topic = "/carts"
+            type = "my_msgs/msg/CartArray"
+            each = "carts"
             key = "id"
             when = [{ field = "stance", equals = 2 }, { field = "stance_confidence", at_least = 0.6 }]
-            text = "Ladder {id} is lying on the floor"
+            text = "Cart {id} is lying on the floor"
             position = "pose.position"
             severity = "error"
             markers = "/nervros/alerts"
@@ -383,7 +383,7 @@ mod tests {
         .unwrap()
     }
 
-    fn ladders(stances: &[(&str, u8, f64)]) -> Value {
+    fn carts(stances: &[(&str, u8, f64)]) -> Value {
         let list: Vec<Value> = stances
             .iter()
             .map(|(id, stance, confidence)| {
@@ -391,7 +391,7 @@ mod tests {
                         "pose": { "position": { "x": 6.2, "y": 5.6, "z": 0.05 } } })
             })
             .collect();
-        json!({ "header": { "frame_id": "map" }, "ladders": list })
+        json!({ "header": { "frame_id": "map" }, "carts": list })
     }
 
     #[test]
@@ -400,18 +400,18 @@ mod tests {
         let mut raised = BTreeSet::new();
         let first = check(
             &config,
-            &ladders(&[("L1", 1, 0.9), ("L7", 2, 0.8), ("L9", 2, 0.5)]),
+            &carts(&[("L1", 1, 0.9), ("L7", 2, 0.8), ("L9", 2, 0.5)]),
             &mut raised,
         );
         assert_eq!(first.len(), 1, "{first:?}");
         assert_eq!(first[0].key, "L7");
-        assert_eq!(first[0].text, "Ladder L7 is lying on the floor");
+        assert_eq!(first[0].text, "Cart L7 is lying on the floor");
         assert_eq!(first[0].position, Some([6.2, 5.6, 0.05]));
         assert_eq!(first[0].frame, "map");
-        assert!(check(&config, &ladders(&[("L7", 2, 0.9)]), &mut raised).is_empty());
+        assert!(check(&config, &carts(&[("L7", 2, 0.9)]), &mut raised).is_empty());
         let later = check(
             &config,
-            &ladders(&[("L7", 2, 0.9), ("L9", 2, 0.7)]),
+            &carts(&[("L7", 2, 0.9), ("L9", 2, 0.7)]),
             &mut raised,
         );
         assert_eq!(
@@ -424,14 +424,7 @@ mod tests {
     fn a_missing_field_or_list_raises_nothing() {
         let config = fallen();
         let mut raised = BTreeSet::new();
-        assert!(
-            check(
-                &config,
-                &json!({ "ladders": [{ "id": "L2" }] }),
-                &mut raised
-            )
-            .is_empty()
-        );
+        assert!(check(&config, &json!({ "carts": [{ "id": "L2" }] }), &mut raised).is_empty());
         assert!(check(&config, &json!({}), &mut raised).is_empty());
         assert!(raised.is_empty());
     }
@@ -466,7 +459,7 @@ mod tests {
     fn pins_clear_first_and_skip_alerts_without_a_position() {
         let config = fallen();
         let mut raised = BTreeSet::new();
-        let mut alerts = check(&config, &ladders(&[("L7", 2, 0.8)]), &mut raised);
+        let mut alerts = check(&config, &carts(&[("L7", 2, 0.8)]), &mut raised);
         alerts.push(Alert {
             position: None,
             ..alerts[0].clone()
@@ -477,6 +470,6 @@ mod tests {
         assert_eq!(list[0]["action"], 3);
         assert_eq!(list[1]["ns"], "alert");
         assert_eq!(list[1]["pose"]["position"]["z"], json!(0.65));
-        assert_eq!(list[2]["text"], "Ladder L7 is lying on the floor");
+        assert_eq!(list[2]["text"], "Cart L7 is lying on the floor");
     }
 }

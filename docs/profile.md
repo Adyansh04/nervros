@@ -682,11 +682,31 @@ rules = "review/rules.toml"              # votes, confidence, flags, limits per 
 prompts = "review/prompts"               # system.md and task.md
 register = "review/register.toml"        # optional: label codes to records and due dates
 protocol = "review/protocol.toml"        # optional: the exported sheet's texts, de and en
+form = "review/form.toml"                # optional: the printed form the sheets fill
+found = "found.json"                     # optional: the objects a run found, relative to it
+models = "review/models"                 # optional: object models, one <name>.json each
+part_crops = false                       # ask each item again on crops of its model's parts
+objects = { topic = "/objects", type = "my_msgs/msg/ObjectArray", list = "objects", id = "id" }
+operator = "Sam"                         # optional: the name on decisions; asked once if unset
+decider = "decider"                      # optional: a model id that gives each item a probability
+decider_resolution = "high"              # the photos' detail: low, medium, high or ultra_high
+match_max_error = 0.3                    # how far off a model may be and still give its facts
+match_margin = 0.05                      # how close another model counts as a candidate too
 markers = "/inspection/markers"          # optional: verdict pins, a latched MarkerArray
 verdicts = "/inspection/verdicts"        # optional: the run's verdicts as JSON, latched
 after_review = ["read-tags", "{run}", "--object", "{object}"]  # optional: run after each verdict
 ```
 
+- `form` is the printed form each sheet and object page fills; without it a sheet lists the
+  checklist's own items. `found` names the file of a run that lists the objects it found: one
+  without an image index gets a NEEDS_REVIEW row, not inspected. `objects` is the topic that
+  lists them, for the found count and the pins before a review exists. `models` is a folder of
+  object models, one `<name>.json` manifest each; `part_crops` asks each item once more on crops
+  of its own parts, from the closest model placed at the fitted pose.
+- `decider` is a model on Gemini's Decisions API that answers each item as a probability beside
+  the screening, at `decider_resolution`; without it there is none. A model's facts reach the
+  form only when its fit error is at most `match_max_error`, and only when every model within
+  `match_margin` of the best gives them alike.
 - The image index is written by whatever saved the images: per frame its camera, pose, the side
   it shows, the object's box in pixels and the share of each height band in view.
 - Each call is one request with labelled crops, its reply bound to a JSON schema; `review` and
@@ -710,10 +730,10 @@ after_review = ["read-tags", "{run}", "--object", "{object}"]  # optional: run a
   de]` writes the protocol (`<run>/review/protocol-<lang>/`, a printable sheet per object) and
   seals the evidence in `review/evidence.sha256`; `--verify` names any file changed since.
 - `after_review` runs a command once an object's verdict is written, `{run}` and `{object}` in
-  its words filled in: a label reader, say, writing what the object's page and the protocol show.
+  its words filled in: a report writer, say, adding to what the object's page and the protocol show.
   Its output goes to `<run>/review/<object>/after.log`; it changes no verdict, and a replay does
   not run it.
-- `auto = { skill = "InspectLadder", arg = "ladder" }` starts an object's review by itself when a
+- `auto = { skill = "Inspect", arg = "object" }` starts an object's review by itself when a
   mission step of that skill ends (success or failure) on the object its `arg` names: one at a
   time, queued behind a review that runs, and not again for evidence already reviewed. Without
   it, a review runs only when the agent calls `review_object` or a plan has a `ReviewObject` step.
@@ -721,19 +741,19 @@ after_review = ["read-tags", "{run}", "--object", "{object}"]  # optional: run a
 
 ### `[[alert]]`
 
-Something on a topic the operator must hear about at once, such as a fallen ladder. Each entry
+Something on a topic the operator must hear about at once, such as a fallen cart. Each entry
 reads one topic and checks every element of a list in its messages; the first time an element
 meets every condition, its alert is raised.
 
 ```toml
 [[alert]]
-name = "fallen ladder"                   # the card's title
-topic = "/ladders"
-type = "sighthound_msgs/msg/LadderArray"
-each = "ladders"                         # the list (dotted path); empty for the whole message
+name = "fallen cart"                     # the card's title
+topic = "/carts"
+type = "my_msgs/msg/CartArray"
+each = "carts"                         # the list (dotted path); empty for the whole message
 key = "id"                               # the element's field that names it
 when = [{ field = "stance", equals = 2 }, { field = "stance_confidence", at_least = 0.6 }]
-text = "Ladder {id} is lying on the floor"   # {field} stands for an element's field
+text = "Cart {id} is lying on the floor"   # {field} stands for an element's field
 position = "pose.position"               # optional: where to pin it (x, y, z)
 severity = "error"                       # info, warning (the default) or error
 markers = "/nervros/alerts"              # optional: the pins, a latched MarkerArray

@@ -171,7 +171,8 @@ cargo run -p nervros-gui -- --profile profiles/example/nervros.toml
 
 The first build compiles the Rerun viewer, which takes about twenty minutes and 30-odd GB of
 `target/`. When an interface changes, `build-overlay.sh` also cleans r2r, so the next build
-regenerates its message types: cargo alone keeps the old ones, which read new messages wrongly. The example profile is a template for your own robot. To run everything in the videos on
+regenerates its message types: cargo alone keeps the old ones, which read new messages wrongly.
+The example profile is a template for your own robot. To run everything in the videos on
 the simulated G1, follow grove-g1's
 [NervROS guide](https://github.com/Adyansh04/grove-g1/blob/main/docs/guides/nervros.md)
 (`./scripts/demos/nervros.sh app`).
@@ -193,6 +194,14 @@ cargo run -p nervros-cli -- --profile profiles/example/nervros.toml whoami
 
 The core needs neither ROS nor the viewer: `cargo build` builds it, and
 `cargo test -p nervros-core --test scenarios` runs the scripted scenarios.
+
+## Used by
+
+NervROS runs on the Unitree G1 humanoid of [grove-g1](https://github.com/Adyansh04/grove-g1) and on
+the Unitree B2 quadruped of [SightHound](https://github.com/Adyansh04/SightHound), which inspects
+ladders on construction sites and won the CTRL Construction Robotics Hackathon 2026. Each robot
+integrates NervROS with files in its own repository (profile, models, persona); nothing
+robot-specific lives in NervROS.
 
 ## Documentation
 
