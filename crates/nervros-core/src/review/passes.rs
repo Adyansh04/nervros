@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use image::codecs::jpeg::JpegEncoder;
@@ -40,6 +40,12 @@ pub trait Asker: Send + Sync {
 
     /// What an answer cost, US dollars.
     fn usd(&self, answer: &Answer) -> f64;
+
+    /// The models `role` asks that have no price and are not local: a dollar limit cannot count
+    /// their calls.
+    fn unpriced(&self, _role: Role) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[async_trait]
@@ -74,6 +80,10 @@ impl Asker for Llm {
             .model(&a.model)
             .and_then(|m| m.price.as_ref())
             .map_or(0.0, |p| p.cost(tokens))
+    }
+
+    fn unpriced(&self, role: Role) -> Vec<String> {
+        Llm::unpriced(self, role)
     }
 }
 
@@ -114,6 +124,12 @@ pub trait Decider: Send + Sync {
         images: Vec<Shot>,
         questions: &[Question],
     ) -> Result<Decided, String>;
+
+    /// The model's id when it has no price and is not local: a dollar limit cannot count its
+    /// calls.
+    fn unpriced(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A decision model on Gemini's Decisions API, through the model client and its quotas.
@@ -181,6 +197,11 @@ impl Decider for GeminiDecider<'_> {
             tokens,
         })
     }
+
+    fn unpriced(&self) -> Option<String> {
+        let model = self.llm.router().config().model(&self.model)?;
+        (model.price.is_none() && !model.privacy.local).then(|| model.id.clone())
+    }
 }
 
 /// Each answer's probability of yes from a decision model's answer, by question key.
@@ -228,9 +249,9 @@ pub struct Reviewer<'a> {
 
 /// Runs the profile's `after_review` command for an object whose verdict is written: `{run}`
 /// and `{object}` in its words stand for the run folder and the object's id, and its output goes
-/// to the object's `after.log` in `dir`. A command that fails or cannot start is logged there,
-/// never raised: it informs the protocol only.
-async fn after_review(command: &[String], dir: &Path, object: &str) {
+/// to the object's `after.log` in `dir`. A command that fails, cannot start or outlasts `limit`
+/// (and is then killed) is logged there, never raised: it informs the protocol only.
+async fn after_review(command: &[String], dir: &Path, object: &str, limit: Duration) {
     let Some((program, args)) = command.split_first() else {
         return;
     };
@@ -241,10 +262,13 @@ async fn after_review(command: &[String], dir: &Path, object: &str) {
         .display()
         .to_string();
     let fill = |word: &String| word.replace("{run}", &run).replace("{object}", object);
-    let (program, args): (String, Vec<String>) = (fill(program), args.iter().map(fill).collect());
-    let done = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(program).args(args).output()
-    })
+    let done = tokio::time::timeout(
+        limit,
+        tokio::process::Command::new(fill(program))
+            .args(args.iter().map(fill))
+            .kill_on_drop(true)
+            .output(),
+    )
     .await;
     let log = match done {
         Ok(Ok(out)) => format!(
@@ -254,9 +278,9 @@ async fn after_review(command: &[String], dir: &Path, object: &str) {
             String::from_utf8_lossy(&out.stderr)
         ),
         Ok(Err(e)) => format!("not started: {e}\n"),
-        Err(e) => format!("not finished: {e}\n"),
+        Err(_) => format!("killed: no end within {} s\n", limit.as_secs()),
     };
-    if let Err(e) = std::fs::write(dir.join("after.log"), log) {
+    if let Err(e) = tokio::fs::write(dir.join("after.log"), log).await {
         tracing::warn!(error = %e, "after-review log not written");
     }
 }
@@ -276,6 +300,9 @@ struct State {
     object: String,
     n: usize,
     usd: f64,
+    /// What the last answered call cost, which a call cut short by its timeout is charged:
+    /// its own cost is not known.
+    last_usd: f64,
     zooms: u32,
     started: Instant,
     /// The logged calls' own time, which a replay reports as the review's.
@@ -322,6 +349,7 @@ impl Reviewer<'_> {
             object: object.to_owned(),
             n: 0,
             usd: 0.0,
+            last_usd: 0.0,
             zooms: 0,
             started: Instant::now(),
             replayed: std::time::Duration::ZERO,
@@ -339,6 +367,7 @@ impl Reviewer<'_> {
                 run: run.to_path_buf(),
             },
         );
+        self.warn_unpriced();
 
         let usable = select::usable(&index, self.rules);
         let (a, b) = select::split(&usable);
@@ -404,9 +433,6 @@ impl Reviewer<'_> {
             texts: st.texts.clone(),
         };
         st.dir.verdict(&verdict)?;
-        if !self.replay {
-            after_review(&self.config.after_review, st.dir.path(), object).await;
-        }
         emit(
             &st,
             on_event,
@@ -425,7 +451,33 @@ impl Reviewer<'_> {
                 seconds,
             },
         );
+        // After the events: the operator sees the verdict while a slow command still runs.
+        if !self.replay {
+            // A label reader asks a model: it is bounded as a model call is.
+            let limit = Duration::from_secs(self.rules.call_timeout_s);
+            after_review(&self.config.after_review, st.dir.path(), object, limit).await;
+        }
         Ok(verdict)
+    }
+
+    /// Warns of each model whose calls the dollar limit cannot count.
+    fn warn_unpriced(&self) {
+        if self.replay || !self.rules.max_usd_per_object.is_finite() {
+            return;
+        }
+        let mut models: Vec<String> = [Role::Review, Role::ReviewConfirm]
+            .into_iter()
+            .flat_map(|role| self.asker.unpriced(role))
+            .chain(self.decider.and_then(Decider::unpriced))
+            .collect();
+        models.sort();
+        models.dedup();
+        if !models.is_empty() {
+            tracing::warn!(
+                ?models,
+                "models without a price: max_usd_per_object does not count their calls"
+            );
+        }
     }
 
     /// The decision model's P(defect) for each item of a band in one image set: a defect
@@ -447,23 +499,41 @@ impl Reviewer<'_> {
         let (Some(decider), Some(rule)) = (self.decider, self.rules.decide) else {
             return;
         };
-        if !self.within_limits(st) {
+        // The question is the defect's look: an item without one has none to ask, and the
+        // requirement's own words would ask it the wrong way round.
+        let items: Vec<&Item> = items
+            .iter()
+            .copied()
+            .filter(|i| !i.defect_looks_like.is_empty())
+            .collect();
+        if items.is_empty() || !self.within_limits(st) {
             return;
         }
         st.n += 1;
         let n = st.n;
-        let Ok(batch) = images(st, n, chosen, &[]) else {
-            return;
+        let batch = match images(st, n, chosen, &[]).await {
+            Ok(batch) => batch,
+            Err(e) => {
+                let step = ReviewEvent::Step {
+                    object: st.object.clone(),
+                    n,
+                    pass: Pass::Decide,
+                    band: Some(band.name().to_owned()),
+                    set,
+                    model: None,
+                    images: Vec::new(),
+                    state: StepState::Failed,
+                    lines: vec![e],
+                };
+                emit(st, on_event, &step);
+                return;
+            }
         };
         let noun = &self.config.noun;
         let questions: Vec<Question> = items
             .iter()
             .map(|i| {
-                let defect_text = if i.defect_looks_like.is_empty() {
-                    i.en.clone()
-                } else {
-                    i.defect_looks_like.join("; ")
-                };
+                let defect_text = i.defect_looks_like.join("; ");
                 let sound_text = if i.ok_looks_like.is_empty() {
                     "the part is present and sound".to_owned()
                 } else {
@@ -523,7 +593,7 @@ impl Reviewer<'_> {
                 .decide(&intro, batch.shots.clone(), &questions)
                 .await
         };
-        let p = answered
+        let mut p = answered
             .as_ref()
             .map_err(Clone::clone)
             .and_then(|d| probabilities(&d.raw));
@@ -531,6 +601,7 @@ impl Reviewer<'_> {
             let got = answered.as_ref().ok();
             if let Some(d) = got {
                 st.usd += d.usd;
+                st.last_usd = d.usd;
             }
             let log = CallLog {
                 n,
@@ -556,8 +627,10 @@ impl Reviewer<'_> {
                 usd: got.map_or(0.0, |d| d.usd),
                 ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             };
+            // A vote no replay could repeat does not count.
             if let Err(e) = st.dir.call(&log) {
                 tracing::warn!(error = %e, "review call log not written");
+                p = Err(format!("the call log was not written: {e}"));
             }
         }
         let model = answered.map(|d| d.model).unwrap_or_default();
@@ -981,7 +1054,7 @@ impl Reviewer<'_> {
         }
         st.n += 1;
         let n = st.n;
-        let batch = match images(st, n, chosen, closer) {
+        let batch = match images(st, n, chosen, closer).await {
             Ok(batch) => batch,
             Err(e) => {
                 unanswered(st, &ids, (pass, set, band), &e);
@@ -1080,6 +1153,14 @@ impl Reviewer<'_> {
         } else {
             let mut result = Err("not asked".to_owned());
             for attempt in 0..2 {
+                // The second asking is a call like the first: counted, and held to the limits.
+                if attempt == 1 {
+                    if !self.within_limits(st) {
+                        st.complete = false;
+                        break;
+                    }
+                    st.n += 1;
+                }
                 let text = if attempt == 0 {
                     prompt.clone()
                 } else {
@@ -1090,19 +1171,25 @@ impl Reviewer<'_> {
                 };
                 let shots = batch.shots.clone();
                 // A hung call must not outlast its own limit, nor with it the object's.
-                let asked = tokio::time::timeout(
+                let timed = tokio::time::timeout(
                     std::time::Duration::from_secs(self.rules.call_timeout_s),
                     self.asker
                         .ask(role, &preamble, &text, shots, &ask::schema()),
                 )
-                .await
-                .unwrap_or_else(|_| {
+                .await;
+                let asked = if let Ok(asked) = timed {
+                    asked
+                } else {
+                    // The request was made and may be billed; what it cost is not known.
+                    st.usd += st.last_usd;
+                    log.usd += st.last_usd;
                     Err(format!("no answer within {} s", self.rules.call_timeout_s))
-                });
+                };
                 match asked {
                     Ok(answer) => {
                         let usd = self.asker.usd(&answer);
                         st.usd += usd;
+                        st.last_usd = usd;
                         log.usd += usd;
                         log.model.clone_from(&answer.model);
                         log.input_tokens += answer.input_tokens;
@@ -1133,7 +1220,7 @@ impl Reviewer<'_> {
         };
         log.ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let model = log.model.clone();
-        let parsed = match outcome {
+        let mut parsed = match outcome {
             Ok(reply) => {
                 log.reply = Some(reply.clone());
                 Some(reply)
@@ -1144,11 +1231,17 @@ impl Reviewer<'_> {
                 None
             }
         };
-        // A replay leaves the original logs as they are.
+        // A replay leaves the original logs as they are. An answer whose log is not written
+        // could not be replayed: it does not count.
         if !self.replay
             && let Err(e) = st.dir.call(&log)
         {
             tracing::warn!(error = %e, "review call log not written");
+            if parsed.take().is_some() {
+                let why = format!("the call log was not written: {e}");
+                unanswered(st, &ids, (pass, set, band), &why);
+                log.error = Some(why);
+            }
         }
         let lines = match &parsed {
             Some(reply) => reply
@@ -1308,8 +1401,9 @@ fn unanswered(
     }
 }
 
-/// Cuts and saves the crops of a call: each frame's object box, then the closer views.
-fn images<'f>(
+/// Cuts and saves the crops of a call: each frame's object box, then the closer views. The
+/// decoding and the files go through the blocking pool.
+async fn images<'f>(
     st: &State,
     n: usize,
     chosen: &[&'f Frame],
@@ -1333,16 +1427,11 @@ fn images<'f>(
         .chain(closer.iter().cloned());
     for (k, (frame, rect, what)) in all.enumerate() {
         let letter = char::from(b'A' + u8::try_from(k % 26).unwrap_or(0)).to_string();
-        let source = st.folder.join(&frame.file);
-        let full = image::open(&source)
-            .map_err(|e| format!("{}: {e}", source.display()))?
-            .to_rgb8();
-        let crop = image::imageops::crop_imm(&full, rect.0, rect.1, rect.2, rect.3).to_image();
-        let mut bytes = Vec::new();
-        JpegEncoder::new_with_quality(&mut bytes, 90)
-            .encode_image(&crop)
-            .map_err(|e| e.to_string())?;
-        let file = st.dir.crop(n, &letter, &bytes).map_err(|e| e.to_string())?;
+        let (source, dir, name) = (st.folder.join(&frame.file), st.dir.clone(), letter.clone());
+        let (bytes, file) =
+            tokio::task::spawn_blocking(move || crop(&dir, n, &name, &source, rect))
+                .await
+                .map_err(|e| e.to_string())??;
         let label = format!("Image {letter}: {what}");
         batch.shots.push(Shot {
             label: label.clone(),
@@ -1362,6 +1451,26 @@ fn images<'f>(
         batch.rects.push(rect);
     }
     Ok(batch)
+}
+
+/// One crop of the frame at `source`, as JPEG bytes and the file it is saved to in `dir`.
+fn crop(
+    dir: &ObjectDir,
+    n: usize,
+    letter: &str,
+    source: &Path,
+    rect: Rect,
+) -> Result<(Vec<u8>, String), String> {
+    let full = image::open(source)
+        .map_err(|e| format!("{}: {e}", source.display()))?
+        .to_rgb8();
+    let crop = image::imageops::crop_imm(&full, rect.0, rect.1, rect.2, rect.3).to_image();
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, 90)
+        .encode_image(&crop)
+        .map_err(|e| e.to_string())?;
+    let file = dir.crop(n, letter, &bytes).map_err(|e| e.to_string())?;
+    Ok((bytes, file))
 }
 
 /// A part crop's margin round the projected part, a share of its size on every side: the fitted
@@ -1605,7 +1714,8 @@ mod tests {
     async fn a_decision_models_defects_count_as_votes_and_replay() {
         let run = std::env::temp_dir().join(format!("review-decide-{}", std::process::id()));
         let (config, rules, prompts) = fixture(&run);
-        let checklist = small();
+        let mut checklist = small();
+        checklist.items[0].defect_looks_like = vec!["a foot without its cap".to_owned()];
         let on = RulesConfig {
             decide: Some(rules::DecideRule {
                 defect_p: 0.8,
@@ -1649,6 +1759,252 @@ mod tests {
             "a replay runs no after-review command"
         );
         assert_eq!(again.outcome.criteria, verdict.outcome.criteria);
+        std::fs::remove_dir_all(run).unwrap();
+    }
+
+    /// Notes the ids of every question it is asked, and says all of them are sound.
+    struct Records(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl Decider for Records {
+        async fn decide(
+            &self,
+            _: &str,
+            _: Vec<Shot>,
+            questions: &[Question],
+        ) -> Result<Decided, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend(questions.iter().map(|q| q.id.clone()));
+            Decides(true).decide("", Vec::new(), questions).await
+        }
+    }
+
+    /// The review with `asker`, no register and no decider, over `fixture`'s run.
+    fn reviewer<'a>(
+        parts: (
+            &'a ReviewConfig,
+            &'a Checklist,
+            &'a RulesConfig,
+            &'a Prompts,
+        ),
+        asker: &'a dyn Asker,
+    ) -> Reviewer<'a> {
+        Reviewer {
+            config: parts.0,
+            checklist: parts.1,
+            rules: parts.2,
+            prompts: parts.3,
+            register: None,
+            asker,
+            today: "2026-11-18".to_owned(),
+            replay: false,
+            hashes: Vec::new(),
+            stop: None,
+            decider: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_item_without_a_defect_look_is_not_put_to_the_decision_model() {
+        let run = std::env::temp_dir().join(format!("review-nolook-{}", std::process::id()));
+        let (config, rules, prompts) = fixture(&run);
+        let mut checklist = small();
+        checklist.items[0].defect_looks_like = vec!["a foot without its cap".to_owned()];
+        let on = RulesConfig {
+            decide: Some(rules::DecideRule {
+                defect_p: 0.8,
+                ok_p: 0.1,
+            }),
+            ..rules
+        };
+        let records = Records(std::sync::Mutex::new(Vec::new()));
+        let mut review = reviewer((&config, &checklist, &on, &prompts), &Fake);
+        review.decider = Some(&records);
+        review.review_object(&run, "L1", &|_| {}).await.unwrap();
+        let asked = records.0.lock().unwrap().clone();
+        assert!(
+            !asked.is_empty() && asked.iter().all(|id| id == "feet"),
+            "{asked:?}"
+        );
+        std::fs::remove_dir_all(run).unwrap();
+    }
+
+    /// Counts its asks; every answer fails the review's checks.
+    struct Garbage(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl Asker for Garbage {
+        async fn ask(
+            &self,
+            _: Role,
+            _: &str,
+            _: &str,
+            _: Vec<Shot>,
+            _: &schemars::Schema,
+        ) -> Result<Answer, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Answer {
+                text: "no JSON".to_owned(),
+                model: "fake".to_owned(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+            })
+        }
+
+        fn usd(&self, _: &Answer) -> f64 {
+            0.0
+        }
+    }
+
+    #[tokio::test]
+    async fn the_second_asking_of_a_call_is_counted_and_held_to_the_limit() {
+        let run = std::env::temp_dir().join(format!("review-retry-{}", std::process::id()));
+        let (config, rules, prompts) = fixture(&run);
+        let checklist = small();
+        let garbage = Garbage(std::sync::atomic::AtomicUsize::new(0));
+        let verdict = reviewer((&config, &checklist, &rules, &prompts), &garbage)
+            .review_object(&run, "L1", &|_| {})
+            .await
+            .unwrap();
+        let asked = garbage.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(asked, verdict.calls, "every asking is a call");
+        assert!(
+            asked <= 20,
+            "{asked} asks against max_calls_per_object = 20"
+        );
+        std::fs::remove_dir_all(run).unwrap();
+    }
+
+    /// Answers the first call as [`Fake`] at 0.1 dollars and never the next.
+    struct HangsAfterOne(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl Asker for HangsAfterOne {
+        async fn ask(
+            &self,
+            role: Role,
+            preamble: &str,
+            prompt: &str,
+            shots: Vec<Shot>,
+            schema: &schemars::Schema,
+        ) -> Result<Answer, String> {
+            if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Fake.ask(role, preamble, prompt, shots, schema).await;
+            }
+            std::future::pending().await
+        }
+
+        fn usd(&self, _: &Answer) -> f64 {
+            0.1
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_times_out_is_charged_to_the_dollar_limit() {
+        let run = std::env::temp_dir().join(format!("review-hang-{}", std::process::id()));
+        let (config, mut rules, prompts) = fixture(&run);
+        rules.call_timeout_s = 1;
+        let checklist = small();
+        let hangs = HangsAfterOne(std::sync::atomic::AtomicBool::new(true));
+        let verdict = reviewer((&config, &checklist, &rules, &prompts), &hangs)
+            .review_object(&run, "L1", &|_| {})
+            .await
+            .unwrap();
+        // 0.5 dollars at 0.1 a call: the fifth call ends the review, not the twentieth.
+        assert!(verdict.calls <= 6, "{} calls", verdict.calls);
+        assert!(verdict.usd >= 0.49, "{} dollars", verdict.usd);
+        std::fs::remove_dir_all(run).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_after_review_command_runs_after_the_events_and_is_killed_at_its_limit() {
+        let run = std::env::temp_dir().join(format!("review-after-{}", std::process::id()));
+        let (mut config, mut rules, prompts) = fixture(&run);
+        config.after_review = ["sh", "-c", "echo x > {run}/after.txt"]
+            .map(str::to_owned)
+            .to_vec();
+        let checklist = small();
+        let ran_before = std::sync::Mutex::new(Vec::new());
+        reviewer((&config, &checklist, &rules, &prompts), &Fake)
+            .review_object(&run, "L1", &|e| {
+                if matches!(
+                    e,
+                    ReviewEvent::Verdict { .. } | ReviewEvent::Finished { .. }
+                ) {
+                    ran_before
+                        .lock()
+                        .unwrap()
+                        .push(run.join("after.txt").exists());
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(*ran_before.lock().unwrap(), [false, false]);
+        assert!(run.join("after.txt").exists());
+
+        config.after_review = ["sh", "-c", "sleep 30"].map(str::to_owned).to_vec();
+        rules.call_timeout_s = 1;
+        let started = Instant::now();
+        reviewer((&config, &checklist, &rules, &prompts), &Fake)
+            .review_object(&run, "L1", &|_| {})
+            .await
+            .unwrap();
+        assert!(started.elapsed().as_secs() < 20);
+        let log = std::fs::read_to_string(run.join("review/L1/after.log")).unwrap();
+        assert!(log.starts_with("killed"), "{log}");
+        std::fs::remove_dir_all(run).unwrap();
+    }
+
+    /// As [`Fake`], after taking the right to write call logs from the object's folder.
+    struct LocksCalls(PathBuf);
+
+    #[async_trait]
+    impl Asker for LocksCalls {
+        async fn ask(
+            &self,
+            role: Role,
+            preamble: &str,
+            prompt: &str,
+            shots: Vec<Shot>,
+            schema: &schemars::Schema,
+        ) -> Result<Answer, String> {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+            Fake.ask(role, preamble, prompt, shots, schema).await
+        }
+
+        fn usd(&self, _: &Answer) -> f64 {
+            0.0
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_whose_log_cannot_be_written_does_not_count() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let run = std::env::temp_dir().join(format!("review-nolog-{}", std::process::id()));
+        let (config, rules, prompts) = fixture(&run);
+        let checklist = small();
+        let calls = run.join("review/L1/calls");
+        let locks = LocksCalls(calls.clone());
+        let verdict = reviewer((&config, &checklist, &rules, &prompts), &locks)
+            .review_object(&run, "L1", &|_| {})
+            .await
+            .unwrap();
+        std::fs::set_permissions(&calls, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            verdict
+                .outcome
+                .criteria
+                .iter()
+                .all(|c| c.state != rules::State::Ok),
+            "{:#?}",
+            verdict.outcome
+        );
+        assert_ne!(verdict.outcome.verdict, rules::Verdict::Pass);
         std::fs::remove_dir_all(run).unwrap();
     }
 
