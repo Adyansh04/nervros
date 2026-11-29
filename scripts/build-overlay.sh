@@ -45,7 +45,10 @@ sum=$(find "${OVERLAY}/install" -path '*/share/*' \
     \( -name '*.msg' -o -name '*.srv' -o -name '*.action' \) -print0 |
     sort -z | xargs -0 -r sha256sum | sha256sum | cut -d ' ' -f 1)
 if [[ ! -f "${STAMP}" || "$(< "${STAMP}")" != "${sum}" ]]; then
-    if (cd "${ROOT}" && cargo clean --offline -p r2r -p r2r_msg_gen); then
+    # Both profiles: a release build would keep the old bindings, and the stamp would then stop
+    # a later run from cleaning them.
+    if (cd "${ROOT}" && cargo clean --offline -p r2r -p r2r_msg_gen &&
+        cargo clean --offline --release -p r2r -p r2r_msg_gen); then
         echo "${sum}" > "${STAMP}"
         echo "build-overlay.sh: interfaces changed; the next cargo build regenerates r2r's bindings"
     else
