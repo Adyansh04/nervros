@@ -213,7 +213,7 @@ impl Motions {
             .fold(speed, f64::min))
     }
 
-    /// Refuses a walk that ends in a keep-out zone: the plan's fence tests what a step names, not
+    /// Refuses a walk that ends where the zones keep the robot from: the plan's fence tests what a step names, not
     /// the spot beside it a walk resolves to, and a zone may have been added since.
     fn clear_of_zones(&self, pose: &Value) -> Result<(), String> {
         let at = &pose["pose"]["position"];
@@ -223,8 +223,8 @@ impl Motions {
         );
         match self.zones.at(x, y) {
             Some(zone) => Err(format!(
-                "the walk would end at ({x:.1}, {y:.1}), inside keep-out zone {}",
-                zone.name
+                "the walk would end at ({x:.1}, {y:.1}), {}",
+                zone.kept_from()
             )),
             None => Ok(()),
         }
@@ -320,8 +320,8 @@ impl Motions {
             let spot = spot.map_err(|_| format!("`{name}` is not a known place or room"))?;
             if let Some(zone) = self.zones.at(spot.x, spot.y) {
                 return Err(format!(
-                    "`{name}` lies inside keep-out zone {}, so the route may not pass it",
-                    zone.name
+                    "`{name}` lies {}, so the route may not pass it",
+                    zone.kept_from()
                 ));
             }
             let yaw = spot

@@ -134,8 +134,8 @@ fn straight(
 /// with the robot's place unknown any zone may be in reach, with only its heading unknown one
 /// within `metres` of it.
 fn blind_walk(start: Option<Pose>, metres: f64, zones: &Zones) -> Option<String> {
-    let keep_out = zones.fences();
-    if keep_out.is_empty() {
+    let fences = zones.fences();
+    if fences.is_empty() {
         return None;
     }
     let Some((x, y, _)) = start else {
@@ -145,20 +145,18 @@ fn blind_walk(start: Option<Pose>, metres: f64, zones: &Zones) -> Option<String>
                 .to_owned(),
         );
     };
-    keep_out
-        .iter()
-        .find(|z| {
-            (z.keeps_out() && z.contains(x, y))
-                || (z.keeps_in() && !z.contains(x, y))
-                || edges(&z.polygon).any(|(a, b)| to_segment((x, y), a, b) <= metres)
-        })
-        .map(|z| {
-            format!(
-                "starts facing a way the plan cannot tell, within {metres:.1} m of the keep-out \
-                 zone `{}`: walk to a place with a heading first",
-                z.name
-            )
-        })
+    // The joined check: a point in any keep-in zone is inside the keep-in zones.
+    let near = if let Some(zone) = zones.at(x, y) {
+        zone.kept_from()
+    } else {
+        let zone = fences
+            .iter()
+            .find(|z| edges(&z.polygon).any(|(a, b)| to_segment((x, y), a, b) <= metres))?;
+        format!("within {metres:.1} m of the zone `{}`", zone.name)
+    };
+    Some(format!(
+        "starts facing a way the plan cannot tell, {near}: walk to a place with a heading first"
+    ))
 }
 
 /// A polygon's edges, the last closing it.
@@ -553,5 +551,25 @@ mod tests {
             check(&pose, None, &world(), &catalog(), &checks(), &zones()).len(),
             1
         );
+    }
+
+    #[test]
+    fn a_blind_walk_inside_any_keep_in_zone_is_not_blamed_on_the_others() {
+        let profile: crate::profile::Profile =
+            toml::from_str("[robot]\nname = \"x\"\n[models]\nfile = \"m.toml\"\n").unwrap();
+        let zones = Zones::new(&profile, None);
+        for (name, x) in [("west", 0.0), ("east", 20.0)] {
+            zones
+                .add(Zone {
+                    name: name.into(),
+                    polygon: vec![[x, 0.0], [x + 10.0, 0.0], [x + 10.0, 10.0], [x, 10.0]],
+                    rule: crate::zones::Rule::KeepIn,
+                    fixed: false,
+                })
+                .unwrap();
+        }
+        assert_eq!(blind_walk(Some((25.0, 5.0, None)), 1.0, &zones), None);
+        let between = blind_walk(Some((15.0, 5.0, None)), 1.0, &zones).unwrap();
+        assert!(between.contains("outside the keep-in zone"), "{between}");
     }
 }

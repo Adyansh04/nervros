@@ -250,13 +250,9 @@ impl Ctx {
         if ty == "nav2_msgs/action/FollowPath"
             && let Some((zone, _)) = points.windows(2).find_map(|w| zones.crossed(w[0], w[1]))
         {
-            let crosses = if zone.keeps_in() {
-                format!("the path leaves the keep-in zone `{}`", zone.name)
-            } else {
-                format!("the path crosses the keep-out zone `{}`", zone.name)
-            };
             return Some(ToolOutcome::refused(format!(
-                "{crosses}: the robot may not go that way"
+                "the path would {}: the robot may not go that way",
+                zone.broken_by()
             )));
         }
         None

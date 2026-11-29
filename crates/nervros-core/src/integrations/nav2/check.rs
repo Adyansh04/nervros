@@ -15,7 +15,7 @@ use crate::integrations::{Spot, locate, stamped};
 use crate::places::Places;
 use crate::profile::Profile;
 use crate::tools::{Risk, Tool, ToolOutcome, ToolSpec};
-use crate::zones::{Rule, Zones};
+use crate::zones::{Rule, Zone, Zones};
 
 /// The planner may take a while on a large map.
 const PLAN_WAIT: Duration = Duration::from_secs(15);
@@ -189,10 +189,15 @@ impl NavCheck {
         if !way.keep_out.is_empty() {
             // Nav2 plans around its keepout mask; a way through one means it does not read it.
             out["warning"] = json!(format!(
-                "Nav2's path crosses the keep-out zone {}: a walk this way would be refused",
-                way.keep_out.join(", ")
+                "Nav2's path would {}: a walk this way would be refused",
+                way.keep_out
+                    .iter()
+                    .map(Zone::broken_by)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
-            out["through_keep_out_zones"] = json!(way.keep_out);
+            out["through_keep_out_zones"] =
+                json!(way.keep_out.iter().map(|z| &z.name).collect::<Vec<_>>());
         }
         ToolOutcome::ok(out)
     }
@@ -309,8 +314,8 @@ struct Way {
     seconds: Option<f64>,
     /// Each slow zone it crosses, how far inside, and its speed.
     slow: Vec<Value>,
-    /// Each keep-out zone it crosses.
-    keep_out: Vec<String>,
+    /// Each zone it breaks.
+    keep_out: Vec<Zone>,
 }
 
 impl Way {
@@ -342,9 +347,9 @@ impl Way {
             }
             // The whole segment, not its middle: a narrow zone can lie between two path points.
             if let Some((zone, _)) = zones.crossed((x1, y1), (x2, y2))
-                && !way.keep_out.contains(&zone.name)
+                && !way.keep_out.iter().any(|z| z.name == zone.name)
             {
-                way.keep_out.push(zone.name);
+                way.keep_out.push(zone);
             }
         }
         way.seconds = top.map(|_| seconds);
@@ -359,7 +364,7 @@ impl Way {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zones::{SpeedLimit, Zone};
+    use crate::zones::SpeedLimit;
 
     fn zones() -> Arc<Zones> {
         let profile: Profile = toml::from_str(

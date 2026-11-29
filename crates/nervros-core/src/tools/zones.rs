@@ -256,6 +256,15 @@ impl Zone {
     }
 }
 
+/// A number that changes when the map's cells or geometry do.
+fn fingerprint(map: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    map["info"].to_string().hash(&mut hasher);
+    map["data"].to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The first keep-in zone, when keep-in zones are set and none of them holds `(x, y)`.
 fn outside_keep_in<'z>(zones: &[&'z Zone], x: f64, y: f64) -> Option<&'z Zone> {
     let mut keep_in = zones.iter().copied().filter(|z| z.keeps_in()).peekable();
@@ -586,8 +595,9 @@ pub(crate) struct GeofenceTool {
     places: Arc<Places>,
     robot: Arc<dyn RobotPort>,
     profile: Profile,
-    /// The keep-in zone `propose` drew last, until `approve` adds it.
-    proposed: Mutex<Option<Vec<[f64; 2]>>>,
+    /// The keep-in zone `propose` drew last with a fingerprint of the map it came from, until
+    /// `approve` adds it or the map changes.
+    proposed: Mutex<Option<(Vec<[f64; 2]>, u64)>>,
 }
 
 impl GeofenceTool {
@@ -720,7 +730,7 @@ impl GeofenceTool {
                      adds it as `site`, or redraw it by its corners",
                     polygon.len()
                 );
-                *crate::lock(&self.proposed) = Some(polygon.clone());
+                *crate::lock(&self.proposed) = Some((polygon.clone(), fingerprint(&map)));
                 ToolOutcome {
                     message,
                     ..ToolOutcome::ok(json!({
@@ -1010,6 +1020,11 @@ impl Tool for GeofenceTool {
                     now.words()
                 )
             }
+            Some("approve") => {
+                "adds the proposed keep-in zone: the robot stays inside it, and everything the \
+                 outline leaves out is kept out"
+                    .to_owned()
+            }
             _ => return None,
         };
         Some(Ok(Assessment {
@@ -1021,13 +1036,16 @@ impl Tool for GeofenceTool {
     }
 
     fn always_asks(&self, args: &Value) -> bool {
-        // A keep-out or keep-in zone's removal is asked every time; a slow zone's may be allowed
-        // for the session.
-        args["action"].as_str() == Some("remove")
-            && self
+        // A keep-out or keep-in zone's removal, and a keep-in zone's approval, are asked every
+        // time; a slow zone's removal may be allowed for the session.
+        match args["action"].as_str() {
+            Some("approve") => true,
+            Some("remove") => self
                 .zones
                 .named(args["name"].as_str().unwrap_or_default())
-                .is_none_or(|z| z.keeps_out() || z.keeps_in())
+                .is_none_or(|z| z.keeps_out() || z.keeps_in()),
+            _ => false,
+        }
     }
 
     async fn call(&self, args: Value) -> ToolOutcome {
@@ -1060,9 +1078,16 @@ impl Tool for GeofenceTool {
             "add" => self.add(&args).await,
             "propose" => self.propose().await,
             "approve" => {
-                let Some(polygon) = crate::lock(&self.proposed).clone() else {
+                let Some((polygon, drawn_from)) = crate::lock(&self.proposed).clone() else {
                     return ToolOutcome::failed("nothing is proposed: propose first".to_owned());
                 };
+                let topic = self.profile.world.as_ref().and_then(|w| w.map.as_ref());
+                if fingerprint(&self.latest(topic).await) != drawn_from {
+                    crate::lock(&self.proposed).take();
+                    return ToolOutcome::failed(
+                        "the map changed since the proposal was drawn: propose again".to_owned(),
+                    );
+                }
                 let name = args["name"].as_str().unwrap_or("site");
                 let outcome = self
                     .add(&json!({"action": "add", "name": name, "polygon": polygon, "keep_in": true}))
@@ -1106,7 +1131,7 @@ impl Tool for GeofenceTool {
                 }
             }
             other => ToolOutcome::failed(format!(
-                "action `{other}` is not one of list, add, speed, remove"
+                "action `{other}` is not one of list, add, speed, remove, propose, approve"
             )),
         }
     }
@@ -1334,7 +1359,8 @@ mod tests {
             .with_transform("map", "base_footprint", nervros_ros::Transform::IDENTITY);
         let zones = Zones::new(&profile, None);
         let places = Places::new(&profile, None);
-        let tool = GeofenceTool::new(&profile, Arc::clone(&zones), places, Arc::new(robot));
+        let robot = Arc::new(robot);
+        let tool = GeofenceTool::new(&profile, Arc::clone(&zones), places, robot.clone());
         let early = tool.call(json!({"action": "approve"})).await;
         assert!(early.message.contains("propose first"), "{}", early.message);
         let proposed = tool.call(json!({"action": "propose"})).await;
@@ -1344,6 +1370,26 @@ mod tests {
             (100.0..=140.0).contains(&area),
             "{area} m² round an 11.6 x 9.6 m floor"
         );
+        assert!(tool.always_asks(&json!({"action": "approve"})));
+        assert!(
+            tool.assess(&json!({"action": "approve"}))
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        // A map that has changed since the proposal is not what the operator saw.
+        let mut changed = robot
+            .latest("/map", "nav_msgs/msg/OccupancyGrid", WORLD_WAIT)
+            .await
+            .unwrap();
+        changed["data"][5000] = json!(100);
+        robot.set_topic("/map", changed);
+        let stale = tool.call(json!({"action": "approve"})).await;
+        assert!(stale.message.contains("map changed"), "{}", stale.message);
+        assert!(zones.all().is_empty());
+        let again = tool.call(json!({"action": "approve"})).await;
+        assert!(again.message.contains("propose first"), "{}", again.message);
+        tool.call(json!({"action": "propose"})).await;
         let approved = tool.call(json!({"action": "approve"})).await;
         assert_eq!(
             approved.message,
