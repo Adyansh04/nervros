@@ -126,7 +126,7 @@ impl Default for Texts {
     fn default() -> Self {
         let s = str::to_owned;
         Self {
-            title: s("Inspection sheet for ladders and steps"),
+            title: s("Inspection sheet"),
             site_title: s("Site inspection"),
             company: String::new(),
             type_label: s("Type"),
@@ -267,43 +267,64 @@ fn esc(text: &str) -> String {
         })
 }
 
-/// The files the verdicts of `run` rest on, relative to it, sorted: each object's frames,
-/// sidecars, depth and index, and its findings, verdict and decisions.
-fn evidence_files(run: &Path, config: &ReviewConfig) -> Vec<PathBuf> {
+/// Every file under `dir`, folders included, sorted.
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    entries.sort_by_key(std::fs::DirEntry::path);
+    for e in entries {
+        let path = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            files_under(&path, out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// The files the verdicts of `run` rest on, each with the name it is listed by, sorted: each
+/// object's evidence folder with everything under it, its findings, verdict, decisions and call
+/// logs, and the checklist, rules and register the verdicts were reached with (listed as
+/// `config/<file>`).
+fn evidence_files(run: &Path, config: &ReviewConfig) -> Vec<(String, PathBuf)> {
     let mut files = Vec::new();
     for id in config.objects(run) {
         if let Some(folder) = config.index_path(run, &id).parent() {
-            files.extend(
-                std::fs::read_dir(folder)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.is_file()),
-            );
+            files_under(folder, &mut files);
         }
+        let review = run.join("review").join(&id);
         for name in ["findings.json", "verdict.json", "decisions.json"] {
-            let path = run.join("review").join(&id).join(name);
-            if path.is_file() {
-                files.push(path);
-            }
+            files.push(review.join(name));
         }
+        files_under(&review.join("calls"), &mut files);
     }
-    let mut relative: Vec<PathBuf> = files
-        .iter()
-        .filter_map(|p| p.strip_prefix(run).ok().map(Path::to_path_buf))
+    let mut listed: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .filter(|p| p.is_file())
+        .filter_map(|p| Some((p.strip_prefix(run).ok()?.display().to_string(), p)))
         .collect();
-    relative.sort();
-    relative.dedup();
-    relative
+    let configs = [
+        Some(&config.checklist),
+        Some(&config.rules),
+        config.register.as_ref(),
+    ];
+    for path in configs.into_iter().flatten() {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        listed.push((format!("config/{name}"), path.clone()));
+    }
+    listed.sort();
+    listed.dedup();
+    listed
 }
 
 /// `sha256  path` per file, as `sha256sum` writes it.
-fn hash_list(run: &Path, files: &[PathBuf]) -> String {
-    files.iter().fold(String::new(), |mut out, f| {
-        let digest =
-            std::fs::read(run.join(f)).map_or_else(|_| "missing".to_owned(), |b| sha256(&b));
-        let _ = writeln!(out, "{digest}  {}", f.display());
+fn hash_list(files: &[(String, PathBuf)]) -> String {
+    files.iter().fold(String::new(), |mut out, (name, path)| {
+        let digest = std::fs::read(path).map_or_else(|_| "missing".to_owned(), |b| sha256(&b));
+        let _ = writeln!(out, "{digest}  {name}");
         out
     })
 }
@@ -314,7 +335,7 @@ fn hash_list(run: &Path, files: &[PathBuf]) -> String {
 ///
 /// When it cannot be written.
 pub fn seal(run: &Path, config: &ReviewConfig) -> Result<String, ReviewError> {
-    let list = hash_list(run, &evidence_files(run, config));
+    let list = hash_list(&evidence_files(run, config));
     let path = run.join("review").join("evidence.sha256");
     write_atomic(&path, list.as_bytes()).map_err(|source| ReviewError::Read {
         path: path.display().to_string(),
@@ -332,7 +353,7 @@ pub fn seal(run: &Path, config: &ReviewConfig) -> Result<String, ReviewError> {
 pub fn verify(run: &Path, config: &ReviewConfig) -> Result<Vec<String>, ReviewError> {
     let path = run.join("review").join("evidence.sha256");
     let stored = super::read(&path)?;
-    let now = hash_list(run, &evidence_files(run, config));
+    let now = hash_list(&evidence_files(run, config));
     let lines = |text: &str| -> BTreeMap<String, String> {
         text.lines()
             .filter_map(|l| l.split_once("  "))
@@ -379,24 +400,16 @@ fn class(v: Verdict) -> &'static str {
     }
 }
 
-/// The register's entry for the first readable code: the site's own number and due date.
+/// The register's entry for the object's one readable code: the site's own number and due date.
+/// Two different codes name no object, so none then.
 #[must_use]
 pub fn register_entry<'f>(
     index: Option<&ImageIndex>,
     files: &'f ReviewFiles,
 ) -> Option<(String, &'f super::register::Entry)> {
-    index
-        .into_iter()
-        .flat_map(|i| i.codes.iter())
-        .filter(|c| c.readable)
-        .find_map(|c| {
-            let key = super::register::code_key(&c.kind, c.id, &c.payload);
-            files
-                .register
-                .as_ref()?
-                .lookup(&key)
-                .map(|e| (key.clone(), e))
-        })
+    let key = index?.single_key()?;
+    let entry = files.register.as_ref()?.lookup(&key)?;
+    Some((key, entry))
 }
 
 /// The head of a sheet (the object, its tag and type, where, when, by whom) and the label's
@@ -409,9 +422,13 @@ fn head(
 ) -> (String, String) {
     let o = &v.outcome;
     let entry = register_entry(index, files);
-    let tag = entry
-        .as_ref()
-        .map_or_else(String::new, |(key, e)| format!("{} ({key})", e.id));
+    let keys = index.map(ImageIndex::readable_keys).unwrap_or_default();
+    let tag = match &entry {
+        Some((key, e)) => format!("{} ({key})", e.id),
+        // Several codes: say so rather than name any one of them.
+        None if keys.len() > 1 => format!("{} ({})", keys.join(" / "), texts.conflict),
+        None => String::new(),
+    };
     let mut body = String::new();
     let _ = write!(
         body,
@@ -625,6 +642,13 @@ fn form_page(title: &str, body: &str, seal: &str, texts: &Texts, lang: Lang) -> 
     )
 }
 
+/// The type both models named, when nothing left it unconfirmed.
+fn confirmed_type(o: &super::rules::Outcome) -> Option<&str> {
+    o.agreed_type
+        .as_deref()
+        .filter(|_| o.unmet.iter().all(|u| u.key != "type"))
+}
+
 /// A field of the object's data as printed: its boxes, one ticked, for a field with choices, else
 /// its value with how sure it is. The label reading comes first, then the review and the register.
 fn form_value(
@@ -647,7 +671,7 @@ fn form_value(
     };
     if !f.choices.is_empty() {
         let chosen = match f.from.as_str() {
-            "type" => v.outcome.agreed_type.clone(),
+            "type" => confirmed_type(&v.outcome).map(str::to_owned),
             "material" => label.get("material").map(|l| l.value.to_lowercase()),
             _ => None,
         };
@@ -740,8 +764,7 @@ fn form_sheet(
     (texts, lang): (&Texts, Lang),
     frames_at: &dyn Fn(&str) -> Option<String>,
 ) -> String {
-    let material = label.get("material").map(|l| l.value.to_lowercase());
-    let filled = form::fill(form, &v.outcome, material.as_deref());
+    let filled = form::fill(form, &v.outcome, form::known_material(label).as_deref());
     let s = Sheet {
         form,
         v,
@@ -903,12 +926,7 @@ fn result_page(s: &Sheet<'_>, filled: &form::Filled) -> String {
         t(&out.needs_review),
         tick(FormResult::NeedsReview)
     );
-    let mut remarks: Vec<String> = filled
-        .uncovered
-        .iter()
-        .map(|(item, reason)| texts.say(&format!("{item}: {reason}"), items, lang))
-        .collect();
-    remarks.extend(o.reasons.iter().map(|line| texts.say(line, items, lang)));
+    let mut remarks = remark_lines(o, filled, items, (texts, lang));
     let open = filled
         .groups
         .iter()
@@ -960,6 +978,32 @@ fn result_page(s: &Sheet<'_>, filled: &form::Filled) -> String {
     body
 }
 
+/// The remarks a result carries: the items on no row that did not hold, the rules' reasons and
+/// what the verdict still lacks (a `NEEDS_REVIEW` says why), each once.
+fn remark_lines(
+    o: &super::rules::Outcome,
+    filled: &form::Filled,
+    items: &[Item],
+    (texts, lang): (&Texts, Lang),
+) -> Vec<String> {
+    let mut remarks: Vec<String> = filled
+        .uncovered
+        .iter()
+        .map(|(item, reason)| texts.say(&format!("{item}: {reason}"), items, lang))
+        .collect();
+    let said = o
+        .reasons
+        .iter()
+        .chain(o.unmet.iter().map(|u| &u.sentence))
+        .map(|line| texts.say(line, items, lang));
+    for line in said {
+        if !remarks.contains(&line) {
+            remarks.push(line);
+        }
+    }
+    remarks
+}
+
 /// The first three ids of a row's evidence, and how many more there are.
 fn shown_ids(ids: &[String]) -> String {
     let mut text = ids.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
@@ -970,14 +1014,58 @@ fn shown_ids(ids: &[String]) -> String {
 }
 
 /// Prints `html` to `pdf` with `weasyprint` when it is installed; false when it is not, or fails.
+/// A PDF from an earlier export or a failed print is removed, so none is left that does not match
+/// the sheet; a failure of an installed `weasyprint` is logged.
 fn print_pdf(html: &Path, pdf: &Path) -> bool {
-    std::process::Command::new("weasyprint")
+    let _ = std::fs::remove_file(pdf);
+    let printed = std::process::Command::new("weasyprint")
         .arg(html)
         .arg(pdf)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .status();
+    match printed {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            tracing::warn!(pdf = %pdf.display(), %status, "weasyprint failed: no PDF written");
+            let _ = std::fs::remove_file(pdf);
+            false
+        }
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(pdf = %pdf.display(), error = %e, "weasyprint did not run");
+            }
+            false
+        }
+    }
+}
+
+/// A new, empty folder beside `out` to write an export into.
+fn staging(out: &Path) -> Result<PathBuf, ReviewError> {
+    let mut name = out.file_name().unwrap_or_default().to_os_string();
+    name.push(".new");
+    let tmp = out.with_file_name(name);
+    let read = |source| ReviewError::Read {
+        path: tmp.display().to_string(),
+        source,
+    };
+    if tmp.exists() {
+        std::fs::remove_dir_all(&tmp).map_err(read)?;
+    }
+    std::fs::create_dir_all(&tmp).map_err(read)?;
+    Ok(tmp)
+}
+
+/// Replaces `out` by the finished export `tmp`, so no sheet or PDF of an earlier export stays.
+fn publish(tmp: &Path, out: &Path) -> Result<(), ReviewError> {
+    let read = |source| ReviewError::Read {
+        path: out.display().to_string(),
+        source,
+    };
+    if out.exists() {
+        std::fs::remove_dir_all(out).map_err(read)?;
+    }
+    std::fs::rename(tmp, out).map_err(read)
 }
 
 /// Writes the protocol of `run` in `lang` to `<run>/review/protocol-<lang>/` (`index.html` and a
@@ -1001,11 +1089,8 @@ pub fn export(
         .as_deref()
         .map(models::load)
         .unwrap_or_default();
-    let out = run.join("review").join(format!("protocol-{}", lang.code()));
-    std::fs::create_dir_all(&out).map_err(|source| ReviewError::Read {
-        path: out.display().to_string(),
-        source,
-    })?;
+    let target = run.join("review").join(format!("protocol-{}", lang.code()));
+    let out = staging(&target)?;
     let write = |name: &str, text: &str| {
         let path = out.join(name);
         write_atomic(&path, text.as_bytes()).map_err(|source| ReviewError::Read {
@@ -1024,25 +1109,16 @@ pub fn export(
             .or_else(|| o.unmet.first())
             .map(|line| texts.say(line, &files.checklist.items, lang))
             .unwrap_or_default();
-        let text =
-            std::fs::read_to_string(run.join("review").join(&o.object).join("verdict.json")).ok();
+        // The site row says when a verdict stands no more (re-reviewed, or its files changed).
+        let text = (!o.unreviewed)
+            .then(|| {
+                std::fs::read_to_string(run.join("review").join(&o.object).join("verdict.json"))
+                    .ok()
+            })
+            .flatten();
         let Some(v) = text.and_then(|t| serde_json::from_str::<VerdictFile>(&t).ok()) else {
-            // Listed without a sheet: a found object is never left off the protocol, with every
-            // remark (why it has no verdict, then each view the patrol could not take).
-            let remarks: Vec<String> = o
-                .reasons
-                .iter()
-                .chain(&o.unmet)
-                .map(|line| esc(&texts.say(line, &files.checklist.items, lang)))
-                .collect();
-            let _ = write!(
-                rows,
-                "<tr><td>{}</td><td class=\"{}\">{}</td><td>{}</td></tr>",
-                esc(&o.object),
-                class(o.final_verdict),
-                esc(texts.verdict(o.final_verdict)),
-                remarks.join("<br>")
-            );
+            // Listed without a sheet: a found object is never left off the protocol.
+            rows.push_str(&row_without_sheet(o, files, (&texts, lang)));
             continue;
         };
         let index = ImageIndex::load(&config.index_path(run, &o.object)).ok();
@@ -1097,7 +1173,30 @@ pub fn export(
         let pdf = out.join(format!("protocol-{}.pdf", lang.code()));
         print_pdf(&out.join("all.html"), &pdf);
     }
-    Ok(out.join("index.html"))
+    publish(&out, &target)?;
+    Ok(target.join("index.html"))
+}
+
+/// The site page's row of an object with no sheet, with every remark (why it has no verdict, then
+/// each view the patrol could not take).
+fn row_without_sheet(
+    o: &super::store::SiteObject,
+    files: &ReviewFiles,
+    (texts, lang): (&Texts, Lang),
+) -> String {
+    let remarks: Vec<String> = o
+        .reasons
+        .iter()
+        .chain(&o.unmet)
+        .map(|line| esc(&texts.say(line, &files.checklist.items, lang)))
+        .collect();
+    format!(
+        "<tr><td>{}</td><td class=\"{}\">{}</td><td>{}</td></tr>",
+        esc(&o.object),
+        class(o.final_verdict),
+        esc(texts.verdict(o.final_verdict)),
+        remarks.join("<br>")
+    )
 }
 
 /// The site page's row of a reviewed object, linking its sheet.
@@ -1114,6 +1213,8 @@ fn continue_rows(rows: &mut String, o: &super::store::SiteObject, texts: &Texts,
 
 #[cfg(test)]
 mod tests {
+    use super::super::rules::Unmet;
+    use super::super::store;
     use super::*;
 
     #[test]
@@ -1202,5 +1303,73 @@ mod tests {
         );
         assert_ne!(seal(&run, &config).unwrap(), first);
         std::fs::remove_dir_all(run).unwrap();
+    }
+
+    #[test]
+    fn a_form_says_what_is_unmet_and_ticks_only_a_confirmed_type() {
+        let mut v = store::tests::passing(Vec::new());
+        v.outcome.agreed_type = Some("stehleiter".to_owned());
+        assert_eq!(confirmed_type(&v.outcome), Some("stehleiter"));
+        v.outcome.unmet = vec![Unmet {
+            key: "type".to_owned(),
+            sentence: "The second model did not confirm the type (stehleiter).".to_owned(),
+        }];
+        assert_eq!(confirmed_type(&v.outcome), None);
+        let filled = form::Filled {
+            groups: Vec::new(),
+            result: FormResult::NeedsReview,
+            uncovered: Vec::new(),
+            by_hand: false,
+        };
+        let remarks = remark_lines(&v.outcome, &filled, &[], (&Texts::default(), Lang::En));
+        assert_eq!(remarks, [v.outcome.unmet[0].sentence.clone()]);
+    }
+
+    #[test]
+    fn an_export_leaves_no_sheet_or_pdf_of_an_earlier_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("protocol-en");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("L9.html"), b"old").unwrap();
+        std::fs::write(out.join("L9.pdf"), b"old").unwrap();
+        let tmp = staging(&out).unwrap();
+        std::fs::write(tmp.join("L1.html"), b"new").unwrap();
+        publish(&tmp, &out).unwrap();
+        assert_eq!(std::fs::read(out.join("L1.html")).unwrap(), b"new");
+        assert!(!out.join("L9.html").exists() && !out.join("L9.pdf").exists());
+        // A print that cannot happen (or fails) leaves no earlier PDF behind.
+        let pdf = dir.path().join("a.pdf");
+        std::fs::write(&pdf, b"old").unwrap();
+        assert!(!print_pdf(&dir.path().join("missing.html"), &pdf));
+        assert!(!pdf.exists());
+    }
+
+    #[test]
+    fn the_seal_covers_subfolders_call_logs_and_the_review_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path();
+        let rules = run.join("rules.toml");
+        std::fs::write(&rules, b"r").unwrap();
+        let config: ReviewConfig = toml::from_str(&format!(
+            "runs = \"/r\"\nchecklist = \"c\"\nrules = \"{}\"\nprompts = \"p\"",
+            rules.display()
+        ))
+        .unwrap();
+        std::fs::create_dir_all(run.join("evidence/L1/depth")).unwrap();
+        std::fs::write(run.join("evidence/L1/index.json"), b"{}").unwrap();
+        std::fs::write(run.join("evidence/L1/depth/001.png"), b"d").unwrap();
+        std::fs::create_dir_all(run.join("review/L1/calls")).unwrap();
+        std::fs::write(run.join("review/L1/calls/001.json"), b"{}").unwrap();
+        seal(run, &config).unwrap();
+        let listed = std::fs::read_to_string(run.join("review/evidence.sha256")).unwrap();
+        for name in [
+            "evidence/L1/depth/001.png",
+            "review/L1/calls/001.json",
+            "config/rules.toml",
+        ] {
+            assert!(listed.contains(name), "{name} missing from {listed}");
+        }
+        std::fs::write(run.join("evidence/L1/depth/001.png"), b"D").unwrap();
+        assert_eq!(verify(run, &config).unwrap(), ["evidence/L1/depth/001.png"]);
     }
 }

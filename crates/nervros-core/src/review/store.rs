@@ -240,6 +240,56 @@ pub struct Site {
     pub usd: f64,
 }
 
+/// The hashes `ReviewFiles::load` records in a verdict now: the checklist, the rules and the
+/// system prompt; none when one cannot be read.
+fn current_hashes(config: &ReviewConfig) -> Option<Vec<String>> {
+    [
+        &config.checklist,
+        &config.rules,
+        &config.prompts.join("system.md"),
+    ]
+    .into_iter()
+    .map(|p| std::fs::read(p).ok().map(|b| sha256(&b)))
+    .collect()
+}
+
+/// Whether a verdict no longer stands: the object's image index is newer than it (frames were
+/// added after), or the checklist, the rules or the prompt differ from the ones it was reached
+/// with.
+fn is_stale(verdict: &Path, index: &Path, v: &VerdictFile, config: &ReviewConfig) -> bool {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if modified(index)
+        .zip(modified(verdict))
+        .is_some_and(|(i, v)| i > v)
+    {
+        return true;
+    }
+    !v.hashes.is_empty()
+        && current_hashes(config)
+            .is_some_and(|now| now.iter().ne(v.hashes.iter().map(|(_, hash)| hash)))
+}
+
+/// The row of an object with no verdict: `NEEDS_REVIEW`, saying why.
+fn without_verdict(object: String, why: String) -> SiteObject {
+    SiteObject {
+        object,
+        verdict: Verdict::NeedsReview,
+        final_verdict: Verdict::NeedsReview,
+        decided_by: None,
+        reasons: Vec::new(),
+        unmet: vec![why],
+        calls: 0,
+        usd: 0.0,
+        pose: None,
+        size: None,
+        overview: None,
+        kind: None,
+        unreviewed: true,
+        model: None,
+        defects: Vec::new(),
+    }
+}
+
 /// An object's row: its verdict, or `NEEDS_REVIEW` saying why there is none, with its pose,
 /// size and overview from its image index (or the found list), and the register's model.
 fn site_row(
@@ -276,6 +326,17 @@ fn site_row(
         .and_then(|t| {
             serde_json::from_str::<VerdictFile>(&t)
                 .map_err(|e| format!("its verdict cannot be read: {e}"))
+        })
+        .and_then(|v| {
+            if is_stale(&path, &index_path, &v, config) {
+                Err(
+                    "being re-reviewed: the evidence or the review files changed after \
+                     its verdict was written"
+                        .to_owned(),
+                )
+            } else {
+                Ok(v)
+            }
         });
     let mut row = match verdict {
         Ok(v) => SiteObject {
@@ -301,33 +362,12 @@ fn site_row(
                 .map(|c| c.item.clone())
                 .collect(),
         },
-        Err(why) => SiteObject {
-            object: id,
-            verdict: Verdict::NeedsReview,
-            final_verdict: Verdict::NeedsReview,
-            decided_by: None,
-            reasons: Vec::new(),
-            unmet: vec![why],
-            calls: 0,
-            usd: 0.0,
-            pose: None,
-            size: None,
-            overview: None,
-            kind: None,
-            unreviewed: true,
-            model: None,
-            defects: Vec::new(),
-        },
+        Err(why) => without_verdict(id, why),
     };
-    // The register names the ladder itself by its code; the localizer's shape match comes next.
+    // The register names the object by its one code; the localizer's shape match comes next.
     row.model = index.as_ref().and_then(|i| {
-        i.codes
-            .iter()
-            .filter(|c| c.readable)
-            .find_map(|c| {
-                let key = super::register::code_key(&c.kind, c.id, &c.payload);
-                register?.lookup(&key)?.model.clone()
-            })
+        i.single_key()
+            .and_then(|key| register?.lookup(&key)?.model.clone())
             .or_else(|| i.matched_model.as_ref().map(|m| m.name.clone()))
     });
     // Never inspected: why each view went untaken, as the viewpoints found it.
@@ -633,7 +673,7 @@ fn read_decisions(path: &Path) -> Result<Vec<Decision>, ReviewError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -787,5 +827,132 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(run).unwrap();
+    }
+
+    pub(crate) fn passing(hashes: Vec<(String, String)>) -> VerdictFile {
+        let ok = |item: &str| super::super::rules::Criterion {
+            item: item.to_owned(),
+            state: super::super::rules::State::Ok,
+            confidence: 1.0,
+            evidence: Vec::new(),
+            models: Vec::new(),
+            reason: String::new(),
+            decided_by: None,
+        };
+        VerdictFile {
+            object: "L1".to_owned(),
+            outcome: Outcome {
+                verdict: Verdict::Pass,
+                final_verdict: Verdict::Pass,
+                decided_by: None,
+                agreed_type: None,
+                criteria: Vec::new(),
+                label_present: ok("label_present"),
+                label_in_date: ok("label_in_date"),
+                reasons: Vec::new(),
+                unmet: Vec::new(),
+            },
+            calls: 0,
+            usd: 0.0,
+            seconds: 0.0,
+            today: "2026-11-30".to_owned(),
+            hashes,
+            texts: Vec::new(),
+        }
+    }
+
+    fn touch(path: &Path, secs: u64) {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_verdict_older_than_the_evidence_or_the_rules_is_not_shown() {
+        let run = tempfile::tempdir().unwrap();
+        let run = run.path();
+        let (checklist, rules) = (run.join("checklist.toml"), run.join("rules.toml"));
+        std::fs::create_dir_all(run.join("prompts")).unwrap();
+        std::fs::write(&checklist, b"c").unwrap();
+        std::fs::write(&rules, b"r").unwrap();
+        std::fs::write(run.join("prompts/system.md"), b"s").unwrap();
+        let config: ReviewConfig = toml::from_str(&format!(
+            "runs = \"/r\"\nchecklist = \"{}\"\nrules = \"{}\"\nprompts = \"{}\"",
+            checklist.display(),
+            rules.display(),
+            run.join("prompts").display()
+        ))
+        .unwrap();
+        let hashes = |system: &[u8]| {
+            vec![
+                ("c".to_owned(), sha256(b"c")),
+                ("r".to_owned(), sha256(b"r")),
+                ("s".to_owned(), sha256(system)),
+            ]
+        };
+        std::fs::create_dir_all(run.join("evidence/L1")).unwrap();
+        std::fs::write(
+            run.join("evidence/L1/index.json"),
+            br#"{"object": "L1", "frames": []}"#,
+        )
+        .unwrap();
+        let verdict = run.join("review/L1/verdict.json");
+        std::fs::create_dir_all(verdict.parent().unwrap()).unwrap();
+        let row = |file: &VerdictFile| {
+            std::fs::write(&verdict, serde_json::to_vec(file).unwrap()).unwrap();
+            touch(&verdict, 2_000);
+            touch(&run.join("evidence/L1/index.json"), 1_000);
+            Site::gather(run, &config).objects.remove(0)
+        };
+        assert_eq!(row(&passing(hashes(b"s"))).final_verdict, Verdict::Pass);
+        // The prompt changed since the verdict was reached.
+        let stale = row(&passing(hashes(b"old")));
+        assert_eq!(stale.final_verdict, Verdict::NeedsReview);
+        assert!(stale.unmet[0].starts_with("being re-reviewed"), "{stale:?}");
+        // Frames were added after it.
+        row(&passing(hashes(b"s")));
+        touch(&run.join("evidence/L1/index.json"), 3_000);
+        let stale = Site::gather(run, &config).objects.remove(0);
+        assert_eq!(stale.final_verdict, Verdict::NeedsReview);
+        assert!(stale.unreviewed && stale.unmet[0].starts_with("being re-reviewed"));
+    }
+
+    #[test]
+    fn the_register_names_a_model_only_for_one_distinct_code() {
+        let run = tempfile::tempdir().unwrap();
+        let run = run.path();
+        std::fs::write(
+            run.join("register.toml"),
+            "[[entry]]\ncode = \"apriltag:17\"\nid = \"L-17\"\nmodel = \"step_7\"\n",
+        )
+        .unwrap();
+        let config: ReviewConfig = toml::from_str(&format!(
+            "runs = \"/r\"\nchecklist = \"c\"\nrules = \"r\"\nprompts = \"p\"\n\
+             register = \"{}\"",
+            run.join("register.toml").display()
+        ))
+        .unwrap();
+        let code = |id: i64| {
+            format!(r#"{{"type": "apriltag", "id": {id}, "readable": true, "frame": "f"}}"#)
+        };
+        let model = |codes: &[i64]| {
+            let codes: Vec<String> = codes.iter().map(|&c| code(c)).collect();
+            std::fs::create_dir_all(run.join("evidence/L1")).unwrap();
+            std::fs::write(
+                run.join("evidence/L1/index.json"),
+                format!(
+                    r#"{{"object": "L1", "frames": [], "codes": [{}]}}"#,
+                    codes.join(",")
+                ),
+            )
+            .unwrap();
+            Site::gather(run, &config).objects.remove(0).model
+        };
+        assert_eq!(model(&[17, 17]).as_deref(), Some("step_7"));
+        assert_eq!(model(&[18, 17]), None);
     }
 }

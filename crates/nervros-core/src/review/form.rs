@@ -205,16 +205,21 @@ impl Form {
         Ok(form)
     }
 
-    /// The items some row rests on.
-    fn covered(&self) -> BTreeSet<&str> {
+    /// The items some row that applies to `material` rests on.
+    fn covered(&self, material: Option<&str>) -> BTreeSet<&str> {
         self.group
             .iter()
-            .flat_map(|g| {
-                g.rows
-                    .iter()
-                    .flat_map(|r| r.items.iter().map(String::as_str))
-            })
+            .flat_map(|g| g.rows.iter())
+            .filter(|r| !r.excludes(material))
+            .flat_map(|r| r.items.iter().map(String::as_str))
             .collect()
+    }
+}
+
+impl Row {
+    /// Whether the row does not apply to the known `material`.
+    fn excludes(&self, material: Option<&str>) -> bool {
+        self.material.is_some() && material.is_some() && self.material.as_deref() != material
     }
 }
 
@@ -293,7 +298,18 @@ fn row_state(state: State) -> RowState {
     }
 }
 
-/// Fills `form` from an object's `outcome`; `material` is the object's material when it is known.
+/// The object's material, lowercase, when the label reading has one confirmed value for it: a
+/// single reading, a conflict or a model's guess would hide rows on a guess.
+#[must_use]
+pub fn known_material(label: &BTreeMap<String, LabelValue>) -> Option<String> {
+    label
+        .get("material")
+        .filter(|l| l.status == "confirmed")
+        .map(|l| l.value.to_lowercase())
+}
+
+/// Fills `form` from an object's `outcome`; `material` is the object's material when it is known
+/// ([`known_material`]).
 #[must_use]
 pub fn fill(form: &Form, outcome: &Outcome, material: Option<&str>) -> Filled {
     let by_item: BTreeMap<&str, &Criterion> = outcome
@@ -302,7 +318,7 @@ pub fn fill(form: &Form, outcome: &Outcome, material: Option<&str>) -> Filled {
         .map(|c| (c.item.as_str(), c))
         .collect();
     let row = |r: &Row| -> FilledRow {
-        if r.material.is_some() && material.is_some() && r.material.as_deref() != material {
+        if r.excludes(material) {
             return FilledRow {
                 state: RowState::NotApplicable,
                 reasons: Vec::new(),
@@ -353,7 +369,7 @@ pub fn fill(form: &Form, outcome: &Outcome, material: Option<&str>) -> Filled {
         .map(|g| g.rows.iter().map(row).collect())
         .collect();
     let by_hand = groups.iter().flatten().any(|r| r.state == RowState::ByHand);
-    let covered = form.covered();
+    let covered = form.covered(material);
     let uncovered = outcome
         .criteria
         .iter()
@@ -370,9 +386,14 @@ pub fn fill(form: &Form, outcome: &Outcome, material: Option<&str>) -> Filled {
                 .iter()
                 .filter(|c| c.state == State::Defect)
                 .all(|c| !form.outcome.take_out.contains(&c.item));
-            let any_defect = outcome.criteria.iter().any(|c| c.state == State::Defect);
-            // A fail without a defective item (a flag, an expired label) takes it out too.
-            if any_defect && repair_only {
+            let defects = outcome
+                .criteria
+                .iter()
+                .filter(|c| c.state == State::Defect)
+                .count();
+            // A fail without a defective item (a flag, an expired label), or with a cause beside
+            // the items (one reason more than defective items), takes it out too.
+            if defects > 0 && repair_only && outcome.reasons.len() <= defects {
                 FormResult::Repair
             } else {
                 FormResult::TakeOut
@@ -636,6 +657,57 @@ mod tests {
         // A fail without a defective item (a flag) takes it out too.
         let flagged = outcome(Verdict::Fail, vec![criterion("stiles", State::Ok, &[])]);
         assert_eq!(fill(&form(), &flagged, None).result, FormResult::TakeOut);
+    }
+
+    #[test]
+    fn a_repairable_defect_beside_another_cause_of_the_fail_takes_it_out() {
+        let mut o = outcome(
+            Verdict::Fail,
+            vec![criterion("marking", State::Defect, &["L1-002"])],
+        );
+        o.reasons = vec!["Pictograms: worn".to_owned()];
+        assert_eq!(fill(&form(), &o, None).result, FormResult::Repair);
+        // A fail flag, an expired label or the operator add a reason no item explains.
+        o.reasons.push("lying".to_owned());
+        assert_eq!(fill(&form(), &o, None).result, FormResult::TakeOut);
+    }
+
+    #[test]
+    fn only_a_confirmed_material_hides_rows_and_their_defects_still_count() {
+        let value = |text: &str, status: &str| LabelValue {
+            value: text.to_owned(),
+            status: status.to_owned(),
+            sources: Vec::new(),
+            evidence: Vec::new(),
+        };
+        let label = |status: &str, text: &str| {
+            BTreeMap::from([("material".to_owned(), value(text, status))])
+        };
+        assert_eq!(
+            known_material(&label("confirmed", "Aluminium")).as_deref(),
+            Some("aluminium")
+        );
+        for status in ["single", "matched", "conflict"] {
+            assert_eq!(known_material(&label(status, "holz / aluminium")), None);
+        }
+        // The only row of `wood_item` is for wood: on an aluminium ladder its defect is a remark.
+        let mut f = form();
+        f.group[0].rows[2].items = vec!["wood_item".to_owned()];
+        f.group[0].rows[2].by_hand = false;
+        let o = outcome(
+            Verdict::Fail,
+            vec![criterion("wood_item", State::Defect, &["L1-005"])],
+        );
+        let aluminium = fill(&f, &o, Some("aluminium"));
+        assert_eq!(aluminium.groups[0][2].state, RowState::NotApplicable);
+        assert_eq!(aluminium.uncovered.len(), 1);
+        let unknown = fill(
+            &f,
+            &o,
+            known_material(&label("conflict", "holz / aluminium")).as_deref(),
+        );
+        assert_eq!(unknown.groups[0][2].state, RowState::Defect);
+        assert!(unknown.uncovered.is_empty());
     }
 
     #[test]

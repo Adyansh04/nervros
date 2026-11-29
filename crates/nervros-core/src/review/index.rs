@@ -261,6 +261,27 @@ impl ImageIndex {
         self.flags.iter().any(|f| f == flag)
     }
 
+    /// The register keys of the readable codes, each once, in the order read.
+    #[must_use]
+    pub fn readable_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        for c in self.codes.iter().filter(|c| c.readable) {
+            let key = super::register::code_key(&c.kind, c.id, &c.payload);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// The register key of the label when exactly one distinct readable code was read: two
+    /// different codes name no object.
+    #[must_use]
+    pub fn single_key(&self) -> Option<String> {
+        let mut keys = self.readable_keys();
+        (keys.len() == 1).then(|| keys.remove(0))
+    }
+
     /// The frame with this id.
     #[must_use]
     pub fn frame(&self, id: &str) -> Option<&Frame> {
@@ -378,5 +399,26 @@ pub(crate) mod tests {
         let read: ImageIndex = serde_json::from_value(old).unwrap();
         assert!(read.gaps.is_empty());
         assert_eq!(read.unseen().len(), 4);
+    }
+
+    #[test]
+    fn only_one_distinct_readable_code_names_the_object() {
+        let code = |id: i64, readable: bool| Code {
+            kind: "apriltag".to_owned(),
+            id,
+            payload: String::new(),
+            readable,
+            frame: "L1-001".to_owned(),
+            corners_px: None,
+            position_map: None,
+        };
+        let mut index: ImageIndex =
+            serde_json::from_value(serde_json::json!({ "object": "L1", "frames": [] })).unwrap();
+        assert_eq!(index.single_key(), None);
+        index.codes = vec![code(17, true), code(17, true), code(18, false)];
+        assert_eq!(index.single_key().as_deref(), Some("apriltag:17"));
+        index.codes.push(code(18, true));
+        assert_eq!(index.single_key(), None);
+        assert_eq!(index.readable_keys(), ["apriltag:17", "apriltag:18"]);
     }
 }
