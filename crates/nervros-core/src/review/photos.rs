@@ -6,13 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::ReviewFiles;
 use super::ask::{self, Said};
 use super::checklist::Item;
 use super::passes::Asker;
+use super::{ReviewFiles, safe_id};
 use crate::llm::{ImageInput, Shot};
 use crate::providers::Role;
 
@@ -44,6 +45,27 @@ impl Photo {
     }
 }
 
+/// Why each photo of the list `folder` holds cannot be asked, by id: an id that is no file name
+/// or an image that cannot be opened. Checked before the first paid call, so no photo is paid
+/// for and then lost.
+#[must_use]
+pub fn unaskable(photos: &[Photo], folder: &Path) -> BTreeMap<String, String> {
+    photos
+        .iter()
+        .filter_map(|p| {
+            let why = if safe_id(&p.id) {
+                let path = folder.join(&p.file);
+                image::image_dimensions(&path)
+                    .err()
+                    .map(|e| format!("{}: {e}", path.display()))?
+            } else {
+                "the photo id is no safe file name".to_owned()
+            };
+            Some((p.id.clone(), why))
+        })
+        .collect()
+}
+
 /// What the models said of one photo.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PhotoAnswer {
@@ -65,6 +87,18 @@ pub struct PhotoAnswer {
     pub failed: Option<String>,
 }
 
+impl PhotoAnswer {
+    /// The answer of a photo that could not be asked, `why`: scored as failed, never as sound.
+    #[must_use]
+    pub fn failure(photo: &str, why: String) -> Self {
+        Self {
+            photo: photo.to_owned(),
+            failed: Some(why),
+            ..Self::default()
+        }
+    }
+}
+
 /// Asks one photo every item a photo can show, once more with the reason when the reply does not
 /// pass the review's checks.
 pub async fn ask_photo(
@@ -77,9 +111,11 @@ pub async fn ask_photo(
     let items: Vec<&Item> = files.checklist.items.iter().filter(|i| i.asked()).collect();
     let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
     let preamble = files.prompts.preamble(noun, &ask::items_text(&items));
-    let mut prompt = files.prompts.task(noun, &photo.id, "photo", "")
-        + "\nThis is one photo of a real ladder, not a robot's view: answer from it alone, and a \
-           part it does not show is cannot_see.";
+    let mut prompt = format!(
+        "{}\nThis is one photo of a real {noun}, not a robot's view: answer from it alone, and a \
+         part it does not show is cannot_see.",
+        files.prompts.task(noun, &photo.id, "photo", "")
+    );
     let letters = ["A".to_owned()];
     let shots = vec![Shot {
         label: "Image A: the photo".to_owned(),
@@ -218,6 +254,23 @@ mod tests {
             usd: 0.01,
             ..PhotoAnswer::default()
         }
+    }
+
+    #[test]
+    fn a_photo_that_cannot_be_read_is_named_before_any_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        image::RgbImage::new(4, 4)
+            .save(dir.path().join("images_a.jpg"))
+            .unwrap();
+        let mut good = photo("a", "FAIL", "feet: missing");
+        good.file = "images_a.jpg".to_owned();
+        let missing = photo("b", "FAIL", "feet: missing");
+        let unsafe_id = photo("../c", "FAIL", "feet: missing");
+        let bad = unaskable(&[good, missing, unsafe_id], dir.path());
+        assert_eq!(bad.keys().collect::<Vec<_>>(), ["../c", "b"]);
+        let failed = PhotoAnswer::failure("b", bad["b"].clone());
+        let s = score(&[photo("b", "FAIL", "feet: missing")], &[failed]);
+        assert_eq!((s.answered, s.failed, s.false_ok), (0, 1, 0));
     }
 
     #[test]
