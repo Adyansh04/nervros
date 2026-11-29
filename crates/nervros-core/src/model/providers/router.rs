@@ -184,6 +184,19 @@ impl Router {
             .map(Skip::Refused)
     }
 
+    /// Whether a call outside a role's chain (a request made directly to `model_id`) may go to
+    /// it: the same checks as for a chain's models, vision, privacy mode, budget and limits.
+    ///
+    /// # Errors
+    ///
+    /// The [`Skip`] that passes the model over.
+    pub fn check(&self, model_id: &str, need: Need, now: SystemTime) -> Result<(), Skip> {
+        match self.config.model(model_id) {
+            Some(model) => self.skip_reason(model, need, now).map_or(Ok(()), Err),
+            None => Ok(()),
+        }
+    }
+
     /// The models to try for a call, in order, and the ones passed over with the reason.
     #[must_use]
     pub fn candidates(
@@ -488,6 +501,27 @@ mod tests {
         let (take, skipped) = r.candidates(Role::Routine, Need::default(), SystemTime::now());
         assert_eq!(ids(&take), ["big", "local9b"]);
         assert_eq!(skipped, [("text".to_owned(), Skip::Privacy)]);
+    }
+
+    #[test]
+    fn a_direct_call_meets_the_checks_a_chain_does() {
+        let now = SystemTime::now();
+        let image = Need {
+            vision: true,
+            ..Need::default()
+        };
+        let home = router(PrivacyMode::Home);
+        assert_eq!(home.check("big", image, now), Err(Skip::Privacy));
+        assert_eq!(home.check("local9b", image, now), Ok(()));
+        assert_eq!(
+            router(PrivacyMode::Sim).check("text", image, now),
+            Err(Skip::NoVision)
+        );
+        home.park("local9b", now, Duration::from_secs(30));
+        assert!(matches!(
+            home.check("local9b", image, now),
+            Err(Skip::Refused(Refused::Parked(_)))
+        ));
     }
 
     #[test]

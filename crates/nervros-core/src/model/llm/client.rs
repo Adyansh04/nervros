@@ -113,6 +113,21 @@ impl Llm {
         why
     }
 
+    /// The models of `role`'s chain a dollar limit cannot count: not local and without a price,
+    /// their calls read as free.
+    #[must_use]
+    pub fn unpriced(&self, role: Role) -> Vec<String> {
+        let config = self.router.config();
+        config
+            .roles
+            .chain(role)
+            .iter()
+            .filter_map(|id| config.model(id))
+            .filter(|m| m.price.is_none() && !m.privacy.local)
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
     /// The router, for quota display and pool updates.
     #[must_use]
     pub fn router(&self) -> &Router {
@@ -297,6 +312,16 @@ impl Llm {
                 "decisions need a Gemini provider".to_owned(),
             ));
         }
+        // The checks every other call meets: photos never leave this machine in the home mode.
+        let need = Need {
+            vision: input
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "image")),
+            ..Need::default()
+        };
+        self.router
+            .check(model_id, need, SystemTime::now())
+            .map_err(|skip| fail(&provider.id, format!("passed over ({skip:?})")))?;
         if let Some(why) = self.missing_keys.get(&provider.id) {
             return Err(fail(&provider.id, why.clone()));
         }
@@ -331,19 +356,25 @@ impl Llm {
             .send()
             .await
             .map_err(|e| fail(&provider.id, without_provider_body(&e.to_string())))?;
+        // The status first: a 429 from a proxy may have no JSON body, and still parks the model.
         let status = response.status();
-        let answer: serde_json::Value = response
-            .json()
+        let text = response
+            .text()
             .await
-            .map_err(|e| fail(&provider.id, e.to_string()))?;
+            .map_err(|e| fail(&provider.id, without_provider_body(&e.to_string())))?;
+        let answer: Option<serde_json::Value> = serde_json::from_str(&text).ok();
         if !status.is_success() {
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                self.router
-                    .park(model_id, SystemTime::now(), Duration::from_mins(1));
+                self.router.park(model_id, SystemTime::now(), DEFAULT_PARK);
             }
-            let said = answer["error"]["message"].as_str().unwrap_or_default();
+            let said = answer
+                .as_ref()
+                .and_then(|a| a["error"]["message"].as_str())
+                .unwrap_or_default();
             return Err(fail(&provider.id, format!("HTTP {status}: {said}")));
         }
+        let answer =
+            answer.ok_or_else(|| fail(&provider.id, "the answer is not JSON".to_owned()))?;
         let tokens = answer["usage"]["total_input_tokens"].as_u64().unwrap_or(0);
         self.router.record_spend(
             model_id,
