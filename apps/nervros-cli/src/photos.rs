@@ -48,9 +48,7 @@ pub async fn review_photos(profile_path: &Path, args: Args) -> Result<()> {
         .with_context(|| format!("reading {}", args.list.display()))?;
     let list: Vec<Photo> = serde_json::from_str(&text).context("parsing the photo list")?;
     let folder = args.list.parent().unwrap_or(Path::new("."));
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let stamp = nervros_core::unix_secs(std::time::SystemTime::now());
     let out = folder.join("review-photos").join(stamp.to_string());
     std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
     let llm = Llm::new(super::router(profile_path)?);
@@ -86,7 +84,10 @@ pub async fn review_photos(profile_path: &Path, args: Args) -> Result<()> {
             answer
                 .failed
                 .as_deref()
-                .map_or_else(String::new, |why| format!(" (failed: {why})"))
+                .map_or_else(String::new, |why| format!(
+                    " (failed: {})",
+                    crate::printable(why, " ")
+                ))
         );
         answers.push(answer);
     }

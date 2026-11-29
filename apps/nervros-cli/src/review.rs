@@ -155,7 +155,7 @@ pub async fn review(profile_path: &Path, args: Args) -> Result<()> {
         match result {
             Ok(verdict) => summary(&verdict),
             Err(e) => {
-                eprintln!("{id}: {e:#}");
+                eprintln!("{id}: {}", crate::printable(&format!("{e:#}"), " "));
                 failed.push(id.as_str());
             }
         }
@@ -174,9 +174,7 @@ pub async fn review(profile_path: &Path, args: Args) -> Result<()> {
 /// A folder for replaying `objects` of `run` beside it, `<run>/replays/<time>/`: the evidence
 /// linked, each object's review folder (its call logs and decisions) copied.
 fn replay_folder(run: &Path, config: &ReviewConfig, objects: &[String]) -> Result<PathBuf> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let stamp = nervros_core::unix_secs(std::time::SystemTime::now());
     let to = run.join("replays").join(stamp.to_string());
     std::fs::create_dir_all(&to).with_context(|| format!("creating {}", to.display()))?;
     let run_abs =
@@ -253,9 +251,9 @@ fn summary(verdict: &VerdictFile) {
         verdict.object, o.verdict, o.final_verdict, verdict.calls, verdict.usd, verdict.seconds
     );
     for reason in &o.reasons {
-        println!("  fails: {reason}");
+        println!("  fails: {}", crate::printable(reason, " "));
     }
     for unmet in &o.unmet {
-        println!("  unmet: {}", unmet.sentence);
+        println!("  unmet: {}", crate::printable(&unmet.sentence, " "));
     }
 }

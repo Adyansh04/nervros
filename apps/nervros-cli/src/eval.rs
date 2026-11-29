@@ -18,13 +18,13 @@ use anyhow::{Context as _, Result};
 use nervros_core::evalcase::{Case, Said, Seen, Suite, Truth, judge, say, untestable};
 use nervros_core::profile::Profile;
 use nervros_core::providers::{ModelsConfig, ProviderKind};
+use nervros_core::review::store::sha256;
 use nervros_core::session::Command;
 use nervros_ros::RobotPort;
 use nervros_ros::scripted::ScriptedRobot;
 use nervros_ros::tf::Transform;
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
 /// The robot's estimate and the simulator's truth further apart than this are worth a note.
 const DRIFT_M: f64 = 0.25;
@@ -107,7 +107,7 @@ pub(crate) async fn run(
         nervros: checkout(),
         profile: profile_path.display().to_string(),
         suite: suite_path.display().to_string(),
-        suite_sha256: hex(&Sha256::digest(text.as_bytes()))[..12].to_owned(),
+        suite_sha256: sha256(text.as_bytes())[..12].to_owned(),
         robot: options.robot.clone(),
         repeat: options.repeat,
         models: describe_models(&models, &options.models).await,
@@ -203,13 +203,6 @@ fn save(out: &Path, provenance: &Provenance, trials: &[Trial]) -> Result<()> {
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-
 /// The NervROS checkout this binary was built in, as it is now: its version, commit, and whether
 /// it has changes not committed.
 fn checkout() -> String {
@@ -279,7 +272,7 @@ async fn server_props(base_url: &str) -> Option<Value> {
         "build": props["build_info"],
         "model_path": props["model_path"],
         "context": props["default_generation_settings"]["n_ctx"],
-        "template_sha256": hex(&Sha256::digest(template.as_bytes()))[..12],
+        "template_sha256": sha256(template.as_bytes())[..12],
     }))
 }
 
@@ -354,7 +347,7 @@ async fn run_trial(
         if passed {
             String::new()
         } else {
-            format!(": {}", problems.join("; "))
+            format!(": {}", crate::printable(&problems.join("; "), " "))
         }
     );
     Ok(Trial {

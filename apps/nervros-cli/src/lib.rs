@@ -245,7 +245,6 @@ enum Command {
     },
 }
 
-/// The profile at `path`.
 /// `text` with its control characters escaped, so logged or world text cannot move the cursor,
 /// colour the terminal or forge a line of its own; a newline becomes `newline`.
 fn printable(text: &str, newline: &str) -> String {
@@ -260,6 +259,7 @@ fn printable(text: &str, newline: &str) -> String {
     out
 }
 
+/// The profile at `path`.
 fn load(path: &Path) -> Result<Profile> {
     Profile::load(path).context("loading the profile")
 }
@@ -559,10 +559,23 @@ async fn ask(profile: &Path, prompt: &str, role: Role, images: Vec<PathBuf>) -> 
             schema: None,
         })
         .await?;
-    println!("{}", answer.text);
+    println!("{}", printable(&answer.text, "\n"));
     eprintln!(
         "[{} | {} in, {} out]",
         answer.model, answer.input_tokens, answer.output_tokens
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::printable;
+
+    #[test]
+    fn control_characters_in_model_text_are_escaped() {
+        assert_eq!(
+            printable("a\x1b[31mred\x07\nb", "|"),
+            "a\\u{1b}[31mred\\u{7}|b"
+        );
+    }
 }
