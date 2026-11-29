@@ -19,6 +19,18 @@ pub struct RulesConfig {
     pub min_defect_votes: usize,
     /// Independent screening answers (image sets) that must say ok.
     pub min_ok_answers: usize,
+    /// The share of a criterion's answers that must say defect for it to be DEFECT even when the
+    /// votes and confidence are met; below it the criterion is uncertain (`NEEDS_REVIEW` at most),
+    /// never ok. 0 turns it off.
+    #[serde(default)]
+    pub min_defect_share: f64,
+    /// Checklist items a matched library model without that part makes not applicable.
+    #[serde(default)]
+    pub model_part_items: Vec<String>,
+    /// The worst fit error of a matched model, m, that still counts as a good fit for
+    /// `model_part_items`; none leaves the model-based rule off.
+    #[serde(default)]
+    pub model_fit_max_error_m: Option<f64>,
     /// The confidence an ok needs.
     pub ok_confidence: Confidence,
     /// Whether every pass needs the confirming model's ok.
@@ -328,6 +340,9 @@ pub struct Inputs<'a> {
     pub findings: &'a [Finding],
     /// The label codes the index lists.
     pub codes: &'a [Code],
+    /// The parts (checklist item ids) of the library model matched with a good fit; none when no
+    /// model was matched well, and the type-based rule alone applies.
+    pub model_parts: Option<&'a BTreeSet<String>>,
     /// The register, if the site gave one.
     pub register: Option<&'a Register>,
     /// The operator's decisions, oldest first.
@@ -590,13 +605,28 @@ fn criterion(i: &Inputs, item: &Item, kind: Option<&str>, max_sides: usize) -> C
         );
     }
 
+    // A part the matched model lacks is not there to inspect: a defect claimed on it (a model
+    // taking the cross bracing for spreaders) is no finding.
+    if i.model_parts.is_some_and(|parts| !parts.contains(&item.id))
+        && i.rules.model_part_items.contains(&item.id)
+    {
+        return make(
+            State::NotApplicable,
+            1.0,
+            "the matched model has no such part".to_owned(),
+        );
+    }
+
     let defects: Vec<&&Finding> = answers
         .iter()
         .filter(|f| f.status == Status::Defect)
         .collect();
     let votes: BTreeSet<(Pass, ImageSet)> = defects.iter().map(|f| (f.pass, f.set)).collect();
     let sure = defects.iter().any(|f| f.confidence >= Confidence::Medium);
-    if votes.len() >= i.rules.min_defect_votes && sure {
+    if votes.len() >= i.rules.min_defect_votes
+        && sure
+        && share(defects.len()) >= i.rules.min_defect_share
+    {
         let said = defects
             .iter()
             .find(|f| !f.observation.is_empty())
@@ -616,8 +646,9 @@ fn criterion(i: &Inputs, item: &Item, kind: Option<&str>, max_sides: usize) -> C
         "no answer".to_owned()
     } else if !defects.is_empty() {
         format!(
-            "{} answer(s) saw a defect the others did not confirm",
-            defects.len()
+            "{} of {} answer(s) saw a defect the others did not confirm",
+            defects.len(),
+            answers.len()
         )
     } else if answers.iter().any(|f| f.status == Status::NoAnswer) {
         "a model gave no usable answer".to_owned()
@@ -863,6 +894,7 @@ mod tests {
         register: Option<Register>,
         decisions: Vec<Decision>,
         complete: bool,
+        model_parts: Option<BTreeSet<String>>,
         rules: RulesConfig,
     }
 
@@ -876,6 +908,7 @@ mod tests {
                 register: Some(register("2027-05-02")),
                 decisions: Vec::new(),
                 complete: true,
+                model_parts: None,
                 rules: rules(),
             }
         }
@@ -893,6 +926,7 @@ mod tests {
                 types: &self.types,
                 findings: &self.findings,
                 codes: &self.codes,
+                model_parts: self.model_parts.as_ref(),
                 register: self.register.as_ref(),
                 decisions: &self.decisions,
                 today: "2026-11-18",
@@ -985,6 +1019,73 @@ mod tests {
             f.confidence = Confidence::Low;
         }
         assert_eq!(state(&case.run(), "feet"), State::Uncertain);
+    }
+
+    #[test]
+    fn a_weak_defect_share_is_not_a_fail_and_never_a_pass() {
+        // 2 defects among 6 answers (0.33), as a Layher's feet were: below the share it is open.
+        let mut case = Case::sound();
+        case.rules.min_defect_share = 0.5;
+        case.findings
+            .push(answer("feet", Status::Defect, Pass::Screening, ImageSet::A));
+        case.findings
+            .push(answer("feet", Status::Defect, Pass::Zoom, ImageSet::A));
+        case.findings
+            .push(answer("feet", Status::Ok, Pass::Zoom, ImageSet::B));
+        case.findings
+            .push(answer("feet", Status::Ok, Pass::Recheck, ImageSet::B));
+        let o = case.run();
+        assert_eq!(state(&o, "feet"), State::Uncertain);
+        assert_eq!(o.verdict, Verdict::NeedsReview);
+        assert!(keys(&o).contains(&"feet"));
+        // The same answers with the share off fail, as before.
+        case.rules.min_defect_share = 0.0;
+        assert_eq!(case.run().verdict, Verdict::Fail);
+        // A clear defect (3 of 4) stays a fail.
+        let mut case = Case::sound();
+        case.rules.min_defect_share = 0.5;
+        case.findings.retain(|f| f.item != "feet");
+        for (p, s) in [
+            (Pass::Screening, ImageSet::A),
+            (Pass::Screening, ImageSet::B),
+            (Pass::Zoom, ImageSet::A),
+        ] {
+            case.findings.push(answer("feet", Status::Defect, p, s));
+        }
+        case.findings
+            .push(answer("feet", Status::Ok, Pass::Confirm, ImageSet::All));
+        assert_eq!(case.run().verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn a_matched_model_without_the_part_makes_its_item_not_applicable() {
+        let mut case = Case::sound();
+        case.rules.model_part_items = vec!["spreaders".to_owned()];
+        case.findings.retain(|f| f.item != "spreaders");
+        case.model_parts = Some(["feet".to_owned()].into());
+        let o = case.run();
+        assert_eq!(state(&o, "spreaders"), State::NotApplicable);
+        assert_eq!(o.verdict, Verdict::Pass);
+        // Without a good match the type-based rule alone applies: a step ladder has spreaders.
+        case.model_parts = None;
+        assert_eq!(state(&case.run(), "spreaders"), State::Uncertain);
+        // A model having the part, or an item not listed, changes nothing.
+        case.model_parts = Some(["feet".to_owned(), "spreaders".to_owned()].into());
+        assert_eq!(state(&case.run(), "spreaders"), State::Uncertain);
+        case.model_parts = Some(BTreeSet::new());
+        case.rules.model_part_items.clear();
+        assert_eq!(state(&case.run(), "spreaders"), State::Uncertain);
+        // Defect claims on a part the model lacks are no finding either.
+        case.rules.model_part_items = vec!["spreaders".to_owned()];
+        case.findings.push(answer(
+            "spreaders",
+            Status::Defect,
+            Pass::Screening,
+            ImageSet::A,
+        ));
+        case.findings
+            .push(answer("spreaders", Status::Defect, Pass::Zoom, ImageSet::A));
+        assert_eq!(state(&case.run(), "spreaders"), State::NotApplicable);
     }
 
     #[test]

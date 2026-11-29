@@ -61,6 +61,27 @@ pub fn load(dir: &Path) -> Vec<ModelEntry> {
     entries
 }
 
+/// The parts (checklist item ids) of the library model the localizer matched, when the match fits
+/// within `max_error_m` and the model is a sound one (a defective variant lacks a part by
+/// design, which is a finding, not a fact of the type); none otherwise, or when `max_error_m` is
+/// none.
+#[must_use]
+pub fn matched_parts(
+    dir: Option<&Path>,
+    matched: Option<&super::index::MatchedModel>,
+    max_error_m: Option<f64>,
+) -> Option<std::collections::BTreeSet<String>> {
+    let (m, max) = (matched?, max_error_m?);
+    if m.error_m > max {
+        return None;
+    }
+    let entry = load(dir?).into_iter().find(|e| e.name == m.name)?;
+    entry
+        .defects
+        .is_empty()
+        .then(|| entry.parts.into_keys().collect())
+}
+
 /// An object's extent as the model sees it: height along its own up axis, then length and width.
 /// A box at least half as high as it is long stands (an open three-step ladder spreads about as
 /// far as it is high); a lower one lies with its height along the box's longer side.
