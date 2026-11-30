@@ -14,9 +14,11 @@ use nervros_core::providers::{Role, free_only, openrouter};
 #[cfg(feature = "ros")]
 mod eval;
 mod mcp;
+mod photos;
 #[cfg(feature = "ros")]
 mod record;
 mod records;
+mod review;
 #[cfg(feature = "ros")]
 mod robot;
 
@@ -107,6 +109,12 @@ enum Command {
         #[arg(long, conflicts_with = "robot")]
         live: bool,
     },
+    /// Review a run's objects against the profile's checklist ([review]): every object with an
+    /// image index, or one; --replay answers from the call logs, --rules-only re-runs the rules.
+    Review(review::Args),
+    /// Ask photos of real objects the review's checklist, one at a time, and score the answers
+    /// against their labels (paid calls: --max-usd caps them).
+    ReviewPhotos(photos::Args),
     /// Print a session log as it happened: a `.ndjson` path, or `last`.
     Replay {
         /// The log.
@@ -237,7 +245,6 @@ enum Command {
     },
 }
 
-/// The profile at `path`.
 /// `text` with its control characters escaped, so logged or world text cannot move the cursor,
 /// colour the terminal or forge a line of its own; a newline becomes `newline`.
 fn printable(text: &str, newline: &str) -> String {
@@ -252,6 +259,7 @@ fn printable(text: &str, newline: &str) -> String {
     out
 }
 
+/// The profile at `path`.
 fn load(path: &Path) -> Result<Profile> {
     Profile::load(path).context("loading the profile")
 }
@@ -348,6 +356,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Review(args) => review::review(&cli.profile, args).await,
+        Command::ReviewPhotos(args) => photos::review_photos(&cli.profile, args).await,
         Command::Replay { log } => records::replay(&log),
         Command::Missions { id, limit } => records::missions(&cli.profile, id.as_deref(), limit),
         Command::Digest { hours } => records::digest(&cli.profile, hours),
@@ -546,12 +556,26 @@ async fn ask(profile: &Path, prompt: &str, role: Role, images: Vec<PathBuf>) -> 
             preamble: "You are NervROS, a robot's assistant. Be brief.",
             prompt,
             images,
+            schema: None,
         })
         .await?;
-    println!("{}", answer.text);
+    println!("{}", printable(&answer.text, "\n"));
     eprintln!(
         "[{} | {} in, {} out]",
         answer.model, answer.input_tokens, answer.output_tokens
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::printable;
+
+    #[test]
+    fn control_characters_in_model_text_are_escaped() {
+        assert_eq!(
+            printable("a\x1b[31mred\x07\nb", "|"),
+            "a\\u{1b}[31mred\\u{7}|b"
+        );
+    }
 }

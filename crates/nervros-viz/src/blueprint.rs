@@ -168,6 +168,23 @@ pub(super) struct Layout {
     /// Until when a plot the operator asked for keeps the strip: a mission it was asked to watch
     /// would take it over.
     plots_until: Mutex<Option<Instant>>,
+    /// One object shown alone, for its report, in place of the whole layout.
+    focus: Mutex<Option<FocusView>>,
+}
+
+/// A view of one object alone: where it is drawn and how the eye frames it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct FocusView {
+    /// The view's title.
+    pub(super) name: String,
+    /// The entity the view is rooted at.
+    pub(super) origin: String,
+    /// The model's box centre, m, in its own frame.
+    pub(super) centre: [f32; 3],
+    /// Its largest size, m.
+    pub(super) reach: f32,
+    /// Its lowest point, m.
+    pub(super) floor: f32,
 }
 
 impl Layout {
@@ -180,6 +197,7 @@ impl Layout {
             follow: AtomicBool::new(false),
             strip: AtomicUsize::new(AGENT_TAB),
             plots_until: Mutex::new(None),
+            focus: Mutex::new(None),
         }
     }
 
@@ -189,10 +207,20 @@ impl Layout {
         let bounds = *lock(&self.bounds);
         *lock(&self.framed) = bounds;
         let strip = self.strip.load(Ordering::Relaxed);
-        let root = panes(&self.cameras, bounds, self.following(), strip);
+        let focus = lock(&self.focus).clone();
+        let root = focus.as_ref().map_or_else(
+            || panes(&self.cameras, bounds, self.following(), strip),
+            focus_pane,
+        );
         if let Err(e) = send(&self.rec, &root) {
             tracing::debug!(error = %e, "the viewer layout was not sent");
         }
+    }
+
+    /// Shows one object alone in place of the layout, or the layout again.
+    pub(super) fn focus(&self, view: Option<FocusView>) {
+        *lock(&self.focus) = view;
+        self.send();
     }
 
     pub(super) fn follow(&self, on: bool) {
@@ -340,6 +368,39 @@ fn panes(
         vec![world, cameras, strip],
         &[3.0, 1.1, 1.0],
     )
+}
+
+/// One object alone: a 3D view rooted at it, a fine grid at its floor, and the eye in front of it,
+/// to its left and a little above, far enough back that all of it is in view.
+fn focus_pane(view: &FocusView) -> Pane {
+    let [x, y, z] = view.centre;
+    let distance = (1.6 * view.reach).max(1.2);
+    let eye = EyeControls3D::new()
+        .with_kind(Eye3DKind::Orbital)
+        .with_position([x + 0.8 * distance, y - 0.55 * distance, z + 0.35 * distance])
+        .with_look_target(view.centre)
+        .with_eye_up([0.0, 0.0, 1.0]);
+    let view = Pane::view("3D", &view.name, &view.origin)
+        .with(
+            "Background",
+            &Background::new(BackgroundKind::SolidColor).with_color(rgb(WORLD_BACKGROUND)),
+        )
+        .with(
+            "LineGrid3D",
+            &LineGrid3D::new()
+                .with_visible(true)
+                .with_spacing(0.25)
+                // Half a centimetre under the model, as the world grid is under the map.
+                .with_plane(rerun::components::Plane3D::new(
+                    [0.0, 0.0, 1.0],
+                    view.floor - 0.005,
+                ))
+                .with_stroke_width(1.0)
+                .with_color(rerun::Color::from_unmultiplied_rgba(255, 255, 255, 20)),
+        )
+        .with("EyeControls3D", &eye);
+    // The viewport's root is a container, never a view.
+    Pane::tabs(vec![view], 0)
 }
 
 /// Where the eye stands and what it looks at, over the map's known extent: south of it and

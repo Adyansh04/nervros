@@ -28,7 +28,6 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 reqwest.workspace = true
-sha2.workspace = true
 futures.workspace = true
 humantime.workspace = true
 tokio = { workspace = true, features = ["signal", "process"] }

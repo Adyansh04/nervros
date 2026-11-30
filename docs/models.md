@@ -103,6 +103,7 @@ privacy = { trains = true }                     # free endpoints may train on wh
 | `stream` | `false` | Its replies appear word by word in the window. |
 | `price` | none | US dollars per million tokens: `input`, `output`, `cache_read`, `cache_write`; needed on a budgeted provider. |
 | `max_tokens` | none | The longest reply, in tokens; needed on `anthropic`, and the bound on a streamed reply. |
+| `max_tokens_field` | none | The request field `max_tokens` goes out in when the API names it otherwise: `"max_completion_tokens"` for OpenAI's reasoning models, which refuse `max_tokens`. Their `reasoning_effort` goes in `params`. |
 
 With `context` set, the conversation is condensed before a turn once it passes half the window.
 Tool results before the operator's newest message are cut to a line, and when that is not enough,
@@ -131,6 +132,8 @@ witness = ["er2-witness"]             # whether frames from before and after a m
 moment = ["er2-moment"]               # which of a run of frames shows it; vision_check confirms
 watch = ["gemini-3.5-flash-lite"]     # whether a frame shows what a watch waits for, every 15 s
 scene_check = ["er2-scene"]           # a plan the checks flagged, against what the cameras show
+review = ["gemini-3.5-flash-lite"]    # [review]: the checklist's items in an object's crops
+review_confirm = ["gemini-3.8-flash"] # [review]: a second model's look before any PASS
 ```
 
 A turn tries its role's models in order. It skips a model that lacks what the turn needs, is over a
@@ -139,6 +142,8 @@ limit, or would break the privacy mode. `[roles]` must be there, even empty.
 - Local models not in the list are tried after the others, except for `segment`, `plan_check` and
   `plan`. For those only the models listed are asked: outlining is a skill few models have, and a
   second opinion from the same model is no second opinion.
+- `review` and `review_confirm` are asked only for the models listed, and may not share a model
+  (a confirmation by the model that screened is none); both are off while their lists are empty.
 - `witness`, `moment` and `watch` left out use `vision_check`'s list. `plan_check` and
   `scene_check` are off while their lists are empty; `scene_check` sees camera frames and
   `plan_check` never does, so text in the scene cannot talk to the plan's critic.

@@ -161,6 +161,7 @@ async fn a_provider_without_its_key_is_passed_over_with_the_reason() {
             preamble: "",
             prompt: "the floor",
             images: Vec::new(),
+            schema: None,
         })
         .await
         .unwrap_err()
@@ -169,6 +170,195 @@ async fn a_provider_without_its_key_is_passed_over_with_the_reason() {
         err.contains("g failed") && err.contains("/nonexistent/gemini.key"),
         "{err}"
     );
+}
+
+/// One HTTP request answered with `reply`, its body sent back on the channel.
+fn answer_once(
+    listener: tokio::net::TcpListener,
+    reply: &'static str,
+) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
+    answer_with(listener, "200 OK", reply)
+}
+
+/// As [`answer_once`], with the status line `status` ("429 Too Many Requests").
+fn answer_with(
+    listener: tokio::net::TcpListener,
+    status: &'static str,
+    reply: &'static str,
+) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (sent, body) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        // Headers, then as many body bytes as Content-Length says.
+        let body_at = loop {
+            let n = socket.read(&mut chunk).await.unwrap();
+            request.extend_from_slice(&chunk[..n]);
+            if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break at + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&request[..body_at]).to_lowercase();
+        let length: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap();
+        while request.len() < body_at + length {
+            let n = socket.read(&mut chunk).await.unwrap();
+            request.extend_from_slice(&chunk[..n]);
+        }
+        let _ = sent.send(serde_json::from_slice(&request[body_at..body_at + length]).unwrap());
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+    body
+}
+
+#[tokio::test]
+async fn a_cap_the_api_names_otherwise_goes_out_under_its_name_with_the_params() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = answer_once(
+        listener,
+        r#"{"id":"c1","object":"chat.completion","created":0,"model":"gpt-x","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}"#,
+    );
+    let config = crate::providers::ModelsConfig::parse(&format!(
+        "[[provider]]\nid = \"openai\"\nkind = \"openai_compat\"\n\
+         base_url = \"http://127.0.0.1:{port}/v1\"\n\
+         [[model]]\nid = \"sol\"\nprovider = \"openai\"\nmodel = \"gpt-x\"\n\
+         max_tokens = 900\nmax_tokens_field = \"max_completion_tokens\"\n\
+         params = {{ reasoning_effort = \"low\" }}\nprivacy = {{ local = true }}\n\
+         [roles]\nsummarise = [\"sol\"]\n"
+    ))
+    .unwrap();
+    let llm = Llm::new(Router::new(
+        config,
+        crate::providers::ledger::Ledger::default(),
+        crate::providers::router::PrivacyMode::Sim,
+    ));
+    let answer = llm
+        .ask(Ask {
+            role: Role::Summarise,
+            preamble: "Be brief.",
+            prompt: "Say ok.",
+            images: Vec::new(),
+            schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer.text, "ok");
+    let sent = body.await.unwrap();
+    assert_eq!(sent["model"], "gpt-x");
+    assert_eq!(sent["max_completion_tokens"], 900, "{sent}");
+    assert_eq!(sent["reasoning_effort"], "low", "{sent}");
+    assert!(sent.get("max_tokens").is_none(), "{sent}");
+    assert!(sent.get("temperature").is_none(), "{sent}");
+}
+
+/// An `Llm` with one Gemini decision model `d` at `port` on this machine (`local` or not), its
+/// key file in `dir`.
+fn decision_llm(
+    port: u16,
+    local: bool,
+    privacy: crate::providers::router::PrivacyMode,
+    dir: &std::path::Path,
+) -> Llm {
+    let key = dir.join("test.key");
+    std::fs::write(&key, "test-key").unwrap();
+    let config = crate::providers::ModelsConfig::parse(&format!(
+        "[[provider]]\nid = \"gemini\"\nkind = \"gemini_interactions\"\n\
+         base_url = \"http://127.0.0.1:{port}\"\nkey = {{ file = \"{}\" }}\n\
+         [[model]]\nid = \"d\"\nprovider = \"gemini\"\nmodel = \"m\"\nvision = true\n\
+         privacy = {{ local = {local} }}\n[roles]\n",
+        key.display()
+    ))
+    .unwrap();
+    Llm::new(Router::new(
+        config,
+        crate::providers::ledger::Ledger::default(),
+        privacy,
+    ))
+}
+
+fn photo_input() -> serde_json::Value {
+    serde_json::json!([{ "type": "text", "text": "t" }, { "type": "image", "data": "AA==" }])
+}
+
+#[tokio::test]
+async fn a_decision_with_photos_is_not_sent_off_the_machine_in_home_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let home = crate::providers::router::PrivacyMode::Home;
+    let err = decision_llm(port, false, home, dir.path())
+        .decide("d", photo_input(), serde_json::json!({}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Privacy"), "{err}");
+    // Nothing connected.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_429_without_a_json_body_parks_the_decision_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _body = answer_with(listener, "429 Too Many Requests", "<html>slow down</html>");
+    let sim = crate::providers::router::PrivacyMode::Sim;
+    let llm = decision_llm(port, false, sim, dir.path());
+    let err = llm
+        .decide("d", photo_input(), serde_json::json!({}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("429"), "{err}");
+    let parked = llm.router().check(
+        "d",
+        crate::providers::router::Need::default(),
+        std::time::SystemTime::now(),
+    );
+    assert!(
+        matches!(
+            parked,
+            Err(crate::providers::router::Skip::Refused(
+                crate::providers::ledger::Refused::Parked(_)
+            ))
+        ),
+        "{parked:?}"
+    );
+}
+
+#[test]
+fn a_model_without_a_price_is_named_unless_it_is_local() {
+    let config = crate::providers::ModelsConfig::parse(
+        "[[provider]]\nid = \"p\"\nkind = \"openai_compat\"\nbase_url = \"http://127.0.0.1:1\"\n\
+         [[model]]\nid = \"free\"\nprovider = \"p\"\nmodel = \"a\"\n\
+         [[model]]\nid = \"priced\"\nprovider = \"p\"\nmodel = \"b\"\n\
+         price = { input = 1.0, output = 2.0, cache_read = 0.1, cache_write = 1.0 }\n\
+         [[model]]\nid = \"local\"\nprovider = \"p\"\nmodel = \"c\"\nprivacy = { local = true }\n\
+         [roles]\nreview = [\"free\", \"priced\", \"local\"]\n",
+    )
+    .unwrap();
+    let llm = Llm::new(Router::new(
+        config,
+        crate::providers::ledger::Ledger::default(),
+        crate::providers::router::PrivacyMode::Sim,
+    ));
+    assert_eq!(llm.unpriced(Role::Review), ["free"]);
+    assert!(llm.unpriced(Role::ReviewConfirm).is_empty());
 }
 
 #[test]

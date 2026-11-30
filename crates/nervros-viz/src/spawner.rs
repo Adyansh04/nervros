@@ -284,6 +284,19 @@ impl Spawner {
             let draw = profile_layer(config, i, &self.robot, &profile.ros.map_frame);
             self.watch(Some(topic), OBJECTS_PERIOD, layer, draw);
         }
+        // The review's object models: each found object as the library's closest model.
+        if let Some(review) = profile.review.clone().map(|r| r.resolved(profile.dir()))
+            && let Some(dir) = review.models.clone()
+        {
+            let layer = self.layer("Object models", "world/models", true);
+            self.tasks.spawn(crate::models::object_models(
+                self.rec.clone(),
+                Arc::clone(&self.robot),
+                review,
+                dir,
+                layer,
+            ));
+        }
     }
 }
 

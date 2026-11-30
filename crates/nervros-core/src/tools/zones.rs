@@ -41,6 +41,9 @@ pub enum Rule {
     KeepOut,
     /// The robot may go in, no faster than this.
     Slow(SpeedLimit),
+    /// The robot stays inside: where no keep-in zone reaches is kept out (a site's boundary
+    /// with openings in its walls).
+    KeepIn,
 }
 
 /// How fast a slow zone lets the robot go.
@@ -113,7 +116,11 @@ impl From<&ZoneConfig> for Zone {
         Self {
             name: z.name.clone(),
             polygon: z.polygon.clone(),
-            rule: z.slow.map_or(Rule::KeepOut, Rule::Slow),
+            rule: if z.keep_in {
+                Rule::KeepIn
+            } else {
+                z.slow.map_or(Rule::KeepOut, Rule::Slow)
+            },
             fixed: true,
         }
     }
@@ -126,17 +133,53 @@ impl Zone {
         self.rule == Rule::KeepOut
     }
 
-    /// Whether a point is inside.
+    /// Whether it keeps the robot in.
     #[must_use]
-    pub fn contains(&self, x: f64, y: f64) -> bool {
-        crate::builtins::inside([x, y], &self.polygon)
+    pub fn keeps_in(&self) -> bool {
+        self.rule == Rule::KeepIn
     }
 
-    /// How far along a straight move from `from` to `to` it first enters this zone, none when it
-    /// never does. A move that starts inside is the way out: it enters only where it comes back
-    /// in, or at 0 when it never leaves.
+    /// Where a point it keeps the robot from lies, for a sentence: "inside the keep-out zone
+    /// `stairs`", or "outside the keep-in zone `site`".
     #[must_use]
-    pub fn entered(&self, from: (f64, f64), to: (f64, f64)) -> Option<f64> {
+    pub fn kept_from(&self) -> String {
+        if self.keeps_in() {
+            format!("outside the keep-in zone `{}`", self.name)
+        } else {
+            format!("inside the keep-out zone `{}`", self.name)
+        }
+    }
+
+    /// What a move that breaks it does, for a sentence: "enter the keep-out zone `stairs`", or
+    /// "leave the keep-in zone `site`".
+    #[must_use]
+    pub fn broken_by(&self) -> String {
+        if self.keeps_in() {
+            format!("leave the keep-in zone `{}`", self.name)
+        } else {
+            format!("enter the keep-out zone `{}`", self.name)
+        }
+    }
+
+    /// How far along a straight move from `from` to `to` it crosses this zone's edge on the way
+    /// out, each time, nearest first.
+    #[must_use]
+    pub fn exits(&self, from: (f64, f64), to: (f64, f64)) -> Vec<f64> {
+        let length = (to.0 - from.0).hypot(to.1 - from.1);
+        let mut inside = self.contains(from.0, from.1);
+        let mut out = Vec::new();
+        for share in self.crossings(from, to) {
+            if inside {
+                out.push(share * length);
+            }
+            inside = !inside;
+        }
+        out
+    }
+
+    /// Where a straight move from `from` to `to` meets the zone's edges, as shares of the move,
+    /// nearest first, a corner counted once.
+    fn crossings(&self, from: (f64, f64), to: (f64, f64)) -> Vec<f64> {
         let (dx, dy) = (to.0 - from.0, to.1 - from.1);
         let corners = self.polygon.len();
         let mut crossings: Vec<f64> = (0..corners)
@@ -156,7 +199,22 @@ impl Zone {
         crossings.sort_by(f64::total_cmp);
         // Through a corner the move meets both its edges at once.
         crossings.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-        let length = dx.hypot(dy);
+        crossings
+    }
+
+    /// Whether a point is inside.
+    #[must_use]
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        crate::builtins::inside([x, y], &self.polygon)
+    }
+
+    /// How far along a straight move from `from` to `to` it first enters this zone, none when it
+    /// never does. A move that starts inside is the way out: it enters only where it comes back
+    /// in, or at 0 when it never leaves.
+    #[must_use]
+    pub fn entered(&self, from: (f64, f64), to: (f64, f64)) -> Option<f64> {
+        let crossings = self.crossings(from, to);
+        let length = (to.0 - from.0).hypot(to.1 - from.1);
         if self.contains(from.0, from.1) {
             return match crossings.get(1) {
                 Some(back_in) => Some(back_in * length),
@@ -196,6 +254,22 @@ impl Zone {
         }
         Ok(())
     }
+}
+
+/// A number that changes when the map's cells or geometry do.
+fn fingerprint(map: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    map["info"].to_string().hash(&mut hasher);
+    map["data"].to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The first keep-in zone, when keep-in zones are set and none of them holds `(x, y)`.
+fn outside_keep_in<'z>(zones: &[&'z Zone], x: f64, y: f64) -> Option<&'z Zone> {
+    let mut keep_in = zones.iter().copied().filter(|z| z.keeps_in()).peekable();
+    let first = *keep_in.peek()?;
+    (!keep_in.any(|z| z.contains(x, y))).then_some(first)
 }
 
 /// The operator's zones kept in `file`, each read on its own: one entry a hand edit or another
@@ -276,6 +350,15 @@ impl Zones {
         self.all().into_iter().filter(Zone::keeps_out).collect()
     }
 
+    /// The zones that bound where the robot may go, keep-out and keep-in.
+    #[must_use]
+    pub fn fences(&self) -> Vec<Zone> {
+        self.all()
+            .into_iter()
+            .filter(|z| z.keeps_out() || z.keeps_in())
+            .collect()
+    }
+
     /// The slow zones a point is in, and the share of the top speed the slowest of them allows.
     #[must_use]
     pub fn slow_at(&self, x: f64, y: f64) -> Option<(Zone, f64)> {
@@ -284,7 +367,7 @@ impl Zones {
                 .filter(|z| z.contains(x, y))
                 .filter_map(|z| match z.rule {
                     Rule::Slow(limit) => limit.percent(self.top_mps).map(|p| (z, p)),
-                    Rule::KeepOut => None,
+                    Rule::KeepOut | Rule::KeepIn => None,
                 })
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(z, p)| (z.clone(), p))
@@ -327,19 +410,50 @@ impl Zones {
         self.version.subscribe()
     }
 
-    /// The keep-out zone a point is in, if any.
+    /// The zone that keeps the robot from a point: a keep-out zone it is in, or, when keep-in
+    /// zones are set and none holds it, the first keep-in zone.
     #[must_use]
     pub fn at(&self, x: f64, y: f64) -> Option<Zone> {
-        self.find(|mut zones| zones.find(|z| z.keeps_out() && z.contains(x, y)).cloned())
+        self.find(|zones| {
+            let zones: Vec<&Zone> = zones.collect();
+            zones
+                .iter()
+                .copied()
+                .find(|z| z.keeps_out() && z.contains(x, y))
+                .or_else(|| outside_keep_in(&zones, x, y))
+                .cloned()
+        })
     }
 
-    /// The first keep-out zone a straight move from `a` to `b` enters, and how far along it does.
+    /// The first zone a straight move from `a` to `b` breaks, and how far along it does: where it
+    /// enters a keep-out zone, or leaves the keep-in zones (a move from one into another does not
+    /// leave them).
     #[must_use]
     pub fn crossed(&self, a: (f64, f64), b: (f64, f64)) -> Option<(Zone, f64)> {
         self.find(|zones| {
-            zones
+            let zones: Vec<&Zone> = zones.collect();
+            let length = (b.0 - a.0).hypot(b.1 - a.1);
+            // Just past an exit: outside every keep-in zone, or into another.
+            let gone = |d: f64| {
+                let t = if length > 0.0 {
+                    ((d + 1e-6) / length).min(1.0)
+                } else {
+                    1.0
+                };
+                outside_keep_in(&zones, a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)).is_some()
+            };
+            let entered = zones
+                .iter()
                 .filter(|z| z.keeps_out())
-                .filter_map(|z| z.entered(a, b).map(|d| (z, d)))
+                .filter_map(|z| z.entered(a, b).map(|d| (*z, d)));
+            let left = zones.iter().filter(|z| z.keeps_in()).flat_map(|z| {
+                z.exits(a, b)
+                    .into_iter()
+                    .filter(|d| gone(*d))
+                    .map(move |d| (*z, d))
+            });
+            entered
+                .chain(left)
                 .min_by(|x, y| x.1.total_cmp(&y.1))
                 .map(|(z, d)| (z.clone(), d))
         })
@@ -481,6 +595,9 @@ pub(crate) struct GeofenceTool {
     places: Arc<Places>,
     robot: Arc<dyn RobotPort>,
     profile: Profile,
+    /// The keep-in zone `propose` drew last with a fingerprint of the map it came from, until
+    /// `approve` adds it or the map changes.
+    proposed: Mutex<Option<(Vec<[f64; 2]>, u64)>>,
 }
 
 impl GeofenceTool {
@@ -498,14 +615,17 @@ impl GeofenceTool {
              paths out of. A slow zone the robot may enter no faster than slow_percent of its top \
              speed (or slow_mps), and Nav2 slows down in. list them; add one around a room (id or \
              name), an object (id), a place (name) or a polygon of map corners [[x, y], ...]: a \
-             keep-out zone, or a slow zone when slow_percent or slow_mps is given above 0; speed \
-             changes a slow zone's speed; remove one the operator added. Removing a zone or \
+             keep-out zone, a slow zone when slow_percent or slow_mps is given above 0, or with \
+             keep_in a keep-in zone the robot stays inside (where none reaches is kept out); \
+             speed changes a slow zone's speed; remove one the operator added; propose draws a \
+             keep-in zone round the mapped space the robot stands in (its openings cut where the \
+             floor runs on beyond them), and approve adds that one (`site` unless named). Removing a zone or \
              speeding one up needs the operator's approval; a zone the profile sets cannot be \
              changed here.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "add", "speed", "remove"]},
+                    "action": {"type": "string", "enum": ["list", "add", "speed", "remove", "propose", "approve"]},
                     "name": {"type": "string", "description": "The zone's name; for add, defaults to what it is around"},
                     "room": {"type": "string"},
                     "object": {"type": "string"},
@@ -514,6 +634,7 @@ impl GeofenceTool {
                     "margin_m": {"type": "number", "description": "Kept clear around an object or a place; default 0.3"},
                     "slow_percent": {"type": "number", "description": "A slow zone: how fast the robot may go in it, in per cent of its top speed"},
                     "slow_mps": {"type": "number", "description": "A slow zone: how fast the robot may go in it, m/s"},
+                    "keep_in": {"type": "boolean", "description": "A keep-in zone: the robot stays inside it, as within a site's boundary"},
                 },
                 "required": ["action"],
             }),
@@ -525,6 +646,7 @@ impl GeofenceTool {
             places,
             robot,
             profile: profile.clone(),
+            proposed: Mutex::new(None),
         }
     }
 
@@ -547,6 +669,77 @@ impl GeofenceTool {
                 format!("the world model gives it in `{frame}`, and zones are drawn in `{map}`"),
             ),
             _ => Ok(()),
+        }
+    }
+
+    /// Draws a keep-in zone round the mapped space the robot stands in, from `[world] map`, and
+    /// keeps it for `approve`.
+    async fn propose(&self) -> ToolOutcome {
+        let topic = self.profile.world.as_ref().and_then(|w| w.map.as_ref());
+        let map = self.latest(topic).await;
+        if map.is_null() {
+            return ToolOutcome::failed("no map yet on the profile's [world] map".to_owned());
+        }
+        if let Err(why) = self.in_map_frame(&map) {
+            return ToolOutcome::failed(why);
+        }
+        let info = &map["info"];
+        // A map turned on its origin would need its corners turned too; maps are not, in practice.
+        if info["origin"]["orientation"]["z"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .abs()
+            > 1e-6
+        {
+            return ToolOutcome::failed("the map is turned on its origin".to_owned());
+        }
+        let data: Vec<i8> = map["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| v.as_i64().and_then(|v| i8::try_from(v).ok()).unwrap_or(-1))
+            .collect();
+        let size = |key: &str| {
+            info[key]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0)
+        };
+        let grid = super::boundary::Grid {
+            resolution: info["resolution"].as_f64().unwrap_or(0.0),
+            origin: [
+                info["origin"]["position"]["x"].as_f64().unwrap_or(0.0),
+                info["origin"]["position"]["y"].as_f64().unwrap_or(0.0),
+            ],
+            width: size("width"),
+            height: size("height"),
+            data: &data,
+        };
+        let (frame, base) = (&self.profile.ros.map_frame, &self.profile.ros.base_frame);
+        let Ok(t) = self.robot.transform(frame, base) else {
+            return ToolOutcome::refused(
+                "where the robot stands is not known now: the outline starts from it".to_owned(),
+            );
+        };
+        let rule = super::boundary::OutlineRule::default();
+        match super::boundary::outline(&grid, [t.translation[0], t.translation[1]], &rule) {
+            Ok(polygon) => {
+                let area = crate::builtins::area(&polygon);
+                let message = format!(
+                    "drew a keep-in zone round the mapped space: {} corners, {area:.0} m²; approve \
+                     adds it as `site`, or redraw it by its corners",
+                    polygon.len()
+                );
+                *crate::lock(&self.proposed) = Some((polygon.clone(), fingerprint(&map)));
+                ToolOutcome {
+                    message,
+                    ..ToolOutcome::ok(json!({
+                        "proposed": polygon,
+                        "area_m2": (area * 10.0).round() / 10.0,
+                    }))
+                }
+            }
+            Err(why) => ToolOutcome::failed(why),
         }
     }
 
@@ -678,11 +871,15 @@ impl GeofenceTool {
             name,
             polygon,
             // No speed at all is a zone the robot may not enter: a model asks for 0% to mean it.
-            rule: Self::speed_in(args)
-                .filter(|l| match l {
-                    SpeedLimit::Percent(v) | SpeedLimit::Mps(v) => *v > 0.0,
-                })
-                .map_or(Rule::KeepOut, Rule::Slow),
+            rule: if args["keep_in"].as_bool() == Some(true) {
+                Rule::KeepIn
+            } else {
+                Self::speed_in(args)
+                    .filter(|l| match l {
+                        SpeedLimit::Percent(v) | SpeedLimit::Mps(v) => *v > 0.0,
+                    })
+                    .map_or(Rule::KeepOut, Rule::Slow)
+            },
             fixed: false,
         })
     }
@@ -695,6 +892,20 @@ impl GeofenceTool {
         // A keep-out zone around the robot would leave it nowhere to plan a way out; a slow one
         // only slows it on its way.
         let (map, base) = (&self.profile.ros.map_frame, &self.profile.ros.base_frame);
+        if zone.keeps_in() {
+            // Outside a keep-in zone the robot could be sent nowhere but back in.
+            let inside = self
+                .robot
+                .transform(map, base)
+                .is_ok_and(|t| zone.contains(t.translation[0], t.translation[1]));
+            if !inside {
+                return ToolOutcome::refused(format!(
+                    "the robot does not stand inside `{}` (or where it stands is not known): a \
+                     keep-in zone goes round where the robot is",
+                    zone.name
+                ));
+            }
+        }
         if zone.keeps_out() {
             // Not knowing where the robot stands is no proof it stands outside.
             let Ok(t) = self.robot.transform(map, base) else {
@@ -716,6 +927,7 @@ impl GeofenceTool {
         let name = zone.name.clone();
         let message = match zone.rule {
             Rule::KeepOut => format!("added the keep-out zone `{name}`"),
+            Rule::KeepIn => format!("added the keep-in zone `{name}`: the robot stays inside it"),
             Rule::Slow(limit) => format!(
                 "added the slow zone `{name}`: the robot goes at most {} in it",
                 limit.words()
@@ -779,6 +991,9 @@ impl Tool for GeofenceTool {
                          again",
                         limit.words()
                     ),
+                    Some(Rule::KeepIn) => {
+                        format!("removes the keep-in zone `{name}`: the robot may leave it again")
+                    }
                     _ => {
                         format!("removes the keep-out zone `{name}`: the robot may go there again")
                     }
@@ -805,6 +1020,11 @@ impl Tool for GeofenceTool {
                     now.words()
                 )
             }
+            Some("approve") => {
+                "adds the proposed keep-in zone: the robot stays inside it, and everything the \
+                 outline leaves out is kept out"
+                    .to_owned()
+            }
             _ => return None,
         };
         Some(Ok(Assessment {
@@ -816,13 +1036,16 @@ impl Tool for GeofenceTool {
     }
 
     fn always_asks(&self, args: &Value) -> bool {
-        // A keep-out zone's removal is asked every time; a slow zone's may be allowed for the
-        // session.
-        args["action"].as_str() == Some("remove")
-            && self
+        // A keep-out or keep-in zone's removal, and a keep-in zone's approval, are asked every
+        // time; a slow zone's removal may be allowed for the session.
+        match args["action"].as_str() {
+            Some("approve") => true,
+            Some("remove") => self
                 .zones
                 .named(args["name"].as_str().unwrap_or_default())
-                .is_none_or(|z| z.keeps_out())
+                .is_none_or(|z| z.keeps_out() || z.keeps_in()),
+            _ => false,
+        }
     }
 
     async fn call(&self, args: Value) -> ToolOutcome {
@@ -835,7 +1058,11 @@ impl Tool for GeofenceTool {
                     .map(|z| {
                         let mut out = json!({
                             "name": z.name,
-                            "kind": if z.keeps_out() { "keep_out" } else { "slow" },
+                            "kind": match z.rule {
+                                Rule::KeepOut => "keep_out",
+                                Rule::KeepIn => "keep_in",
+                                Rule::Slow(_) => "slow",
+                            },
                             "set_in": if z.fixed { "profile" } else { "chat" },
                             "area_m2": (z.area() * 100.0).round() / 100.0,
                             "polygon": z.polygon,
@@ -849,6 +1076,27 @@ impl Tool for GeofenceTool {
                 ToolOutcome::ok(json!({"frame": self.zones.frame(), "zones": zones}))
             }
             "add" => self.add(&args).await,
+            "propose" => self.propose().await,
+            "approve" => {
+                let Some((polygon, drawn_from)) = crate::lock(&self.proposed).clone() else {
+                    return ToolOutcome::failed("nothing is proposed: propose first".to_owned());
+                };
+                let topic = self.profile.world.as_ref().and_then(|w| w.map.as_ref());
+                if fingerprint(&self.latest(topic).await) != drawn_from {
+                    crate::lock(&self.proposed).take();
+                    return ToolOutcome::failed(
+                        "the map changed since the proposal was drawn: propose again".to_owned(),
+                    );
+                }
+                let name = args["name"].as_str().unwrap_or("site");
+                let outcome = self
+                    .add(&json!({"action": "add", "name": name, "polygon": polygon, "keep_in": true}))
+                    .await;
+                if outcome.message.starts_with("added") {
+                    crate::lock(&self.proposed).take();
+                }
+                outcome
+            }
             "speed" => {
                 let name = args["name"].as_str().unwrap_or_default();
                 let next = match self.speeds(&args) {
@@ -871,6 +1119,7 @@ impl Tool for GeofenceTool {
                 let name = args["name"].as_str().unwrap_or_default();
                 let kind = match self.zones.named(name).map(|z| z.rule) {
                     Some(Rule::Slow(_)) => "slow",
+                    Some(Rule::KeepIn) => "keep-in",
                     _ => "keep-out",
                 };
                 match self.zones.remove(name) {
@@ -882,7 +1131,7 @@ impl Tool for GeofenceTool {
                 }
             }
             other => ToolOutcome::failed(format!(
-                "action `{other}` is not one of list, add, speed, remove"
+                "action `{other}` is not one of list, add, speed, remove, propose, approve"
             )),
         }
     }
@@ -954,6 +1203,42 @@ mod tests {
         assert!((back_in - 2.5 * 2_f64.sqrt()).abs() < 1e-9, "{back_in}");
     }
 
+    #[test]
+    fn a_keep_in_zone_keeps_out_what_no_keep_in_zone_holds_and_a_move_leaving_them() {
+        let profile: Profile = toml::from_str(
+            "[robot]\nname = \"x\"\n[models]\nfile = \"m.toml\"\n\
+             [[geofence.zone]]\nname = \"site\"\nkeep_in = true\n\
+             polygon = [[0, 0], [10, 0], [10, 10], [0, 10]]\n\
+             [[geofence.zone]]\nname = \"annex\"\nkeep_in = true\n\
+             polygon = [[10, 0], [14, 0], [14, 4], [10, 4]]\n\
+             [[geofence.zone]]\nname = \"pit\"\npolygon = [[4, 4], [6, 4], [6, 6], [4, 6]]\n",
+        )
+        .unwrap();
+        let zones = Zones::new(&profile, None);
+        assert!(zones.at(2.0, 2.0).is_none());
+        assert_eq!(zones.at(5.0, 5.0).map(|z| z.name), Some("pit".to_owned()));
+        let out = zones.at(2.0, 12.0).unwrap();
+        assert_eq!(out.kept_from(), "outside the keep-in zone `site`");
+        assert!(
+            zones.at(12.0, 2.0).is_none(),
+            "the annex is a keep-in zone too"
+        );
+        // North through the site's edge: it leaves both keep-in zones at y 10.
+        let (zone, d) = zones.crossed((2.0, 8.0), (2.0, 12.0)).unwrap();
+        assert_eq!(zone.broken_by(), "leave the keep-in zone `site`");
+        assert!((d - 2.0).abs() < 1e-6, "{d}");
+        // East from the site into the annex leaves neither.
+        assert!(zones.crossed((8.0, 2.0), (12.0, 2.0)).is_none());
+        // From outside back in is the way back, not a breach.
+        assert!(zones.crossed((2.0, 12.0), (2.0, 8.0)).is_none());
+        // The pit still keeps the robot out inside the site.
+        let (pit, d) = zones.crossed((1.0, 5.0), (9.0, 5.0)).unwrap();
+        assert_eq!(pit.name, "pit");
+        assert!((d - 3.0).abs() < 1e-6, "{d}");
+        assert_eq!(zones.fences().len(), 3);
+        assert_eq!(zones.keep_out().len(), 1);
+    }
+
     fn tool_on(robot: nervros_ros::fake::FakeRobot) -> (GeofenceTool, Arc<Zones>) {
         let profile: Profile = toml::from_str(
             "[robot]\nname = \"x\"\n[models]\nfile = \"m.toml\"\n\
@@ -1014,6 +1299,104 @@ mod tests {
             .call(json!({"action": "remove", "name": "bedroom"}))
             .await;
         assert_eq!(removed.message, "removed the keep-out zone `bedroom`");
+    }
+
+    #[tokio::test]
+    async fn a_keep_in_zone_goes_round_the_robot_and_its_removal_is_asked_each_time() {
+        let (tool, zones) = tool_on(flat());
+        // The robot stands at the origin: a keep-in zone away from it is refused.
+        let away = tool
+            .call(json!({"action": "add", "room": "R3", "keep_in": true}))
+            .await;
+        assert!(
+            away.message.contains("does not stand inside"),
+            "{}",
+            away.message
+        );
+        let site = tool
+            .call(json!({"action": "add", "name": "site", "keep_in": true,
+                         "polygon": [[-1.0, -1.0], [9.0, -1.0], [9.0, 5.0], [-1.0, 5.0]]}))
+            .await;
+        assert_eq!(
+            site.message,
+            "added the keep-in zone `site`: the robot stays inside it"
+        );
+        assert!(zones.at(8.0, 8.0).is_some(), "the dock is outside it now");
+        let listed = tool.call(json!({"action": "list"})).await;
+        assert_eq!(listed.data["zones"][0]["kind"], "keep_in");
+        assert!(tool.always_asks(&json!({"action": "remove", "name": "site"})));
+    }
+
+    #[tokio::test]
+    async fn a_proposed_site_boundary_is_drawn_from_the_map_and_approved_as_keep_in() {
+        // A 12 x 10 m room at 0.1 m cells round the robot at the origin, walls two cells thick.
+        let (cols, rows) = (120_usize, 100_usize);
+        let data: Vec<i64> = (0..rows)
+            .flat_map(|j| {
+                (0..cols).map(move |i| {
+                    if i < 2 || j < 2 || i >= cols - 2 || j >= rows - 2 {
+                        100
+                    } else {
+                        0
+                    }
+                })
+            })
+            .collect();
+        let map = json!({
+            "header": {"frame_id": "map"},
+            "info": {"resolution": 0.1, "width": cols, "height": rows,
+                     "origin": {"position": {"x": -6.0, "y": -5.0},
+                                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}}},
+            "data": data,
+        });
+        let profile: Profile = toml::from_str(
+            "[robot]\nname = \"x\"\n[models]\nfile = \"m.toml\"\n\
+             [world]\nmap = { topic = \"/map\", type = \"nav_msgs/msg/OccupancyGrid\" }\n",
+        )
+        .unwrap();
+        let robot = nervros_ros::fake::FakeRobot::new()
+            .with_topic("/map", map)
+            .with_transform("map", "base_footprint", nervros_ros::Transform::IDENTITY);
+        let zones = Zones::new(&profile, None);
+        let places = Places::new(&profile, None);
+        let robot = Arc::new(robot);
+        let tool = GeofenceTool::new(&profile, Arc::clone(&zones), places, robot.clone());
+        let early = tool.call(json!({"action": "approve"})).await;
+        assert!(early.message.contains("propose first"), "{}", early.message);
+        let proposed = tool.call(json!({"action": "propose"})).await;
+        assert!(proposed.message.starts_with("drew"), "{}", proposed.message);
+        let area = proposed.data["area_m2"].as_f64().unwrap();
+        assert!(
+            (100.0..=140.0).contains(&area),
+            "{area} m² round an 11.6 x 9.6 m floor"
+        );
+        assert!(tool.always_asks(&json!({"action": "approve"})));
+        assert!(
+            tool.assess(&json!({"action": "approve"}))
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        // A map that has changed since the proposal is not what the operator saw.
+        let mut changed = robot
+            .latest("/map", "nav_msgs/msg/OccupancyGrid", WORLD_WAIT)
+            .await
+            .unwrap();
+        changed["data"][5000] = json!(100);
+        robot.set_topic("/map", changed);
+        let stale = tool.call(json!({"action": "approve"})).await;
+        assert!(stale.message.contains("map changed"), "{}", stale.message);
+        assert!(zones.all().is_empty());
+        let again = tool.call(json!({"action": "approve"})).await;
+        assert!(again.message.contains("propose first"), "{}", again.message);
+        tool.call(json!({"action": "propose"})).await;
+        let approved = tool.call(json!({"action": "approve"})).await;
+        assert_eq!(
+            approved.message,
+            "added the keep-in zone `site`: the robot stays inside it"
+        );
+        assert!(zones.at(0.0, 0.0).is_none());
+        assert!(zones.at(8.0, 0.0).is_some(), "beyond the walls is kept out");
     }
 
     #[tokio::test]

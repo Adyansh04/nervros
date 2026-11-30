@@ -987,6 +987,8 @@ nervros-cli --profile my.toml ask "What can you see?" --image frame.jpg
 | `digest` | What the robot did over the last hours (`--hours`), from its ledger, incidents and goals |
 | `inbox` | Lists the proposed fixes, accepted ones with their step's record before and since; `--dismiss N` turns one down while the app is closed |
 | `replay` | Replays a session as it happened |
+| `review` | Reviews a run's objects against the profile's checklist: every object with an image index, or one (`--object`); `--replay` answers from the call logs, `--rules-only` re-runs the rules |
+| `review-photos` | Asks photos of real objects the checklist one at a time and scores the answers against their labels; paid calls, so `--max-usd` is required |
 | `eval`, `case` | Runs test suites against the live robot or a scripted one, and keeps a session as a new case |
 | `record` | Writes the live robot as a scripted robot for `eval --robot` |
 | `whoami` | Drafts the robot's self-description from the live robot into `<persona>.draft.md`; `--facts` prints what it gathered |

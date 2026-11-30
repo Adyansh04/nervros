@@ -582,9 +582,7 @@ async fn a_followed_path_across_a_keep_out_zone_is_refused() {
                      "goal": {"path": {"header": {"frame_id": "map"}, "poses": [pose(1.0), pose(4.0)]}}}))
         .await;
     assert!(
-        refused
-            .message
-            .contains("crosses the keep-out zone `stairs`"),
+        refused.message.contains("enter the keep-out zone `stairs`"),
         "{}",
         refused.message
     );

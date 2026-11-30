@@ -402,7 +402,7 @@ type MissionPort = (Arc<dyn RobotPort>, Option<crate::profile::MissionConfig>);
 fn zone_and_stack_tools(
     profile: &Profile,
     robot: &Arc<dyn RobotPort>,
-    (ledger, places, guard): (&Path, &Arc<crate::places::Places>, &Arc<Guard>),
+    (ledger, places, guard, llm): (&Path, &Arc<crate::places::Places>, &Arc<Guard>, &Arc<Llm>),
     registry: &mut Registry,
 ) -> Result<(Arc<crate::zones::Zones>, Arc<Integrations>, MissionPort), StartError> {
     let zones = crate::zones::Zones::new(profile, robot_file(profile, ledger, "zones"));
@@ -419,6 +419,7 @@ fn zone_and_stack_tools(
         zones: &zones,
         places,
         ledger,
+        llm,
     });
     for tool in integrations.tools() {
         registry.add(tool)?;
@@ -936,7 +937,7 @@ pub fn start_with(
     let snapshots = Arc::new(SnapshotStore::default());
     let seeing = seeing_tools(&profile, &robot, (&llm, ledger), &snapshots, &mut registry)?;
     let places = place_tools(&profile, &robot, ledger, &mut registry)?;
-    let stack_parts = (ledger, &places, &guard);
+    let stack_parts = (ledger, &places, &guard, &llm);
     let (zones, integrations, port) =
         zone_and_stack_tools(&profile, &robot, stack_parts, &mut registry)?;
     let goals = integrations.goals();

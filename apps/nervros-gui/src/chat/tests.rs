@@ -949,3 +949,124 @@ fn snapshot_error_and_image() {
     });
     render(chat, "chat_error_image");
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a review's events in order, then the frame"
+)]
+fn snapshot_review() {
+    use nervros_core::review::rules::{ImageSet, Pass};
+    use nervros_core::review::store::{ReviewEvent, StepState};
+    let review = |event: ReviewEvent| Event::Review {
+        event: Box::new(event),
+    };
+    let step = |object: &str, n, pass, band: Option<&str>, set, state, lines: &[&str]| {
+        review(ReviewEvent::Step {
+            object: object.to_owned(),
+            n,
+            pass,
+            band: band.map(str::to_owned),
+            set,
+            model: Some("gemini-3.5-flash-lite".to_owned()),
+            images: Vec::new(),
+            state,
+            lines: lines.iter().map(|l| (*l).to_owned()).collect(),
+        })
+    };
+    let mut chat = Chat::default();
+    let run = std::path::PathBuf::from("/no/such/run");
+    for object in ["L2", "L5"] {
+        chat.apply(&review(ReviewEvent::Started {
+            object: object.to_owned(),
+            run: run.clone(),
+        }));
+    }
+    for event in [
+        step(
+            "L2",
+            1,
+            Pass::Overview,
+            None,
+            ImageSet::A,
+            StepState::Done,
+            &["type: stehleiter"],
+        ),
+        step(
+            "L2",
+            2,
+            Pass::Screening,
+            Some("bottom"),
+            ImageSet::A,
+            StepState::Done,
+            &["feet: defect (high) the left rear foot has no cap and no pad"],
+        ),
+        step(
+            "L2",
+            3,
+            Pass::Screening,
+            Some("bottom"),
+            ImageSet::B,
+            StepState::Done,
+            &["feet: defect (high) one rear foot is missing"],
+        ),
+        step(
+            "L5",
+            1,
+            Pass::Overview,
+            None,
+            ImageSet::A,
+            StepState::Running,
+            &[],
+        ),
+    ] {
+        chat.apply(&event);
+    }
+    let criterion = |item: &str, state: &str, reason: &str| {
+        serde_json::json!({"item": item, "state": state, "confidence": 1.0, "evidence": [],
+                           "models": [], "reason": reason})
+    };
+    let outcome = serde_json::from_value(serde_json::json!({
+        "verdict": "FAIL", "final": "FAIL", "decided_by": null, "agreed_type": "stehleiter",
+        "criteria": [criterion("feet", "DEFECT", "the left rear foot has no cap and no pad")],
+        "label_present": criterion("label_present", "OK", "apriltag 8 read"),
+        "label_in_date": criterion("label_in_date", "OK", "due 2026-11-30"),
+        "reasons": ["Feet: the left rear foot has no cap and no pad"],
+        "unmet": [],
+    }))
+    .unwrap();
+    chat.apply(&review(ReviewEvent::Verdict {
+        object: "L2".to_owned(),
+        outcome: Box::new(outcome),
+    }));
+    chat.apply(&review(ReviewEvent::Finished {
+        object: "L2".to_owned(),
+        calls: 3,
+        usd: 0.0,
+        seconds: 74.0,
+    }));
+    assert_eq!(
+        chat.items
+            .iter()
+            .filter(|i| matches!(i, Item::Review(_)))
+            .count(),
+        2,
+        "one card per object"
+    );
+    // The running card's spinner repaints every frame: a fixed number of frames, not `run`.
+    let mut harness = Harness::builder()
+        .wgpu()
+        .with_size(egui::vec2(440.0, 800.0))
+        .build_ui(move |ui| {
+            Frame::new()
+                .fill(theme::BG)
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    chat.show(ui, Duration::from_mins(10), &mut Vec::new());
+                });
+        });
+    style_for_tests(&harness.ctx);
+    harness.run_steps(4);
+    harness.fit_contents();
+    compare(&mut harness, "chat_review", &SnapshotOptions::new());
+}

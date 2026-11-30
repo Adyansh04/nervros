@@ -104,6 +104,9 @@ pub struct Ask<'a> {
     pub prompt: &'a str,
     /// Images, each after its label; none for a text prompt.
     pub images: Vec<Shot>,
+    /// The JSON schema the reply must fill, where the provider can enforce one (rig sends it as
+    /// Anthropic's `output_config` or OpenAI's `response_format`); the caller still validates.
+    pub schema: Option<&'a schemars::Schema>,
 }
 
 /// A model's reply and which model gave it.
@@ -117,6 +120,10 @@ pub struct Answer {
     pub input_tokens: u64,
     /// Reply tokens, as the provider reported them.
     pub output_tokens: u64,
+    /// Of the prompt tokens, read from the provider's prompt cache.
+    pub cached_tokens: u64,
+    /// Of the prompt tokens, written to the provider's prompt cache.
+    pub cache_write_tokens: u64,
 }
 
 /// Why no model answered.

@@ -52,6 +52,7 @@ async fn describes_an_image() {
             preamble: "Answer in one word.",
             prompt: "What colour fills this image?",
             images: vec![Shot::bare(image)],
+            schema: None,
         })
         .await
         .unwrap();
@@ -97,7 +98,7 @@ async fn calls_a_runtime_declared_tool_and_uses_its_result() {
         },
     );
     let agent = llm
-        .agent_builder(&model)
+        .agent_builder(&model, None)
         .unwrap()
         .preamble("You are a robot's assistant. Use tools to answer, then reply in one sentence.")
         .dynamic_tool(tool)

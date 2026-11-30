@@ -467,18 +467,8 @@ impl Gui {
         theme::section(ui, "Models");
         let router = self.agent.llm.router();
         let now = SystemTime::now();
-        for (role, name) in [
-            (Role::Routine, "Routine"),
-            (Role::Plan, "Plan advice"),
-            (Role::VisionCheck, "Vision check"),
-            (Role::Summarise, "Summarise"),
-            (Role::Segment, "Segment"),
-            (Role::PlanCheck, "Plan check"),
-            (Role::Witness, "Witness"),
-            (Role::Moment, "Moment"),
-            (Role::Watch, "Watch"),
-            (Role::SceneCheck, "Scene check"),
-        ] {
+        for role in Role::ALL {
+            let name = role_title(role);
             let (take, skipped) = router.candidates(role, Need::default(), now);
             let chain: Vec<String> = take
                 .iter()
@@ -535,5 +525,34 @@ impl Gui {
                 },
             );
         }
+    }
+}
+
+/// A role as the Models list names it.
+fn role_title(role: Role) -> &'static str {
+    match role {
+        Role::Routine => "Routine",
+        Role::Plan => "Plan advice",
+        Role::VisionCheck => "Vision check",
+        Role::Summarise => "Summarise",
+        Role::Segment => "Segment",
+        Role::PlanCheck => "Plan check",
+        Role::Witness => "Witness",
+        Role::Moment => "Moment",
+        Role::Watch => "Watch",
+        Role::SceneCheck => "Scene check",
+        Role::Review => "Review",
+        Role::ReviewConfirm => "Review confirm",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_role_has_its_own_title_in_the_models_list() {
+        let titles: std::collections::BTreeSet<_> = Role::ALL.map(role_title).into();
+        assert_eq!(titles.len(), Role::ALL.len());
     }
 }

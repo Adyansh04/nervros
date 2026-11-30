@@ -184,6 +184,19 @@ impl Router {
             .map(Skip::Refused)
     }
 
+    /// Whether a call outside a role's chain (a request made directly to `model_id`) may go to
+    /// it: the same checks as for a chain's models, vision, privacy mode, budget and limits.
+    ///
+    /// # Errors
+    ///
+    /// The [`Skip`] that passes the model over.
+    pub fn check(&self, model_id: &str, need: Need, now: SystemTime) -> Result<(), Skip> {
+        match self.config.model(model_id) {
+            Some(model) => self.skip_reason(model, need, now).map_or(Ok(()), Err),
+            None => Ok(()),
+        }
+    }
+
     /// The models to try for a call, in order, and the ones passed over with the reason.
     #[must_use]
     pub fn candidates(
@@ -195,9 +208,12 @@ impl Router {
         let chain = self.config.roles.chain(role);
         // Outlining is a skill few models have, and a second opinion or advice from the model that
         // planned is neither: these roles ask only the models listed for them, as does a routine
-        // role pinned to one model.
-        let opt_in = matches!(role, Role::Segment | Role::PlanCheck | Role::Plan)
-            || (role == Role::Routine && self.config.roles.routine_only);
+        // role pinned to one model. A review's answer can pass an object, so no model it does not
+        // name answers for it.
+        let opt_in = matches!(
+            role,
+            Role::Segment | Role::PlanCheck | Role::Plan | Role::Review | Role::ReviewConfirm
+        ) || (role == Role::Routine && self.config.roles.routine_only);
         let local_tail = self
             .config
             .models
@@ -488,6 +504,27 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_call_meets_the_checks_a_chain_does() {
+        let now = SystemTime::now();
+        let image = Need {
+            vision: true,
+            ..Need::default()
+        };
+        let home = router(PrivacyMode::Home);
+        assert_eq!(home.check("big", image, now), Err(Skip::Privacy));
+        assert_eq!(home.check("local9b", image, now), Ok(()));
+        assert_eq!(
+            router(PrivacyMode::Sim).check("text", image, now),
+            Err(Skip::NoVision)
+        );
+        home.park("local9b", now, Duration::from_secs(30));
+        assert!(matches!(
+            home.check("local9b", image, now),
+            Err(Skip::Refused(Refused::Parked(_)))
+        ));
+    }
+
+    #[test]
     fn a_used_up_pool_skips_every_model_in_it() {
         let r = router(PrivacyMode::Sim);
         let now = SystemTime::now();
@@ -535,7 +572,8 @@ mod tests {
     #[test]
     fn says_when_a_short_limit_lifts_but_not_a_daily_one() {
         let r = router(PrivacyMode::Sim);
-        let now = SystemTime::now();
+        // Noon: near the provider's midnight a park ends early, and the wall clock may be there.
+        let now = std::time::UNIX_EPOCH + Duration::from_hours(20_000 * 24 + 12);
         assert_eq!(r.ready_in(Role::Routine, Need::default(), now), None);
         r.park("big", now, Duration::from_secs(30));
         r.set_aside("text", now, Duration::from_secs(10));

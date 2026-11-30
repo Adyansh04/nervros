@@ -143,6 +143,54 @@ pub(super) fn draw_detections(rec: &RecordingStream, path: &str, msg: &Value) {
             .with_labels(found.iter().map(|d| d.label.clone()))
             .with_colors(found.iter().map(|d| object_colour(&d.label, 255))),
     );
+    // Each mask's outline in its label's colour; an empty set clears the last one.
+    let (points, colours): (Vec<[f32; 2]>, Vec<rerun::Color>) = found
+        .iter()
+        .filter_map(|d| Some((d.mask.as_deref()?, d)))
+        .flat_map(|(mask, d)| {
+            let colour = object_colour(&d.label, 255);
+            outline(mask, d.bbox).into_iter().map(move |p| (p, colour))
+        })
+        .unzip();
+    put(
+        rec,
+        &format!("{path}/outline"),
+        &rerun::Points2D::new(points)
+            .with_colors(colours)
+            .with_radii([0.75]),
+    );
+}
+
+/// The pixels of a mask (row-major over its box) that touch the outside, as image points.
+#[expect(clippy::cast_precision_loss, reason = "pixel coordinates")]
+fn outline(mask: &[u8], (x0, y0, w, h): (u32, u32, u32, u32)) -> Vec<[f32; 2]> {
+    let (Ok(w), Ok(h)) = (usize::try_from(w), usize::try_from(h)) else {
+        return Vec::new();
+    };
+    if mask.len() != w * h {
+        return Vec::new();
+    }
+    let on = |r: usize, c: usize| mask[r * w + c] != 0;
+    let mut points = Vec::new();
+    for r in 0..h {
+        for c in 0..w {
+            if !on(r, c) {
+                continue;
+            }
+            let edge = r == 0
+                || c == 0
+                || r + 1 == h
+                || c + 1 == w
+                || !on(r - 1, c)
+                || !on(r + 1, c)
+                || !on(r, c - 1)
+                || !on(r, c + 1);
+            if edge {
+                points.push([x0 as f32 + c as f32, y0 as f32 + r as f32]);
+            }
+        }
+    }
+    points
 }
 
 pub(super) fn moved(a: &Transform, b: &Transform) -> bool {
@@ -240,6 +288,52 @@ pub(super) struct ModelFrame {
     pub(super) parent: String,
 }
 
+/// The URDF's text with one `<material>` per `<visual>`, the first. Exporters write one per mesh
+/// colour, which the format does not allow and its reader refuses, while `RViz` and
+/// `robot_state_publisher` take the first.
+fn first_material_per_visual(urdf: &str) -> std::borrow::Cow<'_, str> {
+    if !urdf.contains("<material") {
+        return std::borrow::Cow::Borrowed(urdf);
+    }
+    let mut out = String::with_capacity(urdf.len());
+    let mut rest = urdf;
+    while let Some(start) = rest.find("<visual") {
+        let Some(len) = rest[start..].find("</visual>") else {
+            break;
+        };
+        let end = start + len + "</visual>".len();
+        out.push_str(&rest[..start]);
+        out.push_str(&keep_first_material(&rest[start..end]));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+/// One `<visual>` element with every `<material>` after its first removed.
+fn keep_first_material(visual: &str) -> String {
+    let mut out = String::with_capacity(visual.len());
+    let mut rest = visual;
+    let mut kept = false;
+    while let Some(start) = rest.find("<material") {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        // Self-closing when its first `>` closes a `/>`, else up to its `</material>`.
+        let len = match (tail.find('>'), tail.find("</material>")) {
+            (Some(gt), _) if tail[..gt].ends_with('/') => gt + 1,
+            (_, Some(close)) => close + "</material>".len(),
+            _ => tail.len(),
+        };
+        if !kept {
+            out.push_str(&tail[..len]);
+            kept = true;
+        }
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Sends the robot's model from its URDF, geometry and joints at rest, all static, and returns the
 /// frames TF moves.
 pub(super) fn load_model(
@@ -248,10 +342,17 @@ pub(super) fn load_model(
     base: &str,
 ) -> Result<Vec<ModelFrame>, String> {
     use rerun::external::re_importer::UrdfTree;
-    use rerun::external::urdf_rs::JointType;
-    let tree = UrdfTree::from_file_path(urdf, Some(MODEL_PATH.into()))
-        .map_err(|e| e.to_string())?
-        .with_static_transform_entity(format!("{MODEL_PATH}/rest"));
+    use rerun::external::urdf_rs::{self, JointType};
+    let text = std::fs::read_to_string(urdf).map_err(|e| e.to_string())?;
+    let description =
+        urdf_rs::read_from_string(&first_material_per_visual(&text)).map_err(|e| e.to_string())?;
+    let tree = UrdfTree::new(
+        description,
+        urdf.parent().map(Path::to_path_buf),
+        Some(MODEL_PATH.into()),
+    )
+    .map_err(|e| e.to_string())?
+    .with_static_transform_entity(format!("{MODEL_PATH}/rest"));
     tree.emit(
         &mut |chunk| rec.send_chunk(chunk),
         &rerun::TimePoint::default(),
@@ -631,5 +732,39 @@ pub(super) fn plot(
                 last = Some(msg);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mask_outline_is_its_edge_pixels_only() {
+        // A 4 x 3 box, the right column outside the mask: 3 x 3 inside, its middle not an edge.
+        let mask = [1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0];
+        let points = outline(&mask, (10, 20, 4, 3));
+        assert_eq!(points.len(), 8);
+        assert!(!points.contains(&[11.0, 21.0]));
+        assert!(points.contains(&[10.0, 20.0]) && points.contains(&[12.0, 22.0]));
+        assert!(outline(&[1, 1], (0, 0, 3, 3)).is_empty());
+    }
+
+    #[test]
+    fn keeps_the_first_material_of_each_visual() {
+        let urdf = r#"<robot name="r"><link name="a"><visual><geometry/><material name="m1"><color rgba="1 0 0 1" /></material><material name="m2"/></visual></link><link name="b"><visual><material name="m3"/></visual></link></robot>"#;
+        let one = first_material_per_visual(urdf);
+        assert!(one.contains(r#"<material name="m1"><color rgba="1 0 0 1" /></material>"#));
+        assert!(!one.contains("m2"));
+        assert!(one.contains(r#"<material name="m3"/>"#));
+    }
+
+    #[test]
+    fn leaves_a_urdf_without_materials_as_it_is() {
+        let urdf = r#"<robot name="r"><link name="a"><visual><geometry/></visual></link></robot>"#;
+        assert!(matches!(
+            first_material_per_visual(urdf),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }

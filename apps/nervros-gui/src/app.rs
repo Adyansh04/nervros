@@ -109,6 +109,33 @@ impl Picked {
     }
 }
 
+/// The viewer's selection handler: a click on a verdict pin leaves its number in `pin`, so its
+/// review page opens; any other click leaves what the agent can act on in `picked`.
+fn on_select(
+    picked: Rc<RefCell<Option<Picked>>>,
+    pin: Rc<RefCell<Option<usize>>>,
+) -> Rc<dyn Fn(re_viewer::ViewerEvent)> {
+    Rc::new(move |event: re_viewer::ViewerEvent| {
+        if let re_viewer::ViewerEventKind::SelectionChange { items } = &event.kind {
+            let clicked = || {
+                items.iter().filter_map(|item| match item {
+                    re_viewer::SelectionChangeItem::Entity {
+                        entity_path,
+                        position,
+                        ..
+                    } => Some((entity_path.to_string(), position.map(Into::into))),
+                    _ => None,
+                })
+            };
+            if let Some(k) = clicked().find_map(|(path, _)| crate::review::pin_number(&path)) {
+                *pin.borrow_mut() = Some(k);
+                return;
+            }
+            *picked.borrow_mut() = clicked().find_map(|(path, at)| Picked::from_click(&path, at));
+        }
+    })
+}
+
 /// Shared between the window and the tasks that fill it.
 type SharedLive = Arc<Mutex<Live>>;
 
@@ -125,12 +152,13 @@ pub(crate) enum Tab {
     Events,
     Agent,
     Doctor,
+    Review,
 }
 
 impl Tab {
     /// In the order the tab bar shows them: what runs now first, the robot's world next, the
     /// records and the agent's own state last.
-    const ALL: [(Self, &'static str); 10] = [
+    const ALL: [(Self, &'static str); 11] = [
         (Self::Mission, "Mission"),
         (Self::Tree, "Tree"),
         (Self::Approvals, "Approvals"),
@@ -141,6 +169,7 @@ impl Tab {
         (Self::Events, "Events"),
         (Self::Agent, "Agent"),
         (Self::Doctor, "Doctor"),
+        (Self::Review, "Review"),
     ];
 }
 
@@ -308,6 +337,8 @@ pub struct Gui {
     recheck: tokio::sync::mpsc::UnboundedSender<()>,
     /// Set by the viewer on the UI thread when the selection changes.
     picked: Rc<RefCell<Option<Picked>>>,
+    /// The verdict pin clicked last, by its number, until its page opens.
+    pin: Rc<RefCell<Option<usize>>>,
     closing: Closing,
     /// Stops of the robot sent and not yet answered, and when the last went: the Stop button
     /// says "Stopping" meanwhile, and closing waits for every answer.
@@ -317,6 +348,8 @@ pub struct Gui {
     /// The world editor, when the profile names one; `editing` shows it in place of the viewer.
     editor: Option<crate::editor::WorldEditor>,
     editing: bool,
+    /// The run and object whose page the 3D view shows beside it, while one is open.
+    focused: Option<String>,
     /// Ctrl+K, and the commands it lists.
     palette: CommandPalette,
     commands: Vec<palette::Entry>,
@@ -335,9 +368,58 @@ pub struct Gui {
     attachments: crate::attach::Attachments,
     /// The proposed fixes as the window keeps them: the one being accepted, and records since.
     fixes: agent_tab::Fixes,
+    /// The review's tab and pages, when the profile has `[review]`.
+    review: Option<crate::review::ReviewView>,
 }
 
 impl Gui {
+    /// The centre of the window: an object's page with its model beside it, the site report, the
+    /// world editor, or the viewer; returns what the operator did on a page.
+    fn centre(
+        &mut self,
+        ui: &mut egui::Ui,
+        frame: &mut eframe::Frame,
+        reviewing: bool,
+    ) -> Vec<Action> {
+        // An object's page has its model beside it, the review's marks on it, in the 3D view.
+        let paged = self
+            .review
+            .as_ref()
+            .and_then(crate::review::ReviewView::paged);
+        if paged != self.focused {
+            let focus = self
+                .review
+                .as_ref()
+                .and_then(crate::review::ReviewView::focus);
+            self.bridge.focus(paged.as_ref().and(focus.as_ref()));
+            self.focused = paged;
+        }
+        let mut actions = Vec::new();
+        match (&mut self.editor, self.editing, &mut self.review) {
+            (_, _, Some(review)) if reviewing && self.focused.is_some() => {
+                // The object on its model across the top, its page scrolling below.
+                let height = ui.available_height();
+                egui::Panel::top("review_model")
+                    .default_size(height * 0.45)
+                    .size_range(220.0..=(height * 0.75).max(240.0))
+                    .show(ui, |ui| eframe::App::ui(&mut self.viewer, ui, frame));
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    review.page(ui, &mut actions);
+                });
+            }
+            (_, _, Some(review)) if reviewing => {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    review.page(ui, &mut actions);
+                });
+            }
+            (Some(editor), true, _) => {
+                egui::CentralPanel::no_frame().show(ui, |ui| editor.canvas(ui));
+            }
+            _ => eframe::App::ui(&mut self.viewer, ui, frame),
+        }
+        actions
+    }
+
     /// Sets up the viewer and the tasks that keep the window current, around a running agent.
     ///
     /// # Errors
@@ -362,19 +444,8 @@ impl Gui {
         };
         // A click on an object or a room offers what the agent can do with it.
         let picked = Rc::new(RefCell::new(None));
-        let sink = Rc::clone(&picked);
-        startup.on_event = Some(Rc::new(move |event: re_viewer::ViewerEvent| {
-            if let re_viewer::ViewerEventKind::SelectionChange { items } = &event.kind {
-                *sink.borrow_mut() = items.iter().find_map(|item| match item {
-                    re_viewer::SelectionChangeItem::Entity {
-                        entity_path,
-                        position,
-                        ..
-                    } => Picked::from_click(&entity_path.to_string(), position.map(Into::into)),
-                    _ => None,
-                });
-            }
-        }));
+        let pin = Rc::new(RefCell::new(None));
+        startup.on_event = Some(on_select(Rc::clone(&picked), Rc::clone(&pin)));
         // Our own top bar replaces the viewer's, and its side panels stay shut: the app is the
         // interface, and Reset layout brings back any view closed by mistake.
         let panels = &mut startup.panel_state_overrides;
@@ -387,6 +458,10 @@ impl Gui {
         });
         let drive =
             crate::robot::Drive::new(&agent.profile, Arc::clone(&agent.robot), runtime.clone());
+        let mut review = crate::review::ReviewView::new(&agent.profile);
+        if let Some(review) = &mut review {
+            review.watch_found(Arc::clone(&agent.robot), &runtime);
+        }
         let (viewer_commands, receiver) = re_viewer::command_channel();
         let mut viewer = re_viewer::App::with_commands(
             main_thread,
@@ -429,12 +504,14 @@ impl Gui {
             dock_open: true,
             recheck,
             picked,
+            pin,
             closing: Closing::Open,
             stops_unanswered: 0,
             stop_sent: None,
             bridge: feed.bridge,
             editor,
             editing: false,
+            focused: None,
             palette: CommandPalette::default(),
             commands: palette::entries(),
             toasts: Toasts::default(),
@@ -445,6 +522,7 @@ impl Gui {
             records: crate::history::History::default(),
             attachments: crate::attach::Attachments::new(Arc::clone(&agent_snapshots)),
             fixes: agent_tab::Fixes::default(),
+            review,
         })
     }
 
@@ -540,6 +618,14 @@ impl Gui {
             match self.events.try_recv() {
                 Ok(e) => {
                     self.chat.apply(&e);
+                    if let (Event::Review { event }, Some(review)) = (&e, &mut self.review)
+                        && matches!(
+                            **event,
+                            nervros_core::review::store::ReviewEvent::Finished { .. }
+                        )
+                    {
+                        review.refresh(true);
+                    }
                     if let Event::Open { approvals, turn } = &e {
                         self.chat.reopen(approvals, *turn);
                         if !self.agent.missions.as_ref().is_some_and(|m| m.busy()) {
@@ -589,9 +675,21 @@ impl Gui {
         }
     }
 
-    /// A finished mission or job gets a toast, and so does an incident with news in it: the
-    /// operator may be looking at the viewer or away.
+    /// A finished mission or job gets a toast, and so does an alert or an incident with news in
+    /// it: the operator may be looking at the viewer or away.
     fn toast(&mut self, e: &Event) {
+        if let Event::Alert { alert } = e {
+            let kind = if alert.severity == nervros_core::alerts::Severity::Info {
+                Kind::Info
+            } else {
+                Kind::Failure
+            };
+            self.toasts.add(
+                kind,
+                format!("{}: {}", crate::chat::capitalise(&alert.name), alert.text),
+            );
+            return;
+        }
         if let Event::Incident { incident } = e {
             let text = match incident.causes.first() {
                 Some(c) => Some(format!(
@@ -772,6 +870,13 @@ impl Gui {
     }
 
     fn act(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
+        let pin = self.pin.borrow_mut().take();
+        if let Some(k) = pin
+            && let Some(review) = &mut self.review
+            && let Some((run, id)) = review.pinned(k)
+        {
+            review.open_in(&run, &id);
+        }
         for a in actions {
             match a {
                 Action::Send(c) => {
@@ -790,6 +895,11 @@ impl Gui {
                 Action::Pause(on) => self.pause(on, "button"),
                 Action::StopJob(id) => {
                     self.agent.jobs.stop(&id);
+                }
+                Action::OpenReview(run, id) => {
+                    if let Some(review) = &mut self.review {
+                        review.open_in(&run, &id);
+                    }
                 }
             }
         }
@@ -945,12 +1055,13 @@ impl eframe::App for Gui {
                     self.dock(ui);
                 });
         }
-        match (&mut self.editor, self.editing) {
-            (Some(editor), true) => {
-                egui::CentralPanel::no_frame().show(ui, |ui| editor.canvas(ui));
-            }
-            _ => self.viewer.ui(ui, frame),
-        }
+        // An object's review page takes the 3D view's place, as the world editor does.
+        let reviewing = self
+            .review
+            .as_ref()
+            .is_some_and(crate::review::ReviewView::is_open);
+        let actions = self.centre(ui, frame, reviewing);
+        self.act(ui.ctx(), actions);
         let (editor, viewing) = (self.editor.is_some(), self.viewing.is_some());
         let (running, paused) = (self.mission_running(), self.mission_paused());
         let can_pause = self.chat.can_pause;

@@ -449,7 +449,8 @@ place first, as it walks to any object the world model knows.
 ### `[geofence]`
 
 Zones: polygons on the map. A keep-out zone the robot may not be sent into; a slow zone it may
-enter no faster than a speed.
+enter no faster than a speed; a keep-in zone it stays inside, such as a site's boundary with
+openings in its walls: where no keep-in zone reaches is kept out.
 
 - The profile's zones are fixed. The operator adds more in chat with `geofence` ("keep the robot
   out of the kitchen", "keep it a metre from the vase", "make the corridor a slow zone at 30%"),
@@ -474,7 +475,20 @@ polygon = [[4.0, 0.0], [5.0, 0.0], [5.0, 2.5], [4.0, 2.5]]   # map frame, metres
 name = "corridor"
 polygon = [[0.0, 3.0], [6.0, 3.0], [6.0, 4.2], [0.0, 4.2]]
 slow = { percent = 50 }   # or { mps = 0.3 }
+
+[[geofence.zone]]
+name = "site"
+polygon = [[-1.0, -1.0], [12.0, -1.0], [12.0, 9.0], [-1.0, 9.0]]
+keep_in = true            # the robot stays inside; not with `slow`
 ```
+
+Keep-in zones join: a walk from one into another stays inside. A keep-out zone inside a keep-in
+zone still keeps the robot out. The operator adds a keep-in zone in chat with `geofence`
+(`keep_in`) only round where the robot stands, and removing one asks every time, as a keep-out
+zone's does. `geofence` `propose` draws one round the space mapped so far (`[world] map`): the free
+floor the robot stands on, each opening up to 3 m cut where floor runs on beyond it, grown by
+0.3 m; `approve` adds it as `site`. The World tab's Site boundary, Approve boundary and Redraw
+buttons run them, or ask in chat for corners of the operator's own.
 
 A slow zone's speed is a share of the robot's top speed, as Nav2's speed filter takes it. Where
 slow zones overlap, the slowest holds.
@@ -534,7 +548,7 @@ info = "/speed_filter_info"             # optional: NervROS publishes the filter
 | Key | Default | |
 |---|---|---|
 | `namespace` | none | Where Nav2's nodes and servers run, such as `/robot1`. |
-| `keepout_mask` | none | Where the keep-out zones go out for Nav2's `KeepoutFilter`: an `OccupancyGrid` the size of `[world] map`, the zones' cells at 100, latched (transient local), published again whenever the zones or the map's grid change. A `costmap_filter_info_server` names it to the filter. |
+| `keepout_mask` | none | Where the keep-out zones go out for Nav2's `KeepoutFilter`: an `OccupancyGrid` the size of `[world] map`, the zones' cells at 100, latched (transient local), published again whenever the zones or the map's grid change. With keep-in zones, every cell no keep-in zone holds whole is 100 too. A `costmap_filter_info_server` names it to the filter. |
 | `speed_zones.mask` | none | Where the slow zones go out for Nav2's `SpeedFilter`: the same grid, each cell the per cent of the top speed the slowest zone over it allows, 0 (no limit) elsewhere. |
 | `speed_zones.info` | none | Where NervROS publishes the speed filter's `CostmapFilterInfo` (in per cent, base 0, multiplier 1), latched, so the robot needs no filter info server for it. Leave it out when the robot runs its own. |
 | `lifecycle_manager` | `lifecycle_manager_navigation` | The lifecycle manager of the navigation servers: `is_active` for the status, `manage_nodes` for `nav_admin`. |
@@ -651,6 +665,107 @@ Each check has one test, and may have a `name` for the report and `not = true`:
   NervROS's, and the ones the agent was asked to remember, kept per robot in the state directory,
   come after those.
 - Incidents are kept in the state directory too, the newest fifty.
+
+### `[review]`
+
+The review: vision models check an object's stored images against a checklist, and fixed rules
+turn their answers into PASS, FAIL or NEEDS_REVIEW. Nothing in it names a kind of object; the
+files below do.
+
+```toml
+[review]
+noun = "extinguisher"                    # the word the prompts and the window use
+runs = "/data/runs"                      # where runs are stored
+index = "evidence/{object}/index.json"   # an object's image index, relative to a run
+checklist = "review/checklist.toml"      # items, the bands they live in, the types
+rules = "review/rules.toml"              # votes, confidence, flags, limits per object
+prompts = "review/prompts"               # system.md and task.md
+register = "review/register.toml"        # optional: label codes to records and due dates
+protocol = "review/protocol.toml"        # optional: the exported sheet's texts, de and en
+form = "review/form.toml"                # optional: the printed form the sheets fill
+found = "found.json"                     # optional: the objects a run found, relative to it
+models = "review/models"                 # optional: object models, one <name>.json each
+part_crops = false                       # ask each item again on crops of its model's parts
+objects = { topic = "/objects", type = "my_msgs/msg/ObjectArray", list = "objects", id = "id" }
+operator = "Sam"                         # optional: the name on decisions; asked once if unset
+decider = "decider"                      # optional: a model id that gives each item a probability
+decider_resolution = "high"              # the photos' detail: low, medium, high or ultra_high
+match_max_error = 0.3                    # how far off a model may be and still give its facts
+match_margin = 0.05                      # how close another model counts as a candidate too
+markers = "/inspection/markers"          # optional: verdict pins, a latched MarkerArray
+verdicts = "/inspection/verdicts"        # optional: the run's verdicts as JSON, latched
+after_review = ["read-tags", "{run}", "--object", "{object}"]  # optional: run after each verdict
+```
+
+- `form` is the printed form each sheet and object page fills; without it a sheet lists the
+  checklist's own items. `found` names the file of a run that lists the objects it found: one
+  without an image index gets a NEEDS_REVIEW row, not inspected. `objects` is the topic that
+  lists them, for the found count and the pins before a review exists. `models` is a folder of
+  object models, one `<name>.json` manifest each; `part_crops` asks each item once more on crops
+  of its own parts, from the closest model placed at the fitted pose.
+- `decider` is a model on Gemini's Decisions API that answers each item as a probability beside
+  the screening, at `decider_resolution`; without it there is none. A model's facts reach the
+  form only when its fit error is at most `match_max_error`, and only when every model within
+  `match_margin` of the best gives them alike.
+- The image index is written by whatever saved the images: per frame its camera, pose, the side
+  it shows, the object's box in pixels and the share of each height band in view.
+- Each call is one request with labelled crops, its reply bound to a JSON schema; `review` and
+  `review_confirm` are its roles in the [models file](models.md), and the two may not share a
+  model. A second model confirms before a PASS.
+- Everything lands in `<run>/review/<object>/`: the timeline, each call's log and crops, the
+  findings, the verdict and the operator's decisions.
+- The agent gets `review_object` and `review_status`, and missions the `ReviewObject` step; a
+  verdict comes only from them. Each call shows in the chat as it runs, the Review tab lists the
+  newest run's objects, and an object's page shows why it is not a PASS, the checklist, the
+  label and every frame by side and posture. The pins sit 0.4 m above each object in its
+  verdict's colour, with a red marker per defect at its checklist item's band height.
+- With `models`, an object's page has its model above it, in a 3D view to orbit and zoom, with the
+  review's findings where they are: a defect's parts solid red, cut to the height bands its
+  answers were about and further to the meshes a narrower crop of a cited frame shows; an unsettled
+  item's parts outlined amber; the label blue, at its code's measured position; flags such as
+  `lying` above the model, which is then drawn lying. Each is named, with what was found. They are
+  read from the run's files, so a past run shows them too.
+- `nervros-cli review <run> [--object ID]` reviews a run's objects; `--replay` answers every call
+  from its log without the network, and `--rules-only` re-runs only the rules. `--export [--lang
+  de]` writes the protocol (`<run>/review/protocol-<lang>/`, a printable sheet per object) and
+  seals the evidence in `review/evidence.sha256`; `--verify` names any file changed since.
+- `after_review` runs a command once an object's verdict is written, `{run}` and `{object}` in
+  its words filled in: a report writer, say, adding to what the object's page and the protocol show.
+  Its output goes to `<run>/review/<object>/after.log`; it changes no verdict, and a replay does
+  not run it.
+- `auto = { skill = "Inspect", arg = "object" }` starts an object's review by itself when a
+  mission step of that skill ends (success or failure) on the object its `arg` names: one at a
+  time, queued behind a review that runs, and not again for evidence already reviewed. Without
+  it, a review runs only when the agent calls `review_object` or a plan has a `ReviewObject` step.
+- Clicking a pin in the 3D view opens that object's page.
+
+### `[[alert]]`
+
+Something on a topic the operator must hear about at once, such as a fallen cart. Each entry
+reads one topic and checks every element of a list in its messages; the first time an element
+meets every condition, its alert is raised.
+
+```toml
+[[alert]]
+name = "fallen cart"                     # the card's title
+topic = "/carts"
+type = "my_msgs/msg/CartArray"
+each = "carts"                         # the list (dotted path); empty for the whole message
+key = "id"                               # the element's field that names it
+when = [{ field = "stance", equals = 2 }, { field = "stance_confidence", at_least = 0.6 }]
+text = "Cart {id} is lying on the floor"   # {field} stands for an element's field
+position = "pose.position"               # optional: where to pin it (x, y, z)
+severity = "error"                       # info, warning (the default) or error
+markers = "/nervros/alerts"              # optional: the pins, a latched MarkerArray
+```
+
+- A condition takes `equals` (numbers compare by value), `at_least` or `at_most` on a field.
+- A raised alert shows as a card in the chat and a toast, is a note the model reads with the
+  operator's next message, and stays in the agent's notes for the session. Each key is raised
+  once per session.
+- The pins sit 0.6 m above each position in the severity's colour, with the text above; add the
+  `markers` topic as a `[[viz.layer]]` to see them.
+- An alert decides nothing: it neither stops the robot nor changes a verdict.
 
 ### `[models]`
 

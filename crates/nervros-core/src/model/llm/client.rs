@@ -113,23 +113,76 @@ impl Llm {
         why
     }
 
+    /// The models of `role`'s chain a dollar limit cannot count: not local and without a price,
+    /// their calls read as free.
+    #[must_use]
+    pub fn unpriced(&self, role: Role) -> Vec<String> {
+        let config = self.router.config();
+        config
+            .roles
+            .chain(role)
+            .iter()
+            .filter_map(|id| config.model(id))
+            .filter(|m| m.price.is_none() && !m.privacy.local)
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
     /// The router, for quota display and pool updates.
     #[must_use]
     pub fn router(&self) -> &Router {
         &self.router
     }
 
-    /// A rig agent builder for one model, before tools, preamble or hooks are added.
+    /// A rig agent builder for one model, before tools, preamble or hooks are added; with
+    /// `schema`, its reply is bound to that JSON schema.
     ///
     /// # Errors
     ///
     /// Unknown ids, a missing base URL, the free-only rule, or a rig client error.
-    pub fn agent_builder(&self, model: &ModelConfig) -> Result<AgentBuilder, LlmError> {
+    pub fn agent_builder(
+        &self,
+        model: &ModelConfig,
+        schema: Option<&schemars::Schema>,
+    ) -> Result<AgentBuilder, LlmError> {
         let mut builder = self.bare_builder(model)?;
-        if let Some(params) = &model.params {
-            builder = builder.additional_params(params.clone());
+        let mut params = model.params.clone();
+        if let Some(schema) = schema {
+            let kind = self.router.config().provider_of(model).map(|p| p.kind);
+            // Anthropic's native structured output decodes the properties in the schema's order,
+            // which is alphabetical (a status before its observation): its review replies
+            // collapsed to one item with no observation (22 Nov). The reply's shape stays in the
+            // preamble, and the caller checks every reply.
+            if kind != Some(ProviderKind::Anthropic) {
+                builder = builder.output_schema_raw(schema.clone());
+            }
+            // rig maps the schema on Gemini's generateContent wire only; the Interactions wire
+            // takes it as a response format.
+            if kind == Some(ProviderKind::GeminiInteractions) {
+                let mut map = params
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                map.insert("response_mime_type".to_owned(), "application/json".into());
+                map.insert("response_format".to_owned(), schema.clone().to_value());
+                params = Some(serde_json::Value::Object(map));
+            }
         }
-        if let Some(max) = model.max_tokens {
+        // A cap the API names otherwise goes out under its own name, beside the other fields.
+        if let (Some(max), Some(field)) = (model.max_tokens, model.max_tokens_field.as_deref()) {
+            let mut map = params
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            map.insert(field.to_owned(), max.into());
+            params = Some(serde_json::Value::Object(map));
+        }
+        if let Some(params) = params {
+            builder = builder.additional_params(params);
+        }
+        if let (Some(max), None) = (model.max_tokens, &model.max_tokens_field) {
             builder = builder.max_tokens(max);
         }
         Ok(builder.record_content_telemetry(crate::telemetry::content()))
@@ -228,6 +281,113 @@ impl Llm {
         }
     }
 
+    /// One request to a decision model on Gemini's Decisions API: the shared `input` blocks and
+    /// a map of typed `questions`, as that API takes them. Returns its answer as sent and the
+    /// input tokens it billed (a decision model writes none). The key stays in this client.
+    ///
+    /// # Errors
+    ///
+    /// An unknown model, a provider that is not Gemini's, a missing key, a quota that refuses
+    /// the request, or a request that fails.
+    pub async fn decide(
+        &self,
+        model_id: &str,
+        input: serde_json::Value,
+        questions: serde_json::Value,
+    ) -> Result<(serde_json::Value, u64), LlmError> {
+        let fail = |provider: &str, message: String| LlmError::Client {
+            provider: provider.to_owned(),
+            message,
+        };
+        let config = self.router.config();
+        let model = config
+            .model(model_id)
+            .ok_or_else(|| fail("", format!("unknown model `{model_id}`")))?;
+        let provider = config
+            .provider_of(model)
+            .ok_or_else(|| fail(&model.provider, "unknown provider".to_owned()))?;
+        if provider.kind != ProviderKind::GeminiInteractions {
+            return Err(fail(
+                &provider.id,
+                "decisions need a Gemini provider".to_owned(),
+            ));
+        }
+        // The checks every other call meets: photos never leave this machine in the home mode.
+        let need = Need {
+            vision: input
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "image")),
+            ..Need::default()
+        };
+        self.router
+            .check(model_id, need, SystemTime::now())
+            .map_err(|skip| fail(&provider.id, format!("passed over ({skip:?})")))?;
+        if let Some(why) = self.missing_keys.get(&provider.id) {
+            return Err(fail(&provider.id, why.clone()));
+        }
+        let key = self
+            .keys
+            .get(&provider.id)
+            .ok_or_else(|| fail(&provider.id, "decisions need a key".to_owned()))?;
+        let base = provider
+            .base_url
+            .as_deref()
+            .unwrap_or("https://generativelanguage.googleapis.com");
+        if !secure_or_local(base) {
+            return Err(fail(
+                &provider.id,
+                "a key is sent over https only".to_owned(),
+            ));
+        }
+        self.router
+            .take_request(model_id, SystemTime::now())
+            .map_err(|refused| fail(&provider.id, refused.to_string()))?;
+        let http = match self.http.get(&(provider.id.clone(), false)) {
+            Some(Ok(client)) => client.clone(),
+            Some(Err(why)) => return Err(fail(&provider.id, why.clone())),
+            None => http_client(provider, false)?,
+        };
+        let body =
+            serde_json::json!({ "model": model.model, "input": input, "questions": questions });
+        let response = http
+            .post(format!("{}/v1beta/decisions", base.trim_end_matches('/')))
+            .header("x-goog-api-key", key.expose_secret())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| fail(&provider.id, without_provider_body(&e.to_string())))?;
+        // The status first: a 429 from a proxy may have no JSON body, and still parks the model.
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| fail(&provider.id, without_provider_body(&e.to_string())))?;
+        let answer: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+        if !status.is_success() {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                self.router.park(model_id, SystemTime::now(), DEFAULT_PARK);
+            }
+            let said = answer
+                .as_ref()
+                .and_then(|a| a["error"]["message"].as_str())
+                .unwrap_or_default();
+            return Err(fail(&provider.id, format!("HTTP {status}: {said}")));
+        }
+        let answer =
+            answer.ok_or_else(|| fail(&provider.id, "the answer is not JSON".to_owned()))?;
+        let tokens = answer["usage"]["total_input_tokens"].as_u64().unwrap_or(0);
+        self.router.record_spend(
+            model_id,
+            crate::providers::budget::Tokens {
+                input: tokens,
+                cached: 0,
+                cache_write: 0,
+                output: 0,
+            },
+        );
+        Ok((answer, tokens))
+    }
+
     /// Runs one prompt, trying the role's candidates in order.
     ///
     /// # Errors
@@ -243,33 +403,44 @@ impl Llm {
         // Gemini segments from the prompt before the image; given the image first, Flash-Lite
         // answered with boxes where the outlines belong.
         let message = user_message(ask.prompt, &ask.images, ask.role == Role::Segment);
-        match first_answer(self, models, ask.preamble, &message, |_| true).await {
+        match first_answer(self, models, ask.preamble, ask.schema, &message, |_| true).await {
             // A count the provider leaves out is zero tokens to the report.
-            Ok((model, response)) => Ok(Answer {
-                text: response.output(),
-                model,
-                input_tokens: response.usage.input_tokens.unwrap_or(0),
-                output_tokens: response.usage.output_tokens.unwrap_or(0),
-            }),
+            Ok((model, response)) => {
+                let cost = CallCost::of(&response.usage);
+                Ok(Answer {
+                    text: response.output(),
+                    model,
+                    input_tokens: cost.input_tokens,
+                    output_tokens: cost.output_tokens,
+                    cached_tokens: cost.cached_tokens,
+                    cache_write_tokens: cost.cache_write_tokens,
+                })
+            }
             Err(failed) => Err(LlmError::NoModel { skipped, failed }),
         }
     }
 }
 
 /// The first answer to `message` that `accept` takes, from `models` in turn, each built with
-/// `preamble`. Each call is checked and counted before it is made, as a turn's are: a call cut
-/// short by a timeout was still made, and the next model's limits are read anew. A failed model is
-/// set back; each failure comes back as the model and why.
+/// `preamble` (and `schema`, the reply's JSON schema, where given). Each call is checked and
+/// counted before it is made, as a turn's are: a call cut short by a timeout was still made, and
+/// the next model's limits are read anew. A failed model is set back; each failure comes back as
+/// the model and why.
 pub(super) async fn first_answer(
     source: &dyn AgentSource,
     models: Vec<String>,
     preamble: &str,
+    schema: Option<&schemars::Schema>,
     message: &Message,
     accept: impl Fn(&PromptResponse) -> bool,
 ) -> Result<(String, PromptResponse), Vec<(String, String)>> {
     let mut failed = Vec::new();
     for model in models {
-        let agent = match source.builder(&model) {
+        let built = match schema {
+            Some(schema) => source.schema_builder(&model, schema),
+            None => source.builder(&model),
+        };
+        let agent = match built {
             Ok(builder) => builder.preamble(preamble).build(),
             Err(e) => {
                 failed.push((model, e.to_string()));

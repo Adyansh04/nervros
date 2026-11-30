@@ -92,19 +92,21 @@ impl SearchTool {
                 "the world model knows no rooms to look in; map the building first".to_owned(),
             );
         }
-        // A walk into a keep-out zone is refused, and the refusal would end the whole search.
-        let (mut ranked, fenced): (Vec<Lookout>, Vec<Lookout>) =
-            ranked.into_iter().partition(|l| {
-                l.xy.is_none_or(|(x, y)| self.missions.keep_out_at(x, y).is_none())
-            });
+        // A walk the zones forbid is refused, and the refusal would end the whole search.
+        let (mut ranked, fenced): (Vec<Lookout>, Vec<String>) =
+            ranked
+                .into_iter()
+                .fold((Vec::new(), Vec::new()), |(mut ok, mut no), l| {
+                    match l.xy.and_then(|(x, y)| self.missions.keep_out_at(x, y)) {
+                        Some(zone) => no.push(format!("{} ({})", l.target, zone.kept_from())),
+                        None => ok.push(l),
+                    }
+                    (ok, no)
+                });
         if ranked.is_empty() {
             return Err(format!(
-                "every place it would look is in a keep-out zone: {}",
-                fenced
-                    .iter()
-                    .map(|l| l.target.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "every place it would look is kept from by the zones: {}",
+                fenced.join(", ")
             ));
         }
         // What the operator approved is where it looks: a ranking made after a wait may differ.

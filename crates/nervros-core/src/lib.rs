@@ -4,6 +4,7 @@
 //! a rig upgrade touches one module.
 
 pub mod agent;
+pub mod alerts;
 pub mod app;
 pub mod config;
 pub mod doctor;
@@ -16,6 +17,7 @@ mod persist;
 /// Writes a file whole or not at all: see [`persist::write_atomic`].
 pub use persist::write_atomic;
 pub mod program;
+pub mod review;
 pub mod search;
 pub mod telemetry;
 pub mod tools;

@@ -25,9 +25,14 @@ const SUMMARY_PREAMBLE: &str = "You condense a conversation between a robot's op
 pub async fn summarise(source: &Arc<dyn AgentSource>, transcript: &str) -> Option<String> {
     let models = source.candidates(Role::Summarise, Need::default());
     let message = rig::completion::Message::from(transcript.to_owned());
-    let answered = first_answer(source.as_ref(), models, SUMMARY_PREAMBLE, &message, |r| {
-        !r.output().trim().is_empty()
-    })
+    let answered = first_answer(
+        source.as_ref(),
+        models,
+        SUMMARY_PREAMBLE,
+        None,
+        &message,
+        |r| !r.output().trim().is_empty(),
+    )
     .await;
     match answered {
         Ok((_, response)) => Some(response.output()),
@@ -47,6 +52,7 @@ impl crate::mission::advice::Advisor for Llm {
                 preamble: crate::mission::advice::ADVISOR_PREAMBLE,
                 prompt,
                 images: Vec::new(),
+                schema: None,
             })
             .await;
         match asked {
@@ -67,6 +73,7 @@ impl crate::mission::sanity::Critic for Llm {
             preamble: crate::mission::sanity::CRITIC_PREAMBLE,
             prompt,
             images: Vec::new(),
+            schema: None,
         })
         .await
         .map(|a| a.text)
@@ -82,6 +89,7 @@ impl crate::mission::inbox::Drafter for Llm {
             preamble: crate::mission::inbox::DRAFTER_PREAMBLE,
             prompt,
             images: Vec::new(),
+            schema: None,
         })
         .await
         .map(|a| a.text)
@@ -103,6 +111,7 @@ impl crate::look::Seer for Llm {
             preamble,
             prompt,
             images: shots,
+            schema: None,
         })
         .await
         .map(|a| (a.text, a.model))

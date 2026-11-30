@@ -447,6 +447,8 @@ pub(crate) struct Parts<'a> {
     pub(crate) places: &'a Arc<Places>,
     /// The quota ledger, beside which the robot's files are kept.
     pub(crate) ledger: &'a std::path::Path,
+    /// The models, for the review.
+    pub(crate) llm: &'a Arc<crate::llm::Llm>,
 }
 
 impl Parts<'_> {
@@ -476,6 +478,21 @@ impl Integrations {
         }
         if let Some(config) = &parts.profile.moveit {
             all.push(moveit::MoveIt::start(config, parts, &goals));
+        }
+        if !parts.profile.alerts.is_empty() {
+            all.push(crate::alerts::Alerts::start(
+                &parts.profile.alerts,
+                Arc::clone(parts.robot),
+            ));
+        }
+        if let Some(config) = &parts.profile.review {
+            all.push(crate::review::live::Review::start(
+                config,
+                parts.profile.dir(),
+                Arc::clone(parts.llm),
+                Arc::clone(parts.robot),
+                &parts.profile.ros.map_frame,
+            ));
         }
         Arc::new(Self { all, goals })
     }

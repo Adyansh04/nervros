@@ -149,6 +149,9 @@ pub struct ModelConfig {
     pub price: Option<Price>,
     /// The longest reply it may give, in tokens, where the API needs a figure (Anthropic's does).
     pub max_tokens: Option<u64>,
+    /// The request field `max_tokens` goes out in, where the API names it otherwise: OpenAI's
+    /// reasoning models take only `max_completion_tokens`.
+    pub max_tokens_field: Option<String>,
 }
 
 /// A shared daily budget.
@@ -183,11 +186,17 @@ pub enum Role {
     /// A plan the checks flagged, against what the cameras show; off while its chain is empty.
     /// Apart from `plan_check`, which never sees a frame, so text in the scene cannot reach it.
     SceneCheck,
+    /// Checking stored images of an object against a checklist, for the review; only the models
+    /// listed, off while its chain is empty.
+    Review,
+    /// A second, independent check of what `review` found sound before a verdict can pass; only
+    /// the models listed, none of them also in `review`.
+    ReviewConfirm,
 }
 
 impl Role {
     /// Every role.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Routine,
         Self::Plan,
         Self::VisionCheck,
@@ -198,6 +207,8 @@ impl Role {
         Self::Moment,
         Self::Watch,
         Self::SceneCheck,
+        Self::Review,
+        Self::ReviewConfirm,
     ];
 
     /// Its key in `models.toml`'s `[roles]`, such as `vision_check`.
@@ -214,6 +225,8 @@ impl Role {
             Self::Moment => "moment",
             Self::Watch => "watch",
             Self::SceneCheck => "scene_check",
+            Self::Review => "review",
+            Self::ReviewConfirm => "review_confirm",
         }
     }
 }
@@ -263,6 +276,12 @@ pub struct RolesConfig {
     /// See [`Role::SceneCheck`].
     #[serde(default)]
     pub scene_check: Vec<String>,
+    /// See [`Role::Review`].
+    #[serde(default)]
+    pub review: Vec<String>,
+    /// See [`Role::ReviewConfirm`].
+    #[serde(default)]
+    pub review_confirm: Vec<String>,
     /// Only the routine models listed answer, with no local model after them: set for an eval's
     /// arm, whose answers must be that model's.
     #[serde(skip)]
@@ -285,6 +304,8 @@ impl RolesConfig {
             Role::Moment => or(&self.moment, &self.vision_check),
             Role::Watch => or(&self.watch, &self.vision_check),
             Role::SceneCheck => &self.scene_check,
+            Role::Review => &self.review,
+            Role::ReviewConfirm => &self.review_confirm,
         }
     }
 }
@@ -345,6 +366,9 @@ pub enum ConfigError {
     /// An Anthropic model without `max_tokens`.
     #[error("model `{0}` needs max_tokens: the Messages API takes no reply without a cap")]
     NoMaxTokens(String),
+    /// A model in both review chains, so the confirming answer could come from the reviewer.
+    #[error("`{0}` is in both review and review_confirm: the confirming model must be another")]
+    SharedReviewModel(String),
 }
 
 impl ModelsConfig {
@@ -445,8 +469,34 @@ impl ModelsConfig {
                 }
             }
         }
+        self.check_review_chains()?;
         free_only::check_ids(self)?;
         Ok(())
+    }
+
+    /// Two ids for one underlying model count as one: the confirming answer must come from
+    /// another model than every screening one.
+    fn check_review_chains(&self) -> Result<(), ConfigError> {
+        let screening: BTreeSet<&str> = self
+            .roles
+            .review
+            .iter()
+            .map(|id| self.underlying(id))
+            .collect();
+        match self
+            .roles
+            .review_confirm
+            .iter()
+            .find(|id| screening.contains(self.underlying(id)))
+        {
+            Some(id) => Err(ConfigError::SharedReviewModel(id.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// The provider's name for the model behind `id`, or `id` when no model has it.
+    fn underlying<'a>(&'a self, id: &'a str) -> &'a str {
+        self.model(id).map_or(id, |m| m.model.as_str())
     }
 
     /// The provider a model runs on.
@@ -541,6 +591,45 @@ pub(crate) mod tests {
         roles.witness = vec!["w".to_owned()];
         assert_eq!(roles.chain(Role::Witness), ["w"]);
         assert!(roles.chain(Role::PlanCheck).is_empty());
+        assert!(roles.chain(Role::Review).is_empty());
+    }
+
+    #[test]
+    fn the_review_roles_parse_and_must_not_share_a_model() {
+        let file = |confirm: &str| {
+            format!(
+                r#"
+                [[provider]]
+                id = "a"
+                kind = "openai_compat"
+                base_url = "http://x"
+                [[model]]
+                id = "lite"
+                provider = "a"
+                model = "flash-lite"
+                [[model]]
+                id = "lite-again"
+                provider = "a"
+                model = "flash-lite"
+                [[model]]
+                id = "strong"
+                provider = "a"
+                model = "flash"
+                [roles]
+                review = ["lite"]
+                review_confirm = ["{confirm}"]
+            "#
+            )
+        };
+        let config = ModelsConfig::parse(&file("strong")).unwrap();
+        assert_eq!(config.roles.chain(Role::ReviewConfirm), ["strong"]);
+        assert_eq!("review_confirm".parse::<Role>(), Ok(Role::ReviewConfirm));
+        for shared in ["lite", "lite-again"] {
+            assert!(matches!(
+                ModelsConfig::parse(&file(shared)),
+                Err(ConfigError::SharedReviewModel(id)) if id == shared
+            ));
+        }
     }
 
     #[test]

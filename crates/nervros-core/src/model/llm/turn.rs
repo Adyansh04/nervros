@@ -65,6 +65,19 @@ pub trait AgentSource: Send + Sync {
     /// The model cannot be built.
     fn builder(&self, model_id: &str) -> Result<AgentBuilder, LlmError>;
 
+    /// A rig builder for one model whose reply is bound to a JSON schema.
+    ///
+    /// # Errors
+    ///
+    /// The model cannot be built.
+    fn schema_builder(
+        &self,
+        model_id: &str,
+        schema: &schemars::Schema,
+    ) -> Result<AgentBuilder, LlmError> {
+        Ok(self.builder(model_id)?.output_schema_raw(schema.clone()))
+    }
+
     /// Counts one request against the model's quota.
     ///
     /// # Errors
@@ -110,6 +123,18 @@ pub trait AgentSource: Send + Sync {
     }
 }
 
+impl Llm {
+    fn model_config(&self, model_id: &str) -> Result<&crate::providers::ModelConfig, LlmError> {
+        self.router
+            .config()
+            .model(model_id)
+            .ok_or_else(|| LlmError::Client {
+                provider: String::new(),
+                message: format!("unknown model `{model_id}`"),
+            })
+    }
+}
+
 impl AgentSource for Llm {
     fn candidates(&self, role: Role, need: Need) -> Vec<String> {
         self.router
@@ -138,15 +163,15 @@ impl AgentSource for Llm {
     }
 
     fn builder(&self, model_id: &str) -> Result<AgentBuilder, LlmError> {
-        let model = self
-            .router
-            .config()
-            .model(model_id)
-            .ok_or_else(|| LlmError::Client {
-                provider: String::new(),
-                message: format!("unknown model `{model_id}`"),
-            })?;
-        self.agent_builder(model)
+        self.agent_builder(self.model_config(model_id)?, None)
+    }
+
+    fn schema_builder(
+        &self,
+        model_id: &str,
+        schema: &schemars::Schema,
+    ) -> Result<AgentBuilder, LlmError> {
+        self.agent_builder(self.model_config(model_id)?, Some(schema))
     }
 
     fn take_request(&self, model_id: &str) -> Result<(), String> {

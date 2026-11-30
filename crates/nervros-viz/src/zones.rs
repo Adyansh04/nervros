@@ -14,6 +14,8 @@ use crate::{OBJECTS_PERIOD, f32s, layers, put_static};
 const ZONE_RED: [u8; 3] = [230, 60, 60];
 /// The window's warning amber: a slow zone is a caution, not a wall.
 const ZONE_AMBER: [u8; 3] = [243, 166, 43];
+/// A keep-in zone's outline: the boundary the robot stays inside.
+const ZONE_GREEN: [u8; 3] = [62, 199, 138];
 /// Between the hatch's lines, in metres: lines rather than a fill, so the map shows through, and
 /// no transparency for the viewer to sort against the map's own layers. A slow zone's are sparser,
 /// so the two read apart at a glance.
@@ -56,6 +58,7 @@ fn draw_zones(rec: &RecordingStream, path: &str, zones: &[Zone], drawn: &mut BTr
     for zone in zones {
         let ([r, g, b], spacing, says) = match zone.rule {
             Rule::KeepOut => (ZONE_RED, HATCH_M, "keep out".to_owned()),
+            Rule::KeepIn => (ZONE_GREEN, SLOW_HATCH_M, "keep in".to_owned()),
             Rule::Slow(limit) => (ZONE_AMBER, SLOW_HATCH_M, format!("slow, {}", limit.words())),
         };
         let colour = rerun::Color::from_rgb(r, g, b);

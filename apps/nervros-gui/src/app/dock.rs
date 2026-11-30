@@ -28,6 +28,7 @@ impl Gui {
                     Tab::Agent => self.agent_tab(ui),
                     Tab::Doctor => self.doctor_tab(ui),
                     Tab::Robot => self.robot_tab(ui),
+                    Tab::Review => self.review_tab(ui),
                 }
                 ui.add_space(12.0);
             });
@@ -55,8 +56,16 @@ impl Gui {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
                 ui.spacing_mut().button_padding = egui::vec2(4.0, 4.0);
-                let width = ((ui.available_width() - 12.0) / 5.0).floor();
-                for row in Tab::ALL.chunks(5) {
+                // Review only with `[review]`; the rest in two rows as even as they go.
+                let shown: Vec<(Tab, &str)> = Tab::ALL
+                    .iter()
+                    .copied()
+                    .filter(|(t, _)| *t != Tab::Review || self.review.is_some())
+                    .collect();
+                let per_row = shown.len().div_ceil(2);
+                #[expect(clippy::cast_precision_loss, reason = "a handful of tabs")]
+                let width = ((ui.available_width() - 12.0) / per_row as f32).floor();
+                for row in shown.chunks(per_row) {
                     ui.horizontal(|ui| {
                         for &(tab, name) in row {
                             let selected = self.tab == tab;
@@ -110,6 +119,14 @@ impl Gui {
                     });
                 }
             });
+    }
+
+    fn review_tab(&mut self, ui: &mut egui::Ui) {
+        let mut actions = Vec::new();
+        if let Some(review) = &mut self.review {
+            review.tab(ui, &mut actions);
+        }
+        self.act(ui.ctx(), actions);
     }
 
     fn mission_tab(&mut self, ui: &mut egui::Ui) {
