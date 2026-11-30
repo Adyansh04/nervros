@@ -800,7 +800,8 @@ impl Reviewer<'_> {
             register: self.register,
             decisions,
             today: &self.today,
-            complete: st.complete,
+            // As a re-evaluation judges it, so an operator's decision holds across both.
+            complete: st.complete && rules::is_complete(&st.findings),
         })
     }
 

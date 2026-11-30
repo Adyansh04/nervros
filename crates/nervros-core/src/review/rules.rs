@@ -757,22 +757,29 @@ pub(crate) fn standing(decisions: &[Decision]) -> BTreeMap<&str, &Decision> {
 
 fn apply_decisions(i: &Inputs, outcome: &mut Outcome) {
     let latest = standing(i.decisions);
-    if let Some(d) = latest.values().find(|d| d.decision == DecisionKind::Defect) {
+    let defects: Vec<&Decision> = latest
+        .values()
+        .copied()
+        .filter(|d| d.decision == DecisionKind::Defect)
+        .collect();
+    if let Some(first) = defects.first() {
         outcome.final_verdict = Verdict::Fail;
-        outcome.decided_by = Some(d.by.clone());
-        // Why it fails, first: the operator's finding, not the robot's doubts beside it.
-        let note = if d.note.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", d.note)
-        };
-        outcome
-            .reasons
-            .insert(0, format!("{}: defect, decided by {}{note}", d.key, d.by));
-        if let Some(c) = outcome.criteria.iter_mut().find(|c| c.item == d.key) {
-            c.state = State::Defect;
-            c.reason = format!("defect, decided by {}", d.by);
-            c.decided_by = Some(d.by.clone());
+        outcome.decided_by = Some(first.by.clone());
+        // Why it fails, first: the operator's findings, not the robot's doubts beside them.
+        for (n, d) in defects.iter().enumerate() {
+            let note = if d.note.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", d.note)
+            };
+            outcome
+                .reasons
+                .insert(n, format!("{}: defect, decided by {}{note}", d.key, d.by));
+            if let Some(c) = outcome.criteria.iter_mut().find(|c| c.item == d.key) {
+                c.state = State::Defect;
+                c.reason = format!("defect, decided by {}", d.by);
+                c.decided_by = Some(d.by.clone());
+            }
         }
         return;
     }
@@ -1261,6 +1268,22 @@ mod tests {
         assert_eq!(o.final_verdict, Verdict::Fail);
         assert_eq!(state(&o, "feet"), State::Defect);
         assert_eq!(o.reasons[0], "feet: defect, decided by Ana");
+
+        // Every defect the operator names counts, not only the first.
+        case.decisions
+            .push(decide("spreaders", DecisionKind::Defect));
+        let o = case.run();
+        assert_eq!(
+            (state(&o, "feet"), state(&o, "spreaders")),
+            (State::Defect, State::Defect)
+        );
+        assert_eq!(
+            o.reasons[..2],
+            [
+                "feet: defect, decided by Ana",
+                "spreaders: defect, decided by Ana"
+            ]
+        );
 
         let mut case = Case::sound();
         case.register = Some(register("2026-03-01"));
