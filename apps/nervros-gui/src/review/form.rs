@@ -10,7 +10,7 @@ use nervros_core::review::form::{
     self, Filled, Form, FormResult, LabelValue, RowState, label_reading,
 };
 use nervros_core::review::index::ImageIndex;
-use nervros_core::review::protocol::{Lang, Texts, register_entry};
+use nervros_core::review::protocol::{Lang, Texts, confirmed_type, field_text, register_entry};
 use nervros_core::review::store::VerdictFile;
 use rerun::external::egui;
 use rerun::external::egui::{Color32, RichText};
@@ -70,46 +70,17 @@ fn tick(on: bool) -> &'static str {
 
 /// The text of a field that is written rather than ticked, with how sure the reading is.
 fn written(f: &form::Field, v: &FormView<'_>, texts: &Texts) -> String {
-    let label = &v.data.label;
     let entry = register_entry(v.index, v.files);
-    let read = |key: &str| -> Option<String> {
-        let l = label.get(key)?;
-        let note = match l.status.as_str() {
-            "confirmed" => String::new(),
-            "conflict" => format!(" ({})", texts.conflict),
-            "matched" => format!(" ({})", texts.matched_model),
-            _ => format!(" ({})", texts.one_source),
-        };
-        Some(format!("{}{note}", l.value))
-    };
-    let value = match f.from.as_str() {
-        "place" => v
-            .index
-            .and_then(|i| i.pose)
-            .map(|[x, y, _, _]| format!("x {x:.2} m, y {y:.2} m ({})", texts.place)),
-        "operator" => Some(v.verdict.outcome.decided_by.as_ref().map_or_else(
-            || texts.robot.clone(),
-            |by| format!("{}, {by}", texts.robot),
-        )),
-        "next_due" => {
-            read("next_due").or_else(|| entry.as_ref().and_then(|(_, e)| e.next_inspection.clone()))
-        }
-        "none" => Some(String::new()),
-        from => from.strip_prefix("label.").and_then(|key| {
-            read(key).or_else(|| {
-                // The site's own number from the register, when a code named the object.
-                (key == "inventory")
-                    .then(|| entry.as_ref().map(|(code, e)| format!("{} ({code})", e.id)))
-                    .flatten()
-            })
-        }),
-    };
-    value.unwrap_or_else(|| texts.not_read.clone())
+    match field_text(f, v.verdict, v.index, &v.data.label, entry.as_ref(), texts) {
+        Some((text, Some(note))) => format!("{text} ({note})"),
+        Some((text, None)) => text,
+        None => texts.not_read.clone(),
+    }
 }
 
 /// The object's data: a grid of label and value, or label and boxes.
 fn data(ui: &mut egui::Ui, v: &FormView<'_>, texts: &Texts, lang: Lang) {
-    let material = v.data.label.get("material").map(|l| l.value.to_lowercase());
+    let material = form::known_material(&v.data.label);
     egui::Grid::new("form-data")
         .num_columns(2)
         .spacing(egui::vec2(14.0, 6.0))
@@ -121,7 +92,7 @@ fn data(ui: &mut egui::Ui, v: &FormView<'_>, texts: &Texts, lang: Lang) {
                     ui.add(egui::Label::new(written(f, v, texts)).wrap());
                 } else {
                     let chosen = match f.from.as_str() {
-                        "type" => v.verdict.outcome.agreed_type.clone(),
+                        "type" => confirmed_type(&v.verdict.outcome).map(str::to_owned),
                         "material" => material.clone(),
                         _ => None,
                     };
@@ -345,7 +316,7 @@ pub(super) fn show(
         }
     });
     let texts = if *lang == Lang::De { de } else { en };
-    let material = v.data.label.get("material").map(|l| l.value.to_lowercase());
+    let material = form::known_material(&v.data.label);
     let filled = form::fill(v.form, &v.verdict.outcome, material.as_deref());
     ui.add_space(4.0);
     ui.label(RichText::new(v.form.title.get(*lang)).size(15.0).strong());

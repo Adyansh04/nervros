@@ -206,6 +206,8 @@ pub(crate) fn thumbnail(
 struct Page {
     object: String,
     verdict: Option<VerdictFile>,
+    /// Why there is no verdict to show: not reviewed, or being re-reviewed.
+    not_reviewed: Option<String>,
     index: Option<ImageIndex>,
     timeline: Vec<ReviewEvent>,
     /// When the verdict or the image index last changed, so the 3D view's marks follow a review.
@@ -413,10 +415,17 @@ impl ReviewView {
 
     fn load(&self, run: &Path, object: &str) -> Page {
         let dir = ObjectDir::open(run, object);
-        let verdict: Option<VerdictFile> = dir.as_ref().and_then(|d| {
+        // A verdict that no longer stands is not shown: the site row says why.
+        let row = Site::row(run, &self.config, object);
+        let verdict: Option<VerdictFile> = dir.as_ref().filter(|_| !row.unreviewed).and_then(|d| {
             let text = std::fs::read_to_string(d.path().join("verdict.json")).ok()?;
             serde_json::from_str(&text).ok()
         });
+        let not_reviewed = if verdict.is_some() {
+            None
+        } else {
+            row.unmet.first().cloned()
+        };
         let index = ImageIndex::load(&self.config.index_path(run, object)).ok();
         // The library model the localizer named, or the ones it matches by size, add what its
         // label did not read.
@@ -446,6 +455,7 @@ impl ReviewView {
         Page {
             object: object.to_owned(),
             verdict,
+            not_reviewed,
             index,
             revision,
             timeline: dir.map(|d| d.timeline()).unwrap_or_default(),
@@ -861,15 +871,7 @@ impl ReviewView {
                                 (thumbs, &mut page.enlarged),
                             );
                         } else {
-                            ui.label(RichText::new("Not reviewed yet.").color(theme::DIM));
-                            if ui.add(ReButton::new("Review now")).clicked() {
-                                actions.push(Action::Say(review_request(
-                                    &noun,
-                                    &page.object,
-                                    &run,
-                                    false,
-                                )));
-                            }
+                            not_reviewed(ui, &noun, &run, page, actions);
                         }
                         if let Some(index) = &page.index {
                             ui.add_space(14.0);
@@ -1091,6 +1093,17 @@ fn queue(
     decide
 }
 
+/// An object page with no verdict to show: why, and a button to review it.
+fn not_reviewed(ui: &mut egui::Ui, noun: &str, run: &Path, page: &Page, actions: &mut Vec<Action>) {
+    ui.label(
+        RichText::new(page.not_reviewed.as_deref().unwrap_or("Not reviewed yet."))
+            .color(theme::DIM),
+    );
+    if ui.add(ReButton::new("Review now")).clicked() {
+        actions.push(Action::Say(review_request(noun, &page.object, run, false)));
+    }
+}
+
 /// An inspected object with no verdict yet, and a button to ask for one in `run`.
 fn pending_row(
     ui: &mut egui::Ui,
@@ -1144,10 +1157,12 @@ impl ReportCard {
     ) -> Self {
         let index_path = config.index_path(run, &site.object);
         let index = ImageIndex::load(&index_path).ok();
-        let verdict: Option<VerdictFile> = ObjectDir::open(run, &site.object).and_then(|d| {
-            let text = std::fs::read_to_string(d.path().join("verdict.json")).ok()?;
-            serde_json::from_str(&text).ok()
-        });
+        let verdict: Option<VerdictFile> = ObjectDir::open(run, &site.object)
+            .filter(|_| !site.unreviewed)
+            .and_then(|d| {
+                let text = std::fs::read_to_string(d.path().join("verdict.json")).ok()?;
+                serde_json::from_str(&text).ok()
+            });
         Self {
             site: site.clone(),
             folder: index_path
@@ -1156,7 +1171,7 @@ impl ReportCard {
                 .unwrap_or_default(),
             photo: index.as_ref().and_then(best_photo).cloned(),
             tag: index.as_ref().and_then(|i| {
-                let c = i.codes.iter().find(|c| c.readable)?;
+                let c = i.single_code()?;
                 Some(tag_name(&c.kind, c.id))
             }),
             date: verdict.as_ref().map(|v| v.outcome.label_in_date.clone()),
@@ -1386,7 +1401,7 @@ fn facts(ui: &mut egui::Ui, verdict: Option<&VerdictFile>, index: Option<&ImageI
         ui.label(RichText::new("Lying on the floor").color(theme::ERROR));
     }
     ui.horizontal(|ui| {
-        let code = index.and_then(|i| i.codes.iter().find(|c| c.readable));
+        let code = index.and_then(ImageIndex::single_code);
         let Some(code) = code else {
             chip(ui, "No label read", theme::WARN, false);
             return;
