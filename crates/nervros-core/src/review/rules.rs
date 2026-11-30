@@ -44,6 +44,10 @@ pub struct RulesConfig {
     /// Index flags that keep it from passing.
     #[serde(default)]
     pub review_flags: Vec<String>,
+    /// Index flags that are only reported and change nothing. A flag in none of the three lists
+    /// keeps the object from passing, as a new flag may carry a doubt these rules do not know.
+    #[serde(default)]
+    pub info_flags: Vec<String>,
     /// Whether the operator's ok may clear what keeps an object from passing.
     pub operator_may_pass: bool,
     /// Zoom turns a call may take.
@@ -393,13 +397,7 @@ pub fn evaluate(i: &Inputs) -> Outcome {
         reasons.push(label_in_date.reason.clone());
     }
 
-    let mut unmet = Vec::new();
-    for f in i.flags.iter().filter(|f| i.rules.review_flags.contains(f)) {
-        unmet.push(Unmet {
-            key: format!("flag:{f}"),
-            sentence: format!("Flagged \"{}\" when it was mapped.", f.replace('_', " ")),
-        });
-    }
+    let mut unmet: Vec<Unmet> = flag_doubts(i).collect();
     if !confirmed_type {
         unmet.push(Unmet {
             key: "type".to_owned(),
@@ -483,7 +481,6 @@ fn agreed_type(i: &Inputs) -> Option<String> {
     }
 }
 
-/// One item's criterion.
 /// Whether the second model confirms the agreed type: every confirming answer must name it, as
 /// one that disagrees is a doubt.
 fn type_confirmed(i: &Inputs, agreed: &str) -> bool {
@@ -577,6 +574,7 @@ fn ok_shortfall(
     }
 }
 
+/// One item's criterion.
 fn criterion(i: &Inputs, item: &Item, kind: Option<&str>, max_sides: usize) -> Criterion {
     let answers: Vec<&Finding> = i.findings.iter().filter(|f| f.item == item.id).collect();
     let mut evidence: Vec<String> = answers.iter().flat_map(|f| f.evidence.clone()).collect();
@@ -605,18 +603,6 @@ fn criterion(i: &Inputs, item: &Item, kind: Option<&str>, max_sides: usize) -> C
         );
     }
 
-    // A part the matched model lacks is not there to inspect: a defect claimed on it (a model
-    // taking the cross bracing for spreaders) is no finding.
-    if i.model_parts.is_some_and(|parts| !parts.contains(&item.id))
-        && i.rules.model_part_items.contains(&item.id)
-    {
-        return make(
-            State::NotApplicable,
-            1.0,
-            "the matched model has no such part".to_owned(),
-        );
-    }
-
     let defects: Vec<&&Finding> = answers
         .iter()
         .filter(|f| f.status == Status::Defect)
@@ -632,6 +618,18 @@ fn criterion(i: &Inputs, item: &Item, kind: Option<&str>, max_sides: usize) -> C
             .find(|f| !f.observation.is_empty())
             .map_or_else(|| "defect".to_owned(), |f| f.observation.clone());
         return make(State::Defect, share(defects.len()), said);
+    }
+    // A part the matched model lacks is not there to inspect, but only when no defect was voted:
+    // a vote for a missing part is a finding the model's part list cannot overrule.
+    if defects.is_empty()
+        && i.model_parts.is_some_and(|parts| !parts.contains(&item.id))
+        && i.rules.model_part_items.contains(&item.id)
+    {
+        return make(
+            State::NotApplicable,
+            1.0,
+            "the matched model has no such part".to_owned(),
+        );
     }
     if kind.is_some() && !item.applies(kind) && defects.is_empty() {
         return make(
@@ -652,6 +650,8 @@ fn criterion(i: &Inputs, item: &Item, kind: Option<&str>, max_sides: usize) -> C
         )
     } else if answers.iter().any(|f| f.status == Status::NoAnswer) {
         "a model gave no usable answer".to_owned()
+    } else if answers.iter().any(|f| f.status == Status::NotApplicable) {
+        "a model called the part not applicable, though this object has it".to_owned()
     } else if let Some(weak) = oks.iter().find(|f| f.confidence < i.rules.ok_confidence) {
         format!("{} was only {:?} sure", weak.model, weak.confidence).to_lowercase()
     } else if let Some(short) = ok_shortfall(i, item, &answers, &oks, max_sides) {
@@ -660,6 +660,30 @@ fn criterion(i: &Inputs, item: &Item, kind: Option<&str>, max_sides: usize) -> C
         return make(State::Ok, share(oks.len()), "seen sound".to_owned());
     };
     make(State::Uncertain, share(oks.len()), reason)
+}
+
+/// The flags that keep an object from passing: the configured review flags and any the rules
+/// do not know, which may carry a doubt they cannot judge.
+fn flag_doubts<'a>(i: &'a Inputs) -> impl Iterator<Item = Unmet> + 'a {
+    i.flags
+        .iter()
+        .filter(|f| !i.rules.fail_flags.contains(f) && !i.rules.info_flags.contains(f))
+        .map(|f| Unmet {
+            key: format!("flag:{f}"),
+            sentence: if i.rules.review_flags.contains(f) {
+                format!("Flagged \"{}\" when it was mapped.", f.replace('_', " "))
+            } else {
+                format!("Unknown flag \"{f}\" when it was mapped; the rules cannot judge it.")
+            },
+        })
+}
+
+/// Whether the review ran to its end: no asked item was left without a usable answer. Live and
+/// re-evaluated verdicts both take it from the findings, so an operator's decision weighs the same
+/// in both.
+#[must_use]
+pub fn is_complete(findings: &[Finding]) -> bool {
+    !findings.iter().any(|f| f.status == Status::NoAnswer)
 }
 
 /// The label's two criteria from the codes read and the register.
@@ -718,7 +742,6 @@ fn label(i: &Inputs) -> (Criterion, Criterion) {
     }
 }
 
-/// The operator's decisions, latest per key, applied to the verdict.
 /// The decision that stands for each key: the newest, unless a retract withdrew it.
 pub(crate) fn standing(decisions: &[Decision]) -> BTreeMap<&str, &Decision> {
     let mut latest: BTreeMap<&str, &Decision> = BTreeMap::new();
@@ -1075,7 +1098,8 @@ mod tests {
         case.model_parts = Some(BTreeSet::new());
         case.rules.model_part_items.clear();
         assert_eq!(state(&case.run(), "spreaders"), State::Uncertain);
-        // Defect claims on a part the model lacks are no finding either.
+        // A defect vote on a part the model lacks still counts: a model's part list never
+        // overrules what the photos showed.
         case.rules.model_part_items = vec!["spreaders".to_owned()];
         case.findings.push(answer(
             "spreaders",
@@ -1085,7 +1109,23 @@ mod tests {
         ));
         case.findings
             .push(answer("spreaders", Status::Defect, Pass::Zoom, ImageSet::A));
-        assert_eq!(state(&case.run(), "spreaders"), State::NotApplicable);
+        let o = case.run();
+        assert_eq!(state(&o, "spreaders"), State::Defect);
+        assert_eq!(o.verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn not_applicable_on_an_applicable_item_is_a_doubt() {
+        let mut case = Case::sound();
+        case.findings.push(answer(
+            "spreaders",
+            Status::NotApplicable,
+            Pass::Zoom,
+            ImageSet::A,
+        ));
+        let o = case.run();
+        assert_eq!(state(&o, "spreaders"), State::Uncertain);
+        assert_eq!(o.verdict, Verdict::NeedsReview);
     }
 
     #[test]
@@ -1124,6 +1164,19 @@ mod tests {
         let o = case.run();
         assert_eq!(o.verdict, Verdict::NeedsReview);
         assert_eq!(keys(&o), ["flag:possibly_two"]);
+    }
+
+    #[test]
+    fn an_unknown_flag_keeps_the_object_from_passing_unless_listed_as_info() {
+        let mut case = Case::sound();
+        case.flags = vec!["brand_new".to_owned()];
+        let o = case.run();
+        assert_eq!(o.verdict, Verdict::NeedsReview);
+        assert_eq!(keys(&o), ["flag:brand_new"]);
+        assert!(o.unmet[0].sentence.contains("brand_new"));
+
+        case.rules.info_flags = vec!["brand_new".to_owned()];
+        assert_eq!(case.run().verdict, Verdict::Pass);
     }
 
     #[test]
