@@ -572,7 +572,8 @@ mod tests {
     #[test]
     fn says_when_a_short_limit_lifts_but_not_a_daily_one() {
         let r = router(PrivacyMode::Sim);
-        let now = SystemTime::now();
+        // Noon: near the provider's midnight a park ends early, and the wall clock may be there.
+        let now = std::time::UNIX_EPOCH + Duration::from_hours(20_000 * 24 + 12);
         assert_eq!(r.ready_in(Role::Routine, Need::default(), now), None);
         r.park("big", now, Duration::from_secs(30));
         r.set_aside("text", now, Duration::from_secs(10));
