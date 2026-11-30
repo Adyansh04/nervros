@@ -10,7 +10,9 @@ use nervros_core::review::form::{
     self, Filled, Form, FormResult, LabelValue, RowState, label_reading,
 };
 use nervros_core::review::index::ImageIndex;
-use nervros_core::review::protocol::{Lang, Texts, confirmed_type, field_text, register_entry};
+use nervros_core::review::protocol::{
+    Lang, Texts, confirmed_type, field_text, register_entry, remark_lines,
+};
 use nervros_core::review::store::VerdictFile;
 use rerun::external::egui;
 use rerun::external::egui::{Color32, RichText};
@@ -246,18 +248,12 @@ fn result(ui: &mut egui::Ui, v: &FormView<'_>, filled: &Filled, (texts, lang): (
             line
         });
     }
-    let items = &v.files.checklist.items;
-    let mut remarks: Vec<String> = filled
-        .uncovered
-        .iter()
-        .map(|(item, reason)| texts.say(&format!("{item}: {reason}"), items, lang))
-        .collect();
-    remarks.extend(
-        v.verdict
-            .outcome
-            .reasons
-            .iter()
-            .map(|line| texts.say(line, items, lang)),
+    // The printed protocol's remarks, so the page and the sheet say the same.
+    let mut remarks = remark_lines(
+        &v.verdict.outcome,
+        filled,
+        &v.files.checklist.items,
+        (texts, lang),
     );
     let open = filled
         .groups

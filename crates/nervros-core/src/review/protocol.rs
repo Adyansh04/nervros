@@ -1007,7 +1007,8 @@ fn result_page(s: &Sheet<'_>, filled: &form::Filled) -> String {
 
 /// The remarks a result carries: the items on no row that did not hold, the rules' reasons and
 /// what the verdict still lacks (a `NEEDS_REVIEW` says why), each once.
-fn remark_lines(
+#[must_use]
+pub fn remark_lines(
     o: &super::rules::Outcome,
     filled: &form::Filled,
     items: &[Item],
