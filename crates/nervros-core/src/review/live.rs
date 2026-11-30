@@ -3,10 +3,10 @@
 //! pins (`[review] markers`) and the verdicts as JSON (`[review] verdicts`), both latched.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use nervros_ros::{Publisher, RobotPort};
@@ -82,15 +82,87 @@ impl Review {
             site: Mutex::new(Site::default()),
             publishers: tokio::sync::Mutex::new(None),
         });
-        // Detached: it publishes the newest run's pins once, so a recorded run shows them.
-        let first = Arc::clone(&shared);
+        // Detached, and ending with the review: it publishes the newest run's pins at the start,
+        // so a recorded run shows them, and again whenever a verdict or `site.json` changes, such
+        // as an operator's decision made in another process.
+        let watched = Arc::downgrade(&shared);
         tokio::spawn(async move {
-            if let Ok(run) = first.run_dir(None) {
-                first.publish(&run).await;
+            let mut seen = None;
+            while let Some(shared) = watched.upgrade() {
+                if let Ok(run) = shared.run_dir(None) {
+                    let now = (run.clone(), fingerprint(&run));
+                    if seen.as_ref() != Some(&now) {
+                        shared.publish(&run).await;
+                        seen = Some((run.clone(), fingerprint(&run)));
+                    }
+                }
+                drop(shared);
+                tokio::time::sleep(WATCH).await;
             }
         });
         Arc::new(Self { shared })
     }
+}
+
+/// How often the newest run's files are checked for a change to publish.
+const WATCH: Duration = Duration::from_secs(2);
+
+/// When the recorder last wrote to a run: the newest of its entries other than `review/` and
+/// `replays/`, which a review or a replay adds to an older run and so must not make it the newest.
+fn activity(run: &Path) -> Option<SystemTime> {
+    std::fs::read_dir(run)
+        .ok()?
+        .flatten()
+        .filter(|e| !matches!(e.file_name().to_str(), Some("review" | "replays")))
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .max()
+        .or_else(|| std::fs::metadata(run).ok()?.modified().ok())
+}
+
+/// The run folders under `runs`, newest first by [`activity`].
+///
+/// # Errors
+///
+/// When `runs` cannot be read.
+pub fn runs_newest_first(runs: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found: Vec<(Option<SystemTime>, PathBuf)> = std::fs::read_dir(runs)?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| (activity(&e.path()), e.path()))
+        .collect();
+    found.sort_by_key(|(active, _)| std::cmp::Reverse(*active));
+    Ok(found.into_iter().map(|(_, dir)| dir).collect())
+}
+
+/// What a run's published state is read from: how many verdicts it has and when the newest
+/// verdict or `site.json` was written.
+fn fingerprint(run: &Path) -> (usize, Option<SystemTime>) {
+    let modified = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let review = run.join("review");
+    let verdicts: Vec<Option<SystemTime>> = std::fs::read_dir(&review)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| modified(e.path().join("verdict.json")))
+        .map(Some)
+        .collect();
+    let newest = verdicts
+        .iter()
+        .copied()
+        .chain([modified(review.join("site.json"))])
+        .max()
+        .flatten();
+    (verdicts.len(), newest)
+}
+
+/// Runs `work` as a task of its own and waits for it: when the wait is dropped (a deadline), the
+/// work still ends, instead of stopping half written.
+async fn detached<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, String> {
+    tokio::spawn(work)
+        .await
+        .map_err(|e| format!("the review stopped: {e}"))
 }
 
 impl Shared {
@@ -107,13 +179,10 @@ impl Shared {
                 Err(format!("no run `{name}` in {}", self.config.runs.display()))
             };
         }
-        std::fs::read_dir(&self.config.runs)
+        runs_newest_first(&self.config.runs)
             .map_err(|e| format!("{}: {e}", self.config.runs.display()))?
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-            .max_by_key(|(modified, _)| *modified)
-            .map(|(_, dir)| dir)
+            .into_iter()
+            .next()
             .ok_or_else(|| format!("no run in {}", self.config.runs.display()))
     }
 
@@ -148,24 +217,42 @@ impl Shared {
         reviewer.stop = stop;
         reviewer.decider = decider.as_ref().map(|d| d as &dyn Decider);
         let session = self.session.get().cloned();
-        let emit = move |e: &ReviewEvent| {
+        let open = Open::default();
+        let emit = |e: &ReviewEvent| {
+            open.note(e);
             if let Some(s) = &session {
                 s.emit(Event::Review {
                     event: Box::new(e.clone()),
                 });
             }
         };
+        let began = std::time::Instant::now();
         let verdict = reviewer.review_object(run, object, &emit).await;
+        // A review that failed after it started never says it ended: close its card.
+        if verdict.is_err()
+            && let Some(object) = open.unfinished()
+        {
+            emit(&ReviewEvent::Finished {
+                object,
+                calls: 0,
+                usd: 0.0,
+                seconds: began.elapsed().as_secs_f64(),
+            });
+        }
         // Also after a failure: its row then says NEEDS_REVIEW instead of an old verdict.
         self.publish(run).await;
         verdict.map_err(|e| e.to_string())
     }
 
-    /// Rewrites `site.json` from the run's verdicts and publishes the pins and the verdicts.
+    /// Rewrites `site.json` from the run's verdicts and, for the newest run only, publishes the
+    /// pins and the verdicts: an older run's review must not replace what the live run shows.
     async fn publish(&self, run: &std::path::Path) {
         let site = Site::gather(run, &self.config);
         if let Err(e) = site.write(run) {
             tracing::warn!(error = %e, "the review's site summary was not written");
+        }
+        if !self.run_dir(None).is_ok_and(|newest| newest == run) {
+            return;
         }
         *crate::lock(&self.site) = site.clone();
         let mut publishers = self.publishers.lock().await;
@@ -290,6 +377,24 @@ impl Inspections {
     }
 }
 
+/// Which review a stream of events has started and not finished.
+#[derive(Default)]
+struct Open(Mutex<Option<String>>);
+
+impl Open {
+    fn note(&self, event: &ReviewEvent) {
+        match event {
+            ReviewEvent::Started { object, .. } => *crate::lock(&self.0) = Some(object.clone()),
+            ReviewEvent::Finished { .. } => *crate::lock(&self.0) = None,
+            _ => {}
+        }
+    }
+
+    fn unfinished(&self) -> Option<String> {
+        crate::lock(&self.0).clone()
+    }
+}
+
 /// An object listed as under review until this is dropped, however its review ends.
 struct InFlight<'a> {
     set: &'a Mutex<std::collections::BTreeSet<String>>,
@@ -311,10 +416,27 @@ impl Drop for InFlight<'_> {
     }
 }
 
-/// An object's pin number, below 2^20: the same whatever the site's rows and their order, so a
-/// click on a pin published earlier still names its object.
+/// The pin number of each object of `site`, below 2^20: [`pin_id`], moved on to the next free
+/// number when another object has it. Objects are taken in name order, so the numbers do not
+/// depend on the rows' order and a click on a pin published earlier still names its object.
 #[must_use]
-pub fn pin_id(object: &str) -> usize {
+pub fn pin_ids(site: &Site) -> BTreeMap<&str, usize> {
+    let names: BTreeSet<&str> = site.objects.iter().map(|o| o.object.as_str()).collect();
+    let mut taken = BTreeSet::new();
+    names
+        .into_iter()
+        .map(|name| {
+            let mut k = pin_id(name);
+            while !taken.insert(k) {
+                k = (k + 1) & 0xf_ffff;
+            }
+            (name, k)
+        })
+        .collect()
+}
+
+/// An object's first choice of pin number, below 2^20.
+fn pin_id(object: &str) -> usize {
     // FNV-1a, folded to 20 bits; a defect marker's 100 k + n stays inside an i32.
     let hash = object.bytes().fold(0x811c_9dc5_u32, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
@@ -325,12 +447,13 @@ pub fn pin_id(object: &str) -> usize {
 /// A pin per reviewed object in its verdict's colour, 0.4 m above its box, with its id and
 /// verdict as text, and a red marker per defect at its item's band height (a band, not a found
 /// spot: the answers cite frames, not pixels), numbered `100 k + n` for the object's pin number
-/// `k` ([`pin_id`]); the first marker clears what an earlier set left.
+/// `k` ([`pin_ids`]); the first marker clears what an earlier set left.
 fn pins(site: &Site, frame: &str, checklist: Option<&Checklist>) -> Value {
     let header = json!({ "frame_id": frame, "stamp": { "sec": 0, "nanosec": 0 } });
     let mut markers = vec![json!({ "header": header, "action": 3 })];
+    let ids = pin_ids(site);
     for o in &site.objects {
-        let k = pin_id(&o.object);
+        let k = ids[o.object.as_str()];
         let (Some([px, py, pz, yaw]), Some([_, _, height])) = (o.pose, o.size) else {
             continue;
         };
@@ -436,11 +559,13 @@ fn line(o: &SiteObject) -> String {
     }
 }
 
+const ID_RULE: &str = "`object` must be an id of letters, digits, `-` and `_`";
+
 fn object_arg(args: &Value) -> Result<&str, String> {
     args.get("object")
         .and_then(Value::as_str)
         .filter(|id| super::safe_id(id))
-        .ok_or_else(|| "`object` must be an id such as L3".to_owned())
+        .ok_or_else(|| ID_RULE.to_owned())
 }
 
 /// `review_object`.
@@ -466,9 +591,9 @@ impl Tool for ReviewTool {
             // way: that left the object with no verdict, the last one cleared at the start.
             Ok(dir) => {
                 let (shared, object) = (Arc::clone(&self.shared), object.to_owned());
-                tokio::spawn(async move { shared.review(&dir, &object, None).await })
+                detached(async move { shared.review(&dir, &object, None).await })
                     .await
-                    .unwrap_or_else(|e| Err(format!("the review stopped: {e}")))
+                    .and_then(|reviewed| reviewed)
             }
             Err(e) => Err(e),
         };
@@ -555,7 +680,7 @@ impl NativeSkill for ReviewStep {
                  inspection views; it does not move the robot."
             ),
             "args": [{ "name": "object", "type": "string",
-                       "description": format!("The {noun}'s id, such as L3.") }],
+                       "description": format!("The {noun}'s id.") }],
             "outputs": [{ "name": "verdict", "type": "string",
                           "description": "PASS, FAIL or NEEDS_REVIEW." }],
             "requires": [], "effects": [], "resources": [], "risk": "observe",
@@ -572,12 +697,12 @@ impl NativeSkill for ReviewStep {
         let object = args
             .get("object")
             .filter(|id| super::safe_id(id))
-            .ok_or_else(|| "`object` must be an id such as L3".to_owned())?;
+            .ok_or_else(|| ID_RULE.to_owned())?;
         let run = self.shared.run_dir(None)?;
-        let verdict = self
-            .shared
-            .review(&run, object, Some(ctl.stop.clone()))
-            .await?;
+        // Its own task: a deadline that drops this step must not cancel the review half written.
+        let (shared, object, stop) = (Arc::clone(&self.shared), object.clone(), ctl.stop.clone());
+        let verdict =
+            detached(async move { shared.review(&run, &object, Some(stop)).await }).await??;
         Ok(BTreeMap::from([(
             "verdict".to_owned(),
             word(verdict.outcome.final_verdict).to_owned(),
@@ -610,7 +735,7 @@ impl Integration for Review {
             json!({
                 "type": "object",
                 "properties": {
-                    "object": { "type": "string", "description": format!("The {noun}'s id, such as L3.") },
+                    "object": { "type": "string", "description": format!("The {noun}'s id.") },
                     "run": { "type": "string", "description": "A run's folder name; the newest run when left out." },
                 },
                 "required": ["object"],
@@ -628,7 +753,7 @@ impl Integration for Review {
             json!({
                 "type": "object",
                 "properties": {
-                    "object": { "type": "string", "description": format!("A {noun}'s id, such as L3.") },
+                    "object": { "type": "string", "description": format!("A {noun}'s id.") },
                     "run": { "type": "string", "description": "A run's folder name; the newest run when left out." },
                 },
             }),
@@ -836,7 +961,114 @@ mod tests {
         assert_eq!(defects[0]["pose"]["position"]["z"], json!(0.2));
         assert_eq!(defects[1]["pose"]["position"]["z"], json!(1.0));
         assert_eq!(defects[1]["pose"]["position"]["x"], json!(1.25));
-        assert_eq!(defects[1]["id"], json!(pin_id("L2") * 100 + 1));
-        assert!(pin_id("L2") < 1 << 20 && pin_id("L1") != pin_id("L2"));
+        let k = pin_ids(&site)["L2"];
+        assert_eq!(defects[1]["id"], json!(k * 100 + 1));
+        assert!(k < 1 << 20);
+    }
+
+    #[test]
+    fn a_review_that_started_and_did_not_finish_is_unfinished() {
+        let open = Open::default();
+        assert_eq!(open.unfinished(), None);
+        open.note(&ReviewEvent::Started {
+            object: "L1".to_owned(),
+            run: PathBuf::from("/r"),
+        });
+        assert_eq!(open.unfinished(), Some("L1".to_owned()));
+        open.note(&ReviewEvent::Finished {
+            object: "L1".to_owned(),
+            calls: 1,
+            usd: 0.0,
+            seconds: 1.0,
+        });
+        assert_eq!(open.unfinished(), None);
+    }
+
+    fn row(id: &str) -> SiteObject {
+        SiteObject {
+            object: id.to_owned(),
+            verdict: Verdict::Pass,
+            final_verdict: Verdict::Pass,
+            decided_by: None,
+            reasons: Vec::new(),
+            unmet: Vec::new(),
+            calls: 0,
+            usd: 0.0,
+            unreviewed: false,
+            model: None,
+            pose: None,
+            size: None,
+            overview: None,
+            defects: Vec::new(),
+            kind: None,
+        }
+    }
+
+    #[test]
+    fn two_objects_whose_hashes_collide_get_different_pins_whatever_the_row_order() {
+        let mut seen = BTreeMap::new();
+        let (a, b) = (0..)
+            .find_map(|i| {
+                let name = format!("o{i}");
+                seen.insert(pin_id(&name), name.clone())
+                    .map(|first| (first, name))
+            })
+            .expect("a collision among 2^20 numbers");
+        let site = |first: &str, second: &str| Site {
+            objects: vec![row(first), row(second)],
+            calls: 0,
+            usd: 0.0,
+        };
+        let (forward, backward) = (site(&a, &b), site(&b, &a));
+        let ids = pin_ids(&forward);
+        assert_ne!(ids[a.as_str()], ids[b.as_str()]);
+        assert_eq!(ids, pin_ids(&backward));
+    }
+
+    #[test]
+    fn a_review_or_replay_folder_does_not_make_an_older_run_the_newest() {
+        let runs = tempfile::tempdir().unwrap();
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let record = |run: &str, secs: u64| {
+            let dir = runs.path().join(run);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = std::fs::File::create(dir.join("events.jsonl")).unwrap();
+            file.set_modified(at(secs)).unwrap();
+        };
+        record("old", 1_000);
+        record("new", 2_000);
+        // Written last, so the old run's folder is the most recently modified.
+        std::fs::create_dir(runs.path().join("old/review")).unwrap();
+        std::fs::create_dir(runs.path().join("old/replays")).unwrap();
+        let found = runs_newest_first(runs.path()).unwrap();
+        assert_eq!(found, [runs.path().join("new"), runs.path().join("old")]);
+    }
+
+    #[test]
+    fn a_changed_verdict_changes_the_fingerprint() {
+        let run = tempfile::tempdir().unwrap();
+        let dir = run.path().join("review/L1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let verdict = std::fs::File::create(dir.join("verdict.json")).unwrap();
+        let before = fingerprint(run.path());
+        verdict
+            .set_modified(SystemTime::now() + Duration::from_mins(1))
+            .unwrap();
+        assert_ne!(fingerprint(run.path()), before);
+    }
+
+    #[tokio::test]
+    async fn detached_work_ends_when_the_wait_for_it_is_dropped() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let work = detached(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx.send(7);
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), work)
+                .await
+                .is_err()
+        );
+        assert_eq!(rx.await, Ok(7));
     }
 }

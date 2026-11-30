@@ -188,7 +188,11 @@ pub(super) fn review_card(ui: &mut egui::Ui, card: &ReviewCard, actions: &mut Ve
             }
             ui.add_space(4.0);
             if ui.add(ReButton::new("Open").small()).clicked() {
-                actions.push(Action::OpenReview(card.object.clone()));
+                let run = card.folder.parent().and_then(std::path::Path::parent);
+                actions.push(Action::OpenReview(
+                    run.map(PathBuf::from).unwrap_or_default(),
+                    card.object.clone(),
+                ));
             }
         }
     });

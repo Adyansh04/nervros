@@ -114,7 +114,10 @@ impl Gui {
         if let Some(review) = &mut self.review
             && ui
                 .add(ReButton::new("Report").small().secondary())
-                .on_hover_text("The site report: every ladder's verdict, label and defects")
+                .on_hover_text(format!(
+                    "The site report: every {}'s verdict, label and defects",
+                    review.noun()
+                ))
                 .clicked()
         {
             review.open_report();

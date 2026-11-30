@@ -143,7 +143,6 @@ fn data(ui: &mut egui::Ui, v: &FormView<'_>, texts: &Texts, lang: Lang) {
         });
 }
 
-/// The criteria by group: the row's text, its mark, the reason and the first photo.
 /// Draws `add` in a column `width` wide, so its wrapped text keeps that width.
 fn cell(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
@@ -152,6 +151,7 @@ fn cell(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
+/// The criteria by group: the row's text, its mark, the reason and the first photo.
 fn criteria(
     ui: &mut egui::Ui,
     v: &FormView<'_>,

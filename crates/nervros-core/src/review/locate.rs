@@ -49,6 +49,7 @@ pub struct Mark {
 
 /// An object's marks on `entry`, the model drawn for it, from its run's review and image index.
 ///
+/// `index_path` is the object's image index file (`ReviewConfig::index_path`).
 /// `pose` is the object's fitted box centre and heading in the map (x, y, z m, yaw rad) and
 /// `size` its box (m), as `site.json` gives them. Without a verdict there are no item marks;
 /// without an index no label point and no narrowing by crops.
@@ -56,6 +57,7 @@ pub struct Mark {
 pub fn marks(
     run: &Path,
     object: &str,
+    index_path: &Path,
     entry: &ModelEntry,
     pose: [f64; 4],
     size: [f64; 3],
@@ -71,7 +73,7 @@ pub fn marks(
             types: Vec::new(),
         });
     let steps = review.as_ref().map(ObjectDir::timeline).unwrap_or_default();
-    let index = ImageIndex::load(&run.join("evidence").join(object).join("index.json")).ok();
+    let index = ImageIndex::load(index_path).ok();
     let placement = models::placement(entry, [pose[0], pose[1], pose[2]], pose[3], size);
     let floor = entry.min_m[2];
     let top = floor + entry.size_m[2];
@@ -444,7 +446,8 @@ mod tests {
             .and_then(|n| library.iter().find(|m| m.name == n))
             .or_else(|| models::pick(&library, size, row.kind.as_deref()))
             .expect("a model");
-        let found = marks(&run, &object, entry, pose, size, &bands());
+        let index = run.join("evidence").join(&object).join("index.json");
+        let found = marks(&run, &object, &index, entry, pose, size, &bands());
         println!("{} on {}: {} marks", object, entry.name, found.len());
         for m in &found {
             println!(
@@ -456,6 +459,40 @@ mod tests {
                 m.text
             );
         }
+    }
+
+    #[test]
+    fn the_image_index_is_read_from_the_path_given() {
+        let dir = std::env::temp_dir().join(format!("locate-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let index = dir.join("elsewhere.json");
+        std::fs::write(
+            &index,
+            r#"{"object": "L1", "frames": [], "flags": ["lying"]}"#,
+        )
+        .expect("an index");
+        let entry = ModelEntry {
+            name: "m".into(),
+            kind: String::new(),
+            size_m: [1.0, 1.0, 2.0],
+            min_m: [0.0; 3],
+            model: "m.glb".into(),
+            parts: std::collections::BTreeMap::default(),
+            part_boxes: std::collections::BTreeMap::default(),
+            defects: Vec::new(),
+            facts: std::collections::BTreeMap::default(),
+        };
+        let found = marks(
+            &dir,
+            "L1",
+            &index,
+            &entry,
+            [0.0; 4],
+            [1.0, 1.0, 2.0],
+            &bands(),
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(found.iter().any(|m| m.kind == MarkKind::Flag));
     }
 
     #[test]

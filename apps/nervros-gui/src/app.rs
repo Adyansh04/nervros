@@ -873,9 +873,9 @@ impl Gui {
         let pin = self.pin.borrow_mut().take();
         if let Some(k) = pin
             && let Some(review) = &mut self.review
-            && let Some(id) = review.pinned(k)
+            && let Some((run, id)) = review.pinned(k)
         {
-            review.open(&id);
+            review.open_in(&run, &id);
         }
         for a in actions {
             match a {
@@ -896,9 +896,9 @@ impl Gui {
                 Action::StopJob(id) => {
                     self.agent.jobs.stop(&id);
                 }
-                Action::OpenReview(id) => {
+                Action::OpenReview(run, id) => {
                     if let Some(review) = &mut self.review {
-                        review.open(&id);
+                        review.open_in(&run, &id);
                     }
                 }
             }

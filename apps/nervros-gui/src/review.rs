@@ -33,7 +33,23 @@ const REREAD: Duration = Duration::from_secs(2);
 /// Thumbnails kept decoded; past this, those not shown for `REREAD` are dropped.
 const THUMBS: usize = 96;
 
-/// A verdict's colour.
+/// What the operator says to the agent to review `object` of `run`, which names the run so the
+/// review does not land in whichever run is newest by then.
+fn review_request(noun: &str, object: &str, run: &Path, again: bool) -> String {
+    let name = run
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let again = if again { " again" } else { "" };
+    format!("Review {noun} {object}{again} in run {name}")
+}
+
+/// The object whose verdict pin in `site` is number `k`.
+fn object_of_pin(site: &Site, k: usize) -> Option<String> {
+    nervros_core::review::live::pin_ids(site)
+        .into_iter()
+        .find_map(|(object, id)| (id == k).then(|| object.to_owned()))
+}
+
 /// The progress line: found on the map when the objects topic said, inspected (with an image
 /// index) and reviewed.
 fn tally(found: Option<usize>, inspected: usize, reviewed: usize) -> String {
@@ -67,6 +83,7 @@ pub(crate) fn pin_number(path: &str) -> Option<usize> {
     }
 }
 
+/// A verdict's colour.
 pub(crate) fn colour(v: Verdict) -> Color32 {
     match v {
         Verdict::Pass => theme::SUCCESS,
@@ -191,6 +208,8 @@ struct Page {
     verdict: Option<VerdictFile>,
     index: Option<ImageIndex>,
     timeline: Vec<ReviewEvent>,
+    /// When the verdict or the image index last changed, so the 3D view's marks follow a review.
+    revision: Option<std::time::SystemTime>,
     /// A frame shown large, by its file.
     enlarged: Option<(PathBuf, String)>,
     /// The inspection form's label reading and texts, read when the page opens.
@@ -211,6 +230,8 @@ pub struct ReviewView {
     error: Option<String>,
     read: Option<Instant>,
     page: Option<Page>,
+    /// Why the last decision was not kept, shown on the page until the next one.
+    decision_error: Option<String>,
     thumbs: Thumbs,
     /// The review's files, for applying the rules again after a decision.
     files: Result<ReviewFiles, String>,
@@ -326,6 +347,7 @@ impl ReviewView {
             error: None,
             read: None,
             page: None,
+            decision_error: None,
             thumbs: Thumbs::default(),
             found: Arc::new(Mutex::new(None)),
             watcher: None,
@@ -363,17 +385,8 @@ impl ReviewView {
         }
         self.read = Some(Instant::now());
         self.cards = None;
-        let runs = std::fs::read_dir(&self.config.runs)
-            .map_err(|e| format!("{}: {e}", self.config.runs.display()))
-            .map(|dir| {
-                let mut runs: Vec<_> = dir
-                    .flatten()
-                    .filter(|e| e.path().is_dir())
-                    .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-                    .collect();
-                runs.sort_by_key(|r| std::cmp::Reverse(r.0));
-                runs.into_iter().map(|(_, p)| p).collect::<Vec<_>>()
-            });
+        let runs = nervros_core::review::live::runs_newest_first(&self.config.runs)
+            .map_err(|e| format!("{}: {e}", self.config.runs.display()));
         match runs {
             Ok(runs) => {
                 self.error = None;
@@ -425,24 +438,46 @@ impl ReviewView {
             &self.config,
             matched.as_ref(),
         );
+        let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let revision = dir
+            .as_ref()
+            .and_then(|d| modified(&d.path().join("verdict.json")))
+            .max(modified(&self.config.index_path(run, object)));
         Page {
             object: object.to_owned(),
             verdict,
             index,
+            revision,
             timeline: dir.map(|d| d.timeline()).unwrap_or_default(),
             enlarged: None,
             form,
         }
     }
 
-    /// The object whose verdict pin is number `k` (the review's `pin_id`).
-    pub fn pinned(&mut self, k: usize) -> Option<String> {
+    /// The newest run and the object whose verdict pin there is number `k` (the review's
+    /// `pin_ids`): the pins are published for the newest run only.
+    pub fn pinned(&mut self, k: usize) -> Option<(PathBuf, String)> {
         self.refresh(true);
-        self.site
-            .objects
-            .iter()
-            .find(|o| nervros_core::review::live::pin_id(&o.object) == k)
-            .map(|o| o.object.clone())
+        let run = self.runs.first()?.clone();
+        let site = Site::gather(&run, &self.config);
+        let object = object_of_pin(&site, k)?;
+        Some((run, object))
+    }
+
+    /// The noun the profile calls what is reviewed.
+    pub fn noun(&self) -> &str {
+        &self.config.noun
+    }
+
+    /// Opens an object's page in `run`, which becomes the run shown unless it is the newest.
+    pub fn open_in(&mut self, run: &Path, object: &str) {
+        self.refresh(true);
+        if self.run.as_deref() != Some(run) {
+            self.picked =
+                (self.runs.first().map(PathBuf::as_path) != Some(run)).then(|| run.to_path_buf());
+            self.refresh(true);
+        }
+        self.open(object);
     }
 
     /// Opens an object's page.
@@ -474,7 +509,11 @@ impl ReviewView {
     /// The open page's run and object, while one is open: what the 3D view beside it shows.
     pub fn paged(&self) -> Option<String> {
         let (run, page) = (self.run.as_ref()?, self.page.as_ref()?);
-        Some(format!("{}/{}", run.display(), page.object))
+        let revision = page
+            .revision
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        Some(format!("{}/{}@{revision}", run.display(), page.object))
     }
 
     /// The open page's object on its model with the review's marks, for the 3D view beside the
@@ -492,8 +531,16 @@ impl ReviewView {
             })?
             .clone();
         let bands = self.files.as_ref().ok()?.checklist.bands;
-        let marks =
-            nervros_core::review::locate::marks(run, &page.object, &entry, pose, size, &bands);
+        let index = self.config.index_path(run, &page.object);
+        let marks = nervros_core::review::locate::marks(
+            run,
+            &page.object,
+            &index,
+            &entry,
+            pose,
+            size,
+            &bands,
+        );
         Some(nervros_viz::Focus {
             id: page.object.clone(),
             dir: self.config.models.clone()?,
@@ -594,18 +641,7 @@ impl ReviewView {
             ui.add_space(4.0);
         }
         for id in pending {
-            theme::row(
-                ui,
-                |ui| {
-                    if ui.add(ReButton::new("Review now").small()).clicked() {
-                        actions.push(Action::Say(format!("Review {noun} {id}")));
-                    }
-                },
-                |ui| {
-                    ui.label(RichText::new(id).strong());
-                    ui.label(RichText::new("not reviewed yet").color(theme::FAINT));
-                },
-            );
+            pending_row(ui, &noun, id, self.run.as_deref(), actions);
         }
         self.protocol(ui);
         if let Some(id) = open {
@@ -791,6 +827,7 @@ impl ReviewView {
             .map(Path::to_path_buf)
             .unwrap_or_default();
         let thumbs = &mut self.thumbs;
+        let decision_error = &self.decision_error;
         let form_files = self.files.as_ref().ok();
         let form_lang = &mut self.form_lang;
         egui::Frame::new()
@@ -806,7 +843,8 @@ impl ReviewView {
                             }
                         });
                         ui.add_space(8.0);
-                        card(ui, &noun, page, &folder, thumbs, actions);
+                        decision_notice(ui, decision_error.as_deref());
+                        card(ui, &noun, &run, page, &folder, thumbs, actions);
                         ui.add_space(12.0);
                         if let Some(v) = &page.verdict {
                             why_not(ui, v);
@@ -825,7 +863,12 @@ impl ReviewView {
                         } else {
                             ui.label(RichText::new("Not reviewed yet.").color(theme::DIM));
                             if ui.add(ReButton::new("Review now")).clicked() {
-                                actions.push(Action::Say(format!("Review {noun} {}", page.object)));
+                                actions.push(Action::Say(review_request(
+                                    &noun,
+                                    &page.object,
+                                    &run,
+                                    false,
+                                )));
                             }
                         }
                         if let Some(index) = &page.index {
@@ -985,10 +1028,10 @@ impl ReviewView {
             tracing::warn!(error = %e, "the review's site summary was not written");
         }
         self.refresh(true);
-        // After the refresh, which clears the page's error: the operator must see it.
-        if let Err(e) = applied {
-            self.error = Some(format!("the decision was not kept: {e}"));
-        }
+        // Kept apart from `error`, which every refresh clears: the operator must see it.
+        self.decision_error = applied
+            .err()
+            .map(|e| format!("The decision was not kept: {e}"));
     }
 }
 
@@ -1048,7 +1091,37 @@ fn queue(
     decide
 }
 
-/// The title, the verdict, and what the review cost.
+/// An inspected object with no verdict yet, and a button to ask for one in `run`.
+fn pending_row(
+    ui: &mut egui::Ui,
+    noun: &str,
+    id: &str,
+    run: Option<&Path>,
+    actions: &mut Vec<Action>,
+) {
+    theme::row(
+        ui,
+        |ui| {
+            if ui.add(ReButton::new("Review now").small()).clicked() {
+                let run = run.unwrap_or(Path::new(""));
+                actions.push(Action::Say(review_request(noun, id, run, false)));
+            }
+        },
+        |ui| {
+            ui.label(RichText::new(id).strong());
+            ui.label(RichText::new("not reviewed yet").color(theme::FAINT));
+        },
+    );
+}
+
+/// Why the last decision was not kept, above the object's card.
+fn decision_notice(ui: &mut egui::Ui, error: Option<&str>) {
+    if let Some(e) = error {
+        ui.label(RichText::new(e).color(theme::ERROR));
+        ui.add_space(8.0);
+    }
+}
+
 /// What a report card shows of one object, read from its index and verdict.
 struct ReportCard {
     site: SiteObject,
@@ -1197,6 +1270,7 @@ fn report_card(
 fn card(
     ui: &mut egui::Ui,
     noun: &str,
+    run: &Path,
     page: &mut Page,
     folder: &Path,
     thumbs: &mut Thumbs,
@@ -1213,7 +1287,7 @@ fn card(
             header(ui, noun, object, verdict);
             facts(ui, verdict, index);
             if verdict.is_some() && ui.add(ReButton::new("Review again").small()).clicked() {
-                actions.push(Action::Say(format!("Review {noun} {object} again")));
+                actions.push(Action::Say(review_request(noun, object, run, true)));
             }
         });
     });
@@ -1624,6 +1698,19 @@ mod tests {
     fn the_tally_names_the_found_count_once_the_topic_said() {
         assert_eq!(tally(None, 3, 2), "3 inspected, 2 reviewed");
         assert_eq!(tally(Some(14), 3, 2), "14 found, 3 inspected, 2 reviewed");
+    }
+
+    #[test]
+    fn a_review_request_names_the_run() {
+        let run = Path::new("/data/runs/2026-11-29_b");
+        assert_eq!(
+            review_request("ladder", "L3", run, false),
+            "Review ladder L3 in run 2026-11-29_b"
+        );
+        assert_eq!(
+            review_request("ladder", "L3", run, true),
+            "Review ladder L3 again in run 2026-11-29_b"
+        );
     }
 
     #[test]

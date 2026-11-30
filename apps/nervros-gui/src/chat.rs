@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -69,8 +70,8 @@ pub enum Action {
     Pause(bool),
     /// Stop a job, by its id.
     StopJob(String),
-    /// Open an object's review page, by its id.
-    OpenReview(String),
+    /// Open an object's review page in a run, by the run's folder and the object's id.
+    OpenReview(PathBuf, String),
 }
 
 /// One tool call, from its start to its end.
@@ -177,7 +178,7 @@ pub enum Item {
     Job(job::JobCard),
     /// An object's review.
     Review(review::ReviewCard),
-    /// An alert the robot raised, such as a fallen ladder.
+    /// An alert the robot raised, such as a fall.
     Alert(nervros_core::alerts::Alert),
     /// A request the last session ended waiting on, and whether it was taken up or put aside.
     Unanswered(Unanswered, Cell<bool>),
