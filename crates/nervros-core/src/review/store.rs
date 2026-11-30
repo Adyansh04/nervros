@@ -243,14 +243,9 @@ pub struct Site {
 /// The hashes `ReviewFiles::load` records in a verdict now: the checklist, the rules and the
 /// system prompt; none when one cannot be read.
 fn current_hashes(config: &ReviewConfig) -> Option<Vec<String>> {
-    [
-        &config.checklist,
-        &config.rules,
-        &config.prompts.join("system.md"),
-    ]
-    .into_iter()
-    .map(|p| std::fs::read(p).ok().map(|b| sha256(&b)))
-    .collect()
+    (config.hashed_files().iter())
+        .map(|p| std::fs::read(p).ok().map(|b| sha256(&b)))
+        .collect()
 }
 
 /// Whether a verdict no longer stands: the object's image index is newer than it (frames were
@@ -393,6 +388,24 @@ fn site_row(
 }
 
 impl Site {
+    /// One object's row, as [`Site::gather`] builds it: a verdict that no longer stands reads
+    /// `NEEDS_REVIEW` ("being re-reviewed"), never its old verdict.
+    #[must_use]
+    pub fn row(run: &Path, config: &ReviewConfig, id: &str) -> SiteObject {
+        let register = config
+            .register
+            .as_deref()
+            .and_then(|p| super::register::Register::load(p).ok());
+        let found = config.found(run).into_iter().find(|o| o.id == id);
+        site_row(
+            run,
+            config,
+            register.as_ref(),
+            found.as_ref(),
+            id.to_owned(),
+        )
+    }
+
     /// Gathers the verdicts under `<run>/review/`, with each object's pose from its image index.
     /// Every object with an image index or a review folder has a row: one without a readable
     /// verdict (not reviewed yet, under review, or its review failed) is `NEEDS_REVIEW`, saying
@@ -919,6 +932,10 @@ pub(crate) mod tests {
         let stale = Site::gather(run, &config).objects.remove(0);
         assert_eq!(stale.final_verdict, Verdict::NeedsReview);
         assert!(stale.unreviewed && stale.unmet[0].starts_with("being re-reviewed"));
+        // The one-object row the window shows agrees with the site's.
+        let single = Site::row(run, &config, "L1");
+        assert_eq!(single.final_verdict, Verdict::NeedsReview);
+        assert!(single.unreviewed && single.unmet[0].starts_with("being re-reviewed"));
     }
 
     #[test]

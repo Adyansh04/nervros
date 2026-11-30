@@ -170,6 +170,15 @@ fn default_index() -> String {
 }
 
 impl ReviewConfig {
+    /// The files whose hashes a verdict records: the checklist, the rules and the system prompt.
+    pub(crate) fn hashed_files(&self) -> [PathBuf; 3] {
+        [
+            self.checklist.clone(),
+            self.rules.clone(),
+            self.prompts.join("system.md"),
+        ]
+    }
+
     /// The same config with every path made absolute against `dir`, the profile's folder.
     #[must_use]
     pub fn resolved(mut self, dir: &Path) -> Self {
@@ -292,14 +301,11 @@ impl ReviewFiles {
     ///
     /// [`ReviewError`] for a file that is missing or does not parse.
     pub fn load(config: &ReviewConfig) -> Result<Self, ReviewError> {
-        let hashes = [
-            &config.checklist,
-            &config.rules,
-            &config.prompts.join("system.md"),
-        ]
-        .into_iter()
-        .map(|p| Ok((p.display().to_string(), store::sha256(read(p)?.as_bytes()))))
-        .collect::<Result<_, ReviewError>>()?;
+        let hashes = config
+            .hashed_files()
+            .iter()
+            .map(|p| Ok((p.display().to_string(), store::sha256(read(p)?.as_bytes()))))
+            .collect::<Result<_, ReviewError>>()?;
         let checklist = checklist::Checklist::load(&config.checklist)?;
         let ids: Vec<&str> = checklist.items.iter().map(|i| i.id.as_str()).collect();
         let form = config

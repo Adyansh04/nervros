@@ -282,6 +282,15 @@ impl ImageIndex {
         (keys.len() == 1).then(|| keys.remove(0))
     }
 
+    /// A readable code of [`ImageIndex::single_key`]'s key, for showing which one named the object.
+    #[must_use]
+    pub fn single_code(&self) -> Option<&Code> {
+        let key = self.single_key()?;
+        self.codes
+            .iter()
+            .find(|c| c.readable && super::register::code_key(&c.kind, c.id, &c.payload) == key)
+    }
+
     /// The frame with this id.
     #[must_use]
     pub fn frame(&self, id: &str) -> Option<&Frame> {
@@ -417,8 +426,10 @@ pub(crate) mod tests {
         assert_eq!(index.single_key(), None);
         index.codes = vec![code(17, true), code(17, true), code(18, false)];
         assert_eq!(index.single_key().as_deref(), Some("apriltag:17"));
+        assert_eq!(index.single_code().map(|c| c.id), Some(17));
         index.codes.push(code(18, true));
         assert_eq!(index.single_key(), None);
+        assert!(index.single_code().is_none());
         assert_eq!(index.readable_keys(), ["apriltag:17", "apriltag:18"]);
     }
 }

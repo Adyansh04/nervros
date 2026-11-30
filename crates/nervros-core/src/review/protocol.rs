@@ -439,7 +439,7 @@ fn head(
         esc(&v.object),
         esc(&tag),
         esc(&texts.type_label),
-        esc(o.agreed_type.as_deref().unwrap_or("?")),
+        esc(confirmed_type(o).unwrap_or("?")),
         esc(&texts.place),
         index.and_then(|i| i.pose).map_or_else(
             || "?".to_owned(),
@@ -643,14 +643,67 @@ fn form_page(title: &str, body: &str, seal: &str, texts: &Texts, lang: Lang) -> 
 }
 
 /// The type both models named, when nothing left it unconfirmed.
-fn confirmed_type(o: &super::rules::Outcome) -> Option<&str> {
+#[must_use]
+pub fn confirmed_type(o: &super::rules::Outcome) -> Option<&str> {
     o.agreed_type
         .as_deref()
         .filter(|_| o.unmet.iter().all(|u| u.key != "type"))
 }
 
+/// A field of the object's data as written rather than ticked: its value and a note on how sure
+/// or where from, none when nothing is known. The label reading comes first, then the review and
+/// the register. The printed form and the window's both draw this.
+#[must_use]
+pub fn field_text<'t>(
+    f: &form::Field,
+    v: &VerdictFile,
+    index: Option<&ImageIndex>,
+    label: &BTreeMap<String, LabelValue>,
+    entry: Option<&(String, &super::register::Entry)>,
+    texts: &'t Texts,
+) -> Option<(String, Option<&'t str>)> {
+    let read = |key: &str| -> Option<(String, Option<&'t str>)> {
+        let l = label.get(key)?;
+        let note = match l.status.as_str() {
+            "confirmed" => None,
+            "conflict" => Some(texts.conflict.as_str()),
+            "matched" => Some(texts.matched_model.as_str()),
+            _ => Some(texts.one_source.as_str()),
+        };
+        Some((l.value.clone(), note))
+    };
+    match f.from.as_str() {
+        "place" => index.and_then(|i| i.pose).map(|[x, y, _, _]| {
+            (
+                format!("x {x:.2} m, y {y:.2} m"),
+                Some(texts.place.as_str()),
+            )
+        }),
+        "operator" => Some((
+            v.outcome.decided_by.as_ref().map_or_else(
+                || texts.robot.clone(),
+                |by| format!("{}, {by}", texts.robot),
+            ),
+            None,
+        )),
+        "next_due" => read("next_due").or_else(|| {
+            let due = entry?.1.next_inspection.clone()?;
+            Some((due, None))
+        }),
+        "none" => Some((String::new(), None)),
+        from => from.strip_prefix("label.").and_then(|key| {
+            read(key).or_else(|| {
+                // The site's own number from the register, when a code named the object.
+                (key == "inventory")
+                    .then(|| entry.map(|(code, e)| (format!("{} ({code})", e.id), None)))
+                    .flatten()
+            })
+        }),
+    }
+}
+
 /// A field of the object's data as printed: its boxes, one ticked, for a field with choices, else
-/// its value with how sure it is. The label reading comes first, then the review and the register.
+/// its value with how sure it is.
 fn form_value(
     f: &form::Field,
     v: &VerdictFile,
@@ -659,20 +712,10 @@ fn form_value(
     entry: Option<&(String, &super::register::Entry)>,
     (texts, lang): (&Texts, Lang),
 ) -> String {
-    let read = |key: &str| -> Option<String> {
-        let l = label.get(key)?;
-        let note = match l.status.as_str() {
-            "confirmed" => String::new(),
-            "conflict" => format!(" <i>({})</i>", esc(&texts.conflict)),
-            "matched" => format!(" <i>({})</i>", esc(&texts.matched_model)),
-            _ => format!(" <i>({})</i>", esc(&texts.one_source)),
-        };
-        Some(format!("{}{note}", esc(&l.value)))
-    };
     if !f.choices.is_empty() {
         let chosen = match f.from.as_str() {
             "type" => confirmed_type(&v.outcome).map(str::to_owned),
-            "material" => label.get("material").map(|l| l.value.to_lowercase()),
+            "material" => form::known_material(label),
             _ => None,
         };
         return f
@@ -690,30 +733,14 @@ fn form_value(
             .collect::<Vec<_>>()
             .join(" ");
     }
-    let value = match f.from.as_str() {
-        "place" => index
-            .and_then(|i| i.pose)
-            .map(|[x, y, _, _]| format!("x {x:.2} m, y {y:.2} m ({})", esc(&texts.place))),
-        "operator" => Some(esc(&v.outcome.decided_by.as_ref().map_or_else(
-            || texts.robot.clone(),
-            |by| format!("{}, {by}", texts.robot),
-        ))),
-        "next_due" => read("next_due").or_else(|| {
-            entry
-                .and_then(|(_, e)| e.next_inspection.as_deref())
-                .map(esc)
-        }),
-        "none" => Some(String::new()),
-        from => from.strip_prefix("label.").and_then(|key| {
-            read(key).or_else(|| {
-                // The site's own number from the register, when a code named the object.
-                (key == "inventory")
-                    .then(|| entry.map(|(code, e)| format!("{} ({})", esc(&e.id), esc(code))))
-                    .flatten()
-            })
-        }),
-    };
-    value.unwrap_or_else(|| format!("<i>{}</i>", esc(&texts.not_read)))
+    match field_text(f, v, index, label, entry, texts) {
+        Some((text, note)) => format!(
+            "{}{}",
+            esc(&text),
+            note.map_or_else(String::new, |n| format!(" <i>({})</i>", esc(n)))
+        ),
+        None => format!("<i>{}</i>", esc(&texts.not_read)),
+    }
 }
 
 /// An object's label reading with the facts of the library model the localizer named, or of the
@@ -1303,6 +1330,47 @@ mod tests {
         );
         assert_ne!(seal(&run, &config).unwrap(), first);
         std::fs::remove_dir_all(run).unwrap();
+    }
+
+    #[test]
+    fn a_written_field_carries_a_note_unless_confirmed() {
+        let v = store::tests::passing(Vec::new());
+        let texts = Texts::default();
+        let field = |from: &str| -> form::Field {
+            serde_json::from_value(
+                serde_json::json!({ "id": "f", "from": from, "de": "d", "en": "e" }),
+            )
+            .unwrap()
+        };
+        let label = |status: &str| {
+            BTreeMap::from([(
+                "make".to_owned(),
+                LabelValue {
+                    value: "Acme".to_owned(),
+                    status: status.to_owned(),
+                    sources: Vec::new(),
+                    evidence: Vec::new(),
+                },
+            )])
+        };
+        let text =
+            |status: &str| field_text(&field("label.make"), &v, None, &label(status), None, &texts);
+        assert_eq!(text("confirmed"), Some(("Acme".to_owned(), None)));
+        assert_eq!(
+            text("conflict"),
+            Some(("Acme".to_owned(), Some(texts.conflict.as_str())))
+        );
+        assert_eq!(
+            field_text(
+                &field("label.model"),
+                &v,
+                None,
+                &label("confirmed"),
+                None,
+                &texts
+            ),
+            None
+        );
     }
 
     #[test]
