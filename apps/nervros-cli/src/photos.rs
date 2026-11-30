@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use nervros_core::llm::{ImageInput, Llm};
 use nervros_core::profile::Profile;
-use nervros_core::review::photos::{self, Photo};
+use nervros_core::review::photos::{self, Photo, PhotoAnswer};
 use nervros_core::review::{ReviewConfig, ReviewFiles};
 
 /// `nervros-cli review-photos`'s arguments.
@@ -31,7 +31,8 @@ pub struct Args {
 ///
 /// # Errors
 ///
-/// No spending limit, a profile without `[review]`, an unreadable list, photo or review file.
+/// No spending limit, a profile without `[review]`, an unreadable list or review file. A photo
+/// that cannot be asked about is scored as failed.
 pub async fn review_photos(profile_path: &Path, args: Args) -> Result<()> {
     if !args.max_usd.is_finite() || args.max_usd <= 0.0 {
         bail!("--max-usd is needed: every photo is a paid call; give the most the run may spend");
@@ -58,21 +59,31 @@ pub async fn review_photos(profile_path: &Path, args: Args) -> Result<()> {
         .iter()
         .filter(|p| args.only.as_ref().is_none_or(|id| &p.id == id))
         .take(args.limit.unwrap_or(usize::MAX));
+    // Checked before any call is paid for; such a photo is scored as failed and the run goes on.
+    let unaskable = photos::unaskable(&list, folder);
     for photo in chosen {
         if spent >= args.max_usd {
             println!("stopped at {spent:.3} USD, the limit");
             break;
         }
-        let path = folder.join(&photo.file);
-        let image = image::open(&path)
-            .with_context(|| format!("reading {}", path.display()))?
-            .to_rgb8();
-        let input = ImageInput::jpeg(&image).map_err(anyhow::Error::msg)?;
+        let input = if let Some(why) = unaskable.get(&photo.id) {
+            Err(why.clone())
+        } else {
+            let path = folder.join(&photo.file);
+            image::open(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))
+                .and_then(|image| ImageInput::jpeg(&image.to_rgb8()))
+        };
+        let input = match input {
+            Ok(input) => input,
+            Err(why) => {
+                println!("{} not asked: {}", photo.id, crate::printable(&why, " "));
+                answers.push(PhotoAnswer::failure(&photo.id, why));
+                continue;
+            }
+        };
         let answer = photos::ask_photo(&llm, &files, &config.noun, photo, input).await;
         spent += answer.usd;
-        if !nervros_core::review::safe_id(&photo.id) {
-            bail!("the photo id `{}` is no safe file name", photo.id);
-        }
         let log = out.join(format!("{}.json", photo.id));
         std::fs::write(&log, serde_json::to_string_pretty(&answer)?)
             .with_context(|| format!("writing {}", log.display()))?;
