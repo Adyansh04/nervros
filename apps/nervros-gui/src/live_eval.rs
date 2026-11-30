@@ -128,6 +128,9 @@ enum Step {
     /// `:scroll 600`: the dock scrolled down by that many points (up when negative), with the
     /// wheel, as to reach a button below its fold.
     Scroll(f32),
+    /// `:scroll 600 at 640 860`: scrolled the same way with the pointer at that point of the
+    /// window (points from its top left), as to read down a page beside the dock.
+    ScrollAt(f32, egui::Pos2),
 }
 
 impl Step {
@@ -199,12 +202,18 @@ impl Step {
                 .ok_or_else(|| bad("a key and seconds, 0 or more")),
             "focus" if !rest.is_empty() && rest != "0" => Ok(Self::Focus(rest.to_owned())),
             "record" => Ok(Self::Record),
-            "scroll" => rest
-                .parse::<f32>()
-                .ok()
-                .filter(|d| d.is_finite())
-                .map(Self::Scroll)
-                .ok_or_else(|| bad("points to scroll")),
+            "scroll" => {
+                let number = |w: &str| w.parse::<f32>().ok().filter(|v| v.is_finite());
+                match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    [points] => number(points).map(Self::Scroll),
+                    [points, "at", x, y] => number(points)
+                        .zip(number(x))
+                        .zip(number(y))
+                        .map(|((points, x), y)| Self::ScrollAt(points, egui::pos2(x, y))),
+                    _ => None,
+                }
+                .ok_or_else(|| bad("points to scroll, optionally then at x y in window points"))
+            }
             _ => Err(bad("no such command")),
         }
     }
@@ -538,6 +547,7 @@ impl Run<'_> {
             Step::Shot(name) => self.save(name),
             Step::Record => {}
             Step::Scroll(points) => self.scroll_dock(*points),
+            Step::ScrollAt(points, at) => self.scroll_at(*at, *points),
         }
         self.frame();
     }
@@ -672,8 +682,13 @@ impl Run<'_> {
             eprintln!("no dock to scroll");
             return;
         };
+        self.scroll_at(bar.center() + egui::vec2(0.0, 320.0), points);
+    }
+
+    /// Scrolls with the wheel, a few notches over a few frames, the pointer at `at`.
+    fn scroll_at(&mut self, at: egui::Pos2, points: f32) {
         let began = self.moment();
-        self.glide(bar.center() + egui::vec2(0.0, 320.0));
+        self.glide(at);
         for _ in 0..6 {
             self.harness.event(egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
@@ -827,6 +842,12 @@ fn a_script_reads_prompts_commands_and_settings() {
     assert_eq!(Step::parse(":record"), Ok(Step::Record));
     assert_eq!(Step::parse(":scroll 600"), Ok(Step::Scroll(600.0)));
     assert!(Step::parse(":scroll far").is_err());
+    assert_eq!(
+        Step::parse(":scroll 450 at 640 860"),
+        Ok(Step::ScrollAt(450.0, egui::pos2(640.0, 860.0)))
+    );
+    assert!(Step::parse(":scroll 450 at 640").is_err());
+    assert!(Step::parse(":scroll 450 640 860").is_err());
 }
 
 #[test]
