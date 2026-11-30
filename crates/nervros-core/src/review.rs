@@ -322,7 +322,7 @@ impl ReviewFiles {
     }
 
     /// Applies the rules again to `object`'s stored findings with its decisions as they are now,
-    /// on `today` (the review's own date when none), and rewrites its `verdict.json`, keeping the
+    /// on `today` (the current date when none), and rewrites its `verdict.json`, keeping the
     /// review's calls, cost and time.
     ///
     /// # Errors
@@ -345,10 +345,7 @@ impl ReviewFiles {
         let old: Option<store::VerdictFile> = read(&dir.path().join("verdict.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok());
-        let today = today
-            .map(str::to_owned)
-            .or_else(|| old.as_ref().map(|v| v.today.clone()))
-            .unwrap_or_else(self::today);
+        let today = today.map_or_else(self::today, str::to_owned);
         let decisions = dir.decisions()?;
         let outcome = rules::evaluate(&rules::Inputs {
             checklist: &self.checklist,
@@ -367,10 +364,7 @@ impl ReviewFiles {
             register: self.register.as_ref(),
             decisions: &decisions,
             today: &today,
-            complete: !found
-                .findings
-                .iter()
-                .any(|f| f.status == rules::Status::NoAnswer),
+            complete: rules::is_complete(&found.findings),
         });
         let verdict = store::VerdictFile {
             object: object.to_owned(),
@@ -379,7 +373,11 @@ impl ReviewFiles {
             usd: old.as_ref().map_or(0.0, |v| v.usd),
             seconds: old.as_ref().map_or(0.0, |v| v.seconds),
             today,
-            hashes: self.hashes.clone(),
+            hashes: provenance(
+                &self.hashes,
+                old.as_ref().map(|v| v.hashes.as_slice()),
+                &config.rules.display().to_string(),
+            ),
             texts: old.as_ref().map(|v| v.texts.clone()).unwrap_or_default(),
         };
         dir.verdict(&verdict)?;
@@ -410,6 +408,23 @@ impl ReviewFiles {
             decider: None,
         }
     }
+}
+
+/// The hashes a re-evaluated verdict records: the rules' own are the ones just applied, every
+/// other file's those the findings were made under.
+fn provenance(
+    now: &[(String, String)],
+    old: Option<&[(String, String)]>,
+    rules_path: &str,
+) -> Vec<(String, String)> {
+    now.iter()
+        .map(|(path, hash)| {
+            let made_under = old
+                .filter(|_| path != rules_path)
+                .and_then(|v| v.iter().find(|(p, _)| p == path));
+            made_under.unwrap_or(&(path.clone(), hash.clone())).clone()
+        })
+        .collect()
 }
 
 /// Whether an object's or a run's id is safe as a folder name: letters, digits, `_` and `-`.
@@ -491,6 +506,18 @@ fn civil_date(days: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reevaluated_verdict_keeps_the_hashes_the_findings_were_made_under() {
+        let pair = |p: &str, h: &str| (p.to_owned(), h.to_owned());
+        let now = [pair("rules.toml", "new-r"), pair("checklist.toml", "new-c")];
+        let old = [pair("rules.toml", "old-r"), pair("checklist.toml", "old-c")];
+        assert_eq!(
+            provenance(&now, Some(&old[..]), "rules.toml"),
+            [pair("rules.toml", "new-r"), pair("checklist.toml", "old-c")]
+        );
+        assert_eq!(provenance(&now, None, "rules.toml"), now);
+    }
 
     #[test]
     fn only_real_iso_dates_pass() {

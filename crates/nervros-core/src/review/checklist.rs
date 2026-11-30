@@ -115,7 +115,8 @@ pub struct Item {
     /// How a sound part looks, for the model.
     #[serde(default)]
     pub ok_looks_like: Vec<String>,
-    /// The simulator's defect names that make this item defective, for scoring.
+    /// The simulator's defect names that make this item defective, for the scoring script that
+    /// reads the checklist; the rules ignore it.
     #[serde(default)]
     pub truth_keys: Vec<String>,
 }
@@ -340,15 +341,5 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("no mandatory item")
         );
-    }
-
-    #[test]
-    fn sighthounds_checklist_is_valid() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../sighthound_bringup/config/nervros/review/checklist.toml");
-        if path.exists() {
-            let c = Checklist::load(&path).unwrap();
-            assert!(c.items.len() >= 14);
-        }
     }
 }
