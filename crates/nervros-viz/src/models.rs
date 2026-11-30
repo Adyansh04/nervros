@@ -158,6 +158,14 @@ pub(super) async fn object_models(
     let mut tick = tokio::time::interval(PERIOD);
     loop {
         tick.tick().await;
+        // Hidden, the models are cleared and drawn again when shown.
+        if !layer.shown() {
+            if !shown.is_empty() {
+                layer.clear(&rec);
+                shown.clear();
+            }
+            continue;
+        }
         let mut objects = match &review.objects {
             // A read that fails keeps what is drawn: no message is not an empty list.
             Some(t) => match robot.latest_shared(&t.topic, &t.msg_type, PERIOD).await {
