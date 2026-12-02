@@ -52,6 +52,7 @@ a Unitree G1 stack on ROS 2 Jazzy. It is in early development.
 | A step that keeps failing | Proposes a lasting fix, a note, a keep-out zone or a parameter, for you to accept or dismiss. | [Proposed fixes](docs/guide.md#proposed-fixes) |
 | "Explore the building" | Walks until the camera has seen every room, mapping as it goes. You fix mistakes by chat or in the world editor. | [Mapping a new building](docs/guide.md#mapping-a-new-building) |
 | Click, Ctrl+K, or W, A, S and D | Walks to what you click, runs commands, drives by hand, and keeps named places and notes. | [Clicking in the 3D view](docs/guide.md#clicking-in-the-3d-view) |
+| Hold Talk or Ctrl+M and speak | Sends what you said as your message, in any of 25 European languages. Recognised on the CPU, on your own machine. | [Talking to it](docs/guide.md#talking-to-it) |
 | `nervros-cli` | The same agent in a terminal: chat, a setup check against the live graph, investigations, single ROS reads, test suites against the robot, and recordings to compare models on without it. | [The command line](docs/guide.md#the-command-line) |
 
 <p align="center">
@@ -150,7 +151,8 @@ version), and these packages:
 
 ```bash
 sudo apt install ros-dev-tools clang libclang-dev mold pkg-config libssl-dev libxkbcommon-dev \
-  libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libudev-dev libwayland-dev libvulkan1
+  libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libudev-dev libwayland-dev libvulkan1 \
+  ros-jazzy-audio-common-msgs ros-jazzy-hri-msgs
 ```
 
 The local model runs in Docker with the NVIDIA container toolkit and needs about 7 GB of GPU

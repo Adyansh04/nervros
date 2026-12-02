@@ -362,6 +362,8 @@ pub struct Gui {
     bar_reserved: f32,
     /// Driving by hand, when the profile names the executor's teleop.
     drive: Option<crate::robot::Drive>,
+    /// Push-to-talk, when the profile names a speech node.
+    talk: Option<crate::talk::Talk>,
     /// The mission ledger's lists, for the Mission tab.
     records: crate::history::History,
     /// Images waiting to go with the next message.
@@ -458,6 +460,8 @@ impl Gui {
         });
         let drive =
             crate::robot::Drive::new(&agent.profile, Arc::clone(&agent.robot), runtime.clone());
+        let talk =
+            crate::talk::Talk::new(&agent.profile, Arc::clone(&agent.robot), runtime.clone());
         let mut review = crate::review::ReviewView::new(&agent.profile);
         if let Some(review) = &mut review {
             review.watch_found(Arc::clone(&agent.robot), &runtime);
@@ -519,6 +523,7 @@ impl Gui {
             viewing: None,
             bar_reserved: 0.0,
             drive,
+            talk,
             records: crate::history::History::default(),
             attachments: crate::attach::Attachments::new(Arc::clone(&agent_snapshots)),
             fixes: agent_tab::Fixes::default(),

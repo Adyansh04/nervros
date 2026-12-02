@@ -526,6 +526,31 @@ The pad lights the key you hold, and **Slow** halves the speed. The executor ref
 mission runs, and it stops the base when the keys stop, so a closed window stops the robot too.
 Driving needs the robot armed.
 
+## Talking to it
+
+Hold **Talk** under the message box, or Ctrl+M, and say what you would type; let go and the words
+are sent as your message. The button reads **Listening** while you hold it and **Hearing** while
+the speech node works out the words, about a tenth of a second for a sentence. It understands 25
+European languages, English and German among them. A misheard word does no harm on its own: a task
+still waits for your approval, and "stop" stops the robot without a model.
+
+The robot profile needs a [`[voice]`](profile.md#voice) section, and two nodes run beside NervROS:
+a microphone and [`nervros-speech`](../apps/nervros-speech/README.md). For a laptop microphone:
+
+```bash
+sudo apt install ros-jazzy-audio-capture
+./scripts/speech-models.sh
+```
+
+```bash
+ros2 run audio_capture audio_capture_node --ros-args -p format:=wave \
+  -r audio_stamped:=/audio/raw -r audio_info:=/audio/info
+```
+
+```bash
+cargo run -p nervros-speech
+```
+
 ## Keeping an eye on it
 
 https://github.com/user-attachments/assets/2b8bb9b1-f078-4a30-ba10-ecba951239c8
@@ -1141,3 +1166,4 @@ $ nervros-cli --profile scenarios/bench/nervros.toml eval scenarios/bench/suite.
 | Ctrl+K | Opens the command palette |
 | Ctrl+1 to Ctrl+0 | Opens the dock's tabs, in the bar's order |
 | W S, A D, Q E | Drives by hand: walk, turn, step sideways (Robot tab, Drive on) |
+| Ctrl+M, held | Talks: the speech node listens until you let go ([`[voice]`](profile.md#voice)) |

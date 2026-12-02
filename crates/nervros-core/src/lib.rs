@@ -21,6 +21,7 @@ pub mod review;
 pub mod search;
 pub mod telemetry;
 pub mod tools;
+pub mod voice;
 pub mod whoami;
 
 pub(crate) use agent::{argcheck, context};

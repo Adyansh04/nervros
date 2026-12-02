@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::{COMPOSER, Gui, Picked};
 use crate::chat::Action;
+use crate::talk::Phase;
 use crate::theme;
 
 impl Gui {
@@ -203,24 +204,9 @@ impl Gui {
         (sees, working, enter): (bool, bool, bool),
         actions: &mut Vec<Action>,
     ) {
+        // The buttons first, from the right, so a narrow column cuts the keys short, not them;
+        // in one row, which the layouts centre in.
         ui.horizontal(|ui| {
-            if sees
-                && ui
-                    .small_icon_button(&icons::ADD, "Paste an image")
-                    .on_hover_text(
-                        "Paste an image from the clipboard for the agent to look at; or drop \
-                         one on the window",
-                    )
-                    .clicked()
-            {
-                self.attachments.paste(ui.ctx());
-            }
-            let keys = if working {
-                "Esc stops the reply"
-            } else {
-                "Enter sends · Shift+Enter adds a line"
-            };
-            ui.label(RichText::new(keys).small().color(theme::FAINT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let has_text = !self.input.trim().is_empty();
                 if working && !has_text {
@@ -239,8 +225,56 @@ impl Gui {
                         ));
                     }
                 }
+                self.talk_button(ui, actions);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if sees
+                        && ui
+                            .small_icon_button(&icons::ADD, "Paste an image")
+                            .on_hover_text(
+                                "Paste an image from the clipboard for the agent to look at; or \
+                                 drop one on the window",
+                            )
+                            .clicked()
+                    {
+                        self.attachments.paste(ui.ctx());
+                    }
+                    let keys = match (working, self.talk.is_some()) {
+                        (true, _) => "Esc stops the reply",
+                        (false, true) => "Enter sends · Shift+Enter adds a line · Ctrl+M talks",
+                        (false, false) => "Enter sends · Shift+Enter adds a line",
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(keys).small().color(theme::FAINT))
+                            .truncate(),
+                    );
+                });
             });
         });
+    }
+
+    /// Hold to talk, by the button or Ctrl+M, when the profile names a speech node: what it heard
+    /// is sent as a typed message is.
+    fn talk_button(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(talk) = &mut self.talk else {
+            return;
+        };
+        let button = match talk.phase() {
+            Phase::Idle => ReButton::new("Talk").small().secondary(),
+            Phase::Listening => ReButton::new("Listening").small().blue(),
+            Phase::Hearing => ReButton::new("Hearing").small().secondary(),
+        };
+        let button = ui
+            .add(button)
+            .on_hover_text("Hold to speak to the robot and release to send; or hold Ctrl+M");
+        let held = button.is_pointer_button_down_on() || crate::talk::key_held(ui.ctx());
+        match talk.follow(ui.ctx(), held) {
+            Some(Ok(words)) => actions.push(Action::Say(words)),
+            Some(Err(why)) => self
+                .chat
+                .items
+                .push(crate::chat::Item::Notice(format!("Voice: {why}"))),
+            None => {}
+        }
     }
 }
 

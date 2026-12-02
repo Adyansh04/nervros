@@ -767,6 +767,24 @@ markers = "/nervros/alerts"              # optional: the pins, a latched MarkerA
   `markers` topic as a `[[viz.layer]]` to see them.
 - An alert decides nothing: it neither stops the robot nor changes a verdict.
 
+### `[voice]`
+
+The speech node the window's **Talk** button switches: hold it, or Ctrl+M, and speak; on release
+the words are sent as a typed message is. NervROS reaches the node through these two names only,
+so any speech node with the pair fits; [`nervros-speech`](../apps/nervros-speech/README.md) is one.
+
+```toml
+[voice]
+listen_service = "/speech/listen"          # std_srvs/srv/SetBool: true listens, false ends it
+transcript_topic = "/speech/transcript"    # hri_msgs/msg/LiveSpeech: the words, in `final`
+```
+
+- Both have these defaults, so `[voice]` alone shows the button.
+- Switched off, the node answers `success: false` with the reason when it heard nothing;
+  otherwise its words must follow on the topic within 15 s.
+- Spoken words go the way typed ones do: "stop" stops the robot without a model, and a task still
+  waits for approval.
+
 ### `[models]`
 
 `file`: the [models file](models.md).
