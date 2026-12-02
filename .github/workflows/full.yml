@@ -43,6 +43,7 @@ jobs:
           sudo dpkg -i /tmp/ros2-apt-source.deb
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ros-jazzy-ros-base ros-dev-tools \
+            ros-jazzy-audio-common-msgs ros-jazzy-hri-msgs \
             clang libclang-dev mold pkg-config libssl-dev \
             libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libudev-dev libwayland-dev mesa-vulkan-drivers libvulkan1

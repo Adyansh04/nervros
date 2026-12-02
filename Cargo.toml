@@ -6,8 +6,10 @@ members = [
     "crates/nervros-core",
     "crates/nervros-viz",
     "crates/nervros-replay",
+    "crates/nervros-voice",
     "apps/nervros-cli",
     "apps/nervros-gui",
+    "apps/nervros-speech",
 ]
 default-members = [
     "crates/rosidl-schema",
@@ -88,6 +90,8 @@ rusqlite = { version = "=0.40.2", features = ["bundled"] }
 roxmltree = "=0.20.0"
 schemars = "=1.2.2"
 sha2 = "=0.10.9"
+# Speech to text (Parakeet through ONNX Runtime) and Silero voice activity detection.
+sherpa-onnx = "=2.0.3"
 secrecy = "=0.10.3"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"

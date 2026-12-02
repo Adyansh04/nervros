@@ -62,6 +62,8 @@ pub struct Profile {
     pub world: Option<WorldConfig>,
     /// What the viewer draws beyond the world model.
     pub viz: Option<VizConfig>,
+    /// The speech node the window's talk button switches, when the robot has one.
+    pub voice: Option<crate::voice::VoiceConfig>,
     /// Generic ROS tools: the graph, topics, parameters and logs, and where listed, calls and
     /// publishing.
     pub ros_tools: Option<crate::ros_tools::RosToolsConfig>,

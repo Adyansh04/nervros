@@ -117,8 +117,9 @@ enum Step {
     Missions(f64),
     /// `:settle`: wait until the session is quiet, as after a prompt.
     Settle,
-    /// `:hold W 2`: a key held down for seconds, as when driving by hand.
-    Hold(Key, Duration),
+    /// `:hold W 2`: a key held down for seconds, as when driving by hand; `:hold ctrl+m 3` with
+    /// its modifiers held as long.
+    Hold(Modifiers, Key, Duration),
     /// `:focus Name`: the text field of that name gets the keyboard; `:focus 2`, the second.
     Focus(String),
     /// `:limit 40`: minutes a prompt may take to settle, for a long mission such as exploring.
@@ -131,6 +132,10 @@ enum Step {
     /// `:scroll 600 at 640 860`: scrolled the same way with the pointer at that point of the
     /// window (points from its top left), as to read down a page beside the dock.
     ScrollAt(f32, egui::Pos2),
+    /// `:talk clip.wav`: Ctrl+M held while the clip (16-bit PCM) plays on `/audio/raw`, as an
+    /// operator speaking it to the speech node; the run then waits until the session is quiet.
+    /// `:talk clip.wav name` also saves the window halfway through as `name.png`.
+    Talk(PathBuf, Option<String>),
 }
 
 impl Step {
@@ -196,11 +201,18 @@ impl Step {
                 .split_once(' ')
                 .and_then(|(k, secs)| {
                     let secs = secs.trim().parse::<f64>().ok()?;
-                    Some((key(k)?.1, Duration::try_from_secs_f64(secs).ok()?))
+                    let (modifiers, k) = key(k)?;
+                    Some((modifiers, k, Duration::try_from_secs_f64(secs).ok()?))
                 })
-                .map(|(k, held)| Self::Hold(k, held))
+                .map(|(modifiers, k, held)| Self::Hold(modifiers, k, held))
                 .ok_or_else(|| bad("a key and seconds, 0 or more")),
             "focus" if !rest.is_empty() && rest != "0" => Ok(Self::Focus(rest.to_owned())),
+            "talk" if !rest.is_empty() => {
+                let (clip, shot) = rest
+                    .split_once(' ')
+                    .map_or((rest, None), |(c, s)| (c, Some(s.trim().to_owned())));
+                Ok(Self::Talk(PathBuf::from(clip), shot))
+            }
             "record" => Ok(Self::Record),
             "scroll" => {
                 let number = |w: &str| w.parse::<f32>().ok().filter(|v| v.is_finite());
@@ -248,6 +260,32 @@ fn key(text: &str) -> Option<(Modifiers, Key)> {
     }
     let key = Key::from_name(name).or_else(|| Key::from_name(&name.to_ascii_uppercase()))?;
     Some((modifiers, key))
+}
+
+/// A RIFF WAV of 16-bit PCM: its channels, rate and samples.
+fn wav(bytes: &[u8]) -> Option<(u8, u32, Vec<u8>)> {
+    if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
+        return None;
+    }
+    let (mut at, mut layout) = (12, None);
+    while let Some(head) = bytes.get(at..at + 8) {
+        let size = usize::try_from(u32::from_le_bytes(head[4..8].try_into().ok()?)).ok()?;
+        let body = bytes.get(at + 8..at + 8 + size)?;
+        match &head[..4] {
+            b"fmt " => {
+                let channels =
+                    u8::try_from(u16::from_le_bytes(body.get(2..4)?.try_into().ok()?)).ok()?;
+                let rate = u32::from_le_bytes(body.get(4..8)?.try_into().ok()?);
+                let bits = u16::from_le_bytes(body.get(14..16)?.try_into().ok()?);
+                layout = (bits == 16).then_some((channels, rate));
+            }
+            b"data" => return layout.map(|(c, r)| (c, r, body.to_vec())),
+            _ => {}
+        }
+        // Chunks are padded to an even size.
+        at += 8 + size + size % 2;
+    }
+    None
 }
 
 fn pick(text: &str) -> Option<Picked> {
@@ -439,6 +477,82 @@ impl Run<'_> {
         }
     }
 
+    /// A key pressed or let go, its modifiers down for as long as it is: kittest's own
+    /// `key_down_modifiers` lets go of them at once.
+    fn hold(&mut self, modifiers: Modifiers, key: Key, down: bool) {
+        if down {
+            self.harness.event(egui::Event::ModifiersChanged(modifiers));
+            self.harness.key_down(key);
+        } else {
+            self.harness.key_up(key);
+            self.harness
+                .event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        }
+    }
+
+    /// Plays a WAV clip on the speech node's microphone topics, in real time, while the talk key
+    /// is held: its layout first, latched, as a microphone's is from its start. `shot` names a
+    /// PNG of the window halfway through.
+    fn talk(&mut self, clip: &Path, shot: Option<&str>) {
+        let Some((channels, rate, pcm)) = std::fs::read(clip).ok().as_deref().and_then(wav) else {
+            eprintln!("{}: not a 16-bit PCM WAV", clip.display());
+            return;
+        };
+        let robot = Arc::clone(&self.harness.state().agent.robot);
+        let info = tokio::spawn({
+            let robot = Arc::clone(&robot);
+            async move {
+                let info = robot
+                    .latched_publisher("/audio/info", "audio_common_msgs/msg/AudioInfo")
+                    .await?;
+                info.send(serde_json::json!({
+                    "channels": channels, "sample_rate": rate,
+                    "sample_format": "S16LE", "coding_format": "wave"
+                }));
+                // Kept until the speech node has had it: a publisher gone at once may not be.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok::<_, nervros_ros::RosError>(info)
+            }
+        });
+        while !info.is_finished() {
+            self.frame();
+        }
+        let talk = (Modifiers::COMMAND | Modifiers::CTRL, Key::M);
+        self.hold(talk.0, talk.1, true);
+        let chunk = usize::from(channels) * 2 * usize::try_from(rate / 50).unwrap_or(320);
+        let halfway = Instant::now()
+            + Duration::from_millis(300)
+            + Duration::from_millis(10 * u64::try_from(pcm.len() / chunk.max(2)).unwrap_or(0));
+        let mut shot = shot;
+        let playing = tokio::spawn(async move {
+            let audio = robot
+                .publisher("/audio/raw", "audio_common_msgs/msg/AudioDataStamped")
+                .await?;
+            // A moment of silence first, as before a word.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for part in pcm.chunks(chunk.max(2)) {
+                audio.send(serde_json::json!({"audio": {"data": part}}));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok::<_, nervros_ros::RosError>(())
+        });
+        while !playing.is_finished() {
+            self.frame();
+            if Instant::now() >= halfway
+                && let Some(name) = shot.take()
+            {
+                self.save(name);
+            }
+        }
+        self.hold(talk.0, talk.1, false);
+        // Finished: this returns at once.
+        if let Ok(Err(e)) = tokio::runtime::Handle::current().block_on(playing) {
+            eprintln!("the clip did not play: {e}");
+        }
+        drop(info);
+    }
+
     /// The window as a PNG, without the pointer, as a screenshot leaves the cursor out. The steps
     /// that hide and bring back the pointer are not recorded, so the clip does not flicker.
     fn save(&mut self, name: &str) {
@@ -527,10 +641,14 @@ impl Run<'_> {
             Step::Missions(speed) => self.mission_speed = Some(*speed),
             Step::Settle => self.settle(),
             Step::Limit(limit) => self.limit = *limit,
-            Step::Hold(key, for_) => {
-                self.harness.key_down(*key);
+            Step::Hold(modifiers, key, for_) => {
+                self.hold(*modifiers, *key, true);
                 self.wait(*for_);
-                self.harness.key_up(*key);
+                self.hold(*modifiers, *key, false);
+            }
+            Step::Talk(clip, shot) => {
+                self.talk(clip, shot.as_deref());
+                self.settle();
             }
             Step::Focus(which) => {
                 let role = egui::accesskit::Role::TextInput;
@@ -804,6 +922,29 @@ fn script() -> Vec<Step> {
 }
 
 #[test]
+fn a_wav_gives_its_layout_and_samples() {
+    let mut w = b"RIFF\0\0\0\0WAVE".to_vec();
+    w.extend(b"LIST");
+    w.extend(3u32.to_le_bytes());
+    w.extend([0; 4]); // three bytes, padded to four
+    w.extend(b"fmt ");
+    w.extend(16u32.to_le_bytes());
+    for half in [1u16, 2] {
+        w.extend(half.to_le_bytes()); // PCM, two channels
+    }
+    w.extend(22_050u32.to_le_bytes());
+    w.extend(88_200u32.to_le_bytes());
+    for half in [4u16, 16] {
+        w.extend(half.to_le_bytes()); // block, bits
+    }
+    w.extend(b"data");
+    w.extend(4u32.to_le_bytes());
+    w.extend([1, 2, 3, 4]);
+    assert_eq!(wav(&w), Some((2, 22_050, vec![1, 2, 3, 4])));
+    assert_eq!(wav(b"RIFF"), None);
+}
+
+#[test]
 fn a_script_reads_prompts_commands_and_settings() {
     assert_eq!(
         Step::parse("Go to the bedroom."),
@@ -826,7 +967,30 @@ fn a_script_reads_prompts_commands_and_settings() {
     assert!(Step::Speed(4.0).is_setting() && !Step::Wait(Duration::ZERO).is_setting());
     assert_eq!(
         Step::parse(":hold w 1.5"),
-        Ok(Step::Hold(Key::W, Duration::from_millis(1500)))
+        Ok(Step::Hold(
+            Modifiers::NONE,
+            Key::W,
+            Duration::from_millis(1500)
+        ))
+    );
+    assert_eq!(
+        Step::parse(":hold ctrl+m 3"),
+        Ok(Step::Hold(
+            Modifiers::COMMAND | Modifiers::CTRL,
+            Key::M,
+            Duration::from_secs(3)
+        ))
+    );
+    assert_eq!(
+        Step::parse(":talk /x/de.wav"),
+        Ok(Step::Talk(PathBuf::from("/x/de.wav"), None))
+    );
+    assert_eq!(
+        Step::parse(":talk /x/de.wav listening"),
+        Ok(Step::Talk(
+            PathBuf::from("/x/de.wav"),
+            Some("listening".into())
+        ))
     );
     assert_eq!(Step::parse(":focus 2"), Ok(Step::Focus("2".into())));
     assert_eq!(

@@ -12,6 +12,7 @@ mod programs;
 mod review;
 mod robot;
 mod sessions;
+mod talk;
 mod taught;
 #[cfg(test)]
 mod testkit;
