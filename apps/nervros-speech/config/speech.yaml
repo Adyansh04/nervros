@@ -1,0 +1,11 @@
+# nervros-speech's parameters, the values it takes when none is given:
+#   nervros-speech --ros-args --params-file apps/nervros-speech/config/speech.yaml
+speech:
+  ros__parameters:
+    # Parakeet-TDT-0.6B-v3 (int8) and Silero VAD, as scripts/speech-models.sh downloads them.
+    model_dir: ~/.cache/nervros/speech/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8
+    vad_model: ~/.cache/nervros/speech/silero_vad.onnx
+    # CPU threads for the recognizer: a 5 s utterance takes about 0.1 s on four.
+    threads: 4
+    # Speech probability above which Silero counts a window as speech; raise it in a loud room.
+    vad_threshold: 0.5

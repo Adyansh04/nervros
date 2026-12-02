@@ -1,0 +1,22 @@
+[package]
+name = "nervros-speech"
+description = "Push-to-talk speech to text as a ROS 2 node: any microphone's audio in, what was said out."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+futures.workspace = true
+nervros-voice = { path = "../../crates/nervros-voice" }
+r2r.workspace = true
+
+[dev-dependencies]
+sherpa-onnx.workspace = true
+tokio.workspace = true
