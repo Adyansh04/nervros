@@ -49,7 +49,7 @@
 //!
 //! let registry = Registry::load(
 //!     &[
-//!         SearchPath::Prefix("/opt/ros/jazzy".into()),
+//!         SearchPath::Prefix("/opt/ros/lyrical".into()),
 //!         SearchPath::Source("workspace/src/g1_msgs".into()),
 //!     ],
 //!     &[("/root/workspace".into(), "/home/me/grove-g1/workspace".into())],

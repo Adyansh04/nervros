@@ -538,7 +538,7 @@ The robot profile needs a [`[voice]`](profile.md#voice) section, and two nodes r
 a microphone and [`nervros-speech`](../apps/nervros-speech/README.md). For a laptop microphone:
 
 ```bash
-sudo apt install ros-jazzy-audio-capture
+sudo apt install ros-lyrical-audio-capture
 ./scripts/speech-models.sh
 ```
 

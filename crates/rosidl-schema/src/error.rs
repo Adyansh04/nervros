@@ -68,6 +68,9 @@ pub enum ParseErrorKind {
         /// How many the file has.
         found: usize,
     },
+    /// A second `@optional` before the element the first one applies to.
+    #[error("`@optional` is already declared for the next element")]
+    RepeatedOptional,
 }
 
 /// Everything that can go wrong in this crate.

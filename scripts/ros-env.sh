@@ -6,7 +6,7 @@
 # packages NervROS and the robot need, and, with NERVROS_UDP_ONLY=1, turns off Fast DDS shared
 # memory, which fails silently when the ROS graph runs as another user (a root container).
 
-_nervros_setup="${ROS_SETUP:-/opt/ros/${ROS_DISTRO:-jazzy}/setup.bash}"
+_nervros_setup="${ROS_SETUP:-/opt/ros/${ROS_DISTRO:-lyrical}/setup.bash}"
 _nervros_overlay="${NERVROS_OVERLAY:-${HOME}/.cache/nervros/overlay}"
 # Sourced, so a missing ROS returns rather than goes on to build against nothing.
 if [[ ! -f "${_nervros_setup}" ]]; then

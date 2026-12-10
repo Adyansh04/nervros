@@ -21,5 +21,7 @@ g1_msgs, canopy_msgs
     BSD-3-Clause, the author's own interfaces, from the grove-g1 repository
     (https://github.com/Adyansh04/grove-g1) and its canopy submodule
     (https://github.com/Adyansh04/canopy).
+optional_msgs
+    Written for these tests, to cover `@optional`, which the copied packages do not use.
 
 The reference results in ../golden/ are made from these files by ../../tools/dump_golden.py.

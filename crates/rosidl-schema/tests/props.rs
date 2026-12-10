@@ -134,8 +134,6 @@ proptest! {
     }
 }
 
-// ----- a generator of valid messages, written as file text -----
-
 /// Words for comments: no `#`, brackets or commas, which have meaning to the parser.
 fn words() -> impl Strategy<Value = String> {
     "[A-Za-z0-9.;:()/'-]{1,8}( [A-Za-z0-9.;:()/'-]{1,8}){0,3}"
@@ -384,14 +382,14 @@ fn noisy_message() -> impl Strategy<Value = String> {
 /// the same files and read them the same way. The samples repeat from run to run; set
 /// `FUZZ_CASES` for more of them and `FUZZ_SEED` for other ones.
 #[test]
-#[ignore = "needs a ROS 2 install (ROS_PREFIX, default /opt/ros/jazzy) and python3"]
+#[ignore = "needs a ROS 2 install (ROS_PREFIX, default /opt/ros/lyrical) and python3"]
 fn random_files_are_read_like_the_reference_parser() {
     let cases: usize = std::env::var("FUZZ_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3000);
     let prefix =
-        PathBuf::from(std::env::var_os("ROS_PREFIX").unwrap_or_else(|| "/opt/ros/jazzy".into()));
+        PathBuf::from(std::env::var_os("ROS_PREFIX").unwrap_or_else(|| "/opt/ros/lyrical".into()));
     let root = std::env::temp_dir().join(format!("rosidl-schema-fuzz-{}", std::process::id()));
     let package = root.join("fuzzpkg");
     for kind in ["msg", "srv", "action"] {

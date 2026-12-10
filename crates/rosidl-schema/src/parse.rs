@@ -1,7 +1,8 @@
 //! The `.msg`, `.srv` and `.action` parser.
 //!
-//! A port of `rosidl_adapter/parser.py` from ROS 2 Jazzy that keeps what that parser keeps only
-//! as annotations: comments and units. Where this file says "Python", it means that parser.
+//! A port of `rosidl_adapter/parser.py` from ROS 2 Lyrical that keeps what that parser keeps only
+//! as annotations: comments, units and `@optional`. Where this file says "Python", it means that
+//! parser.
 
 use std::collections::HashSet;
 
@@ -12,6 +13,9 @@ use crate::{
     },
     value,
 };
+
+/// Marks the next field as one a message may leave unset; Python strips it as a bare prefix.
+const OPTIONAL: &str = "@optional";
 
 /// Python's `str.isspace`: Unicode white space plus the ASCII information separators.
 pub(crate) fn is_space(c: char) -> bool {
@@ -228,6 +232,7 @@ fn parse_lines(cx: &Context, lines: &[&str], first_line: usize) -> Result<Messag
     let mut constants: Vec<Element<Constant>> = Vec::new();
     let mut last: Option<Last> = None;
     let mut pending: Vec<String> = Vec::new();
+    let mut optional = false;
 
     for (i, raw) in lines.iter().enumerate().skip(body_start) {
         let line_no = first_line + i + 1;
@@ -257,6 +262,17 @@ fn parse_lines(cx: &Context, lines: &[&str], first_line: usize) -> Result<Messag
             }
         }
 
+        if let Some(after) = line.strip_prefix(OPTIONAL) {
+            if optional {
+                return Err(cx.error(line_no, ParseErrorKind::RepeatedOptional));
+            }
+            optional = true;
+            line = trim_start(after);
+            if line.is_empty() {
+                continue;
+            }
+        }
+
         let (type_string, rest) = line.split_once(' ').unwrap_or((line, ""));
         let rest = trim_start(rest);
         if rest.is_empty() {
@@ -265,6 +281,8 @@ fn parse_lines(cx: &Context, lines: &[&str], first_line: usize) -> Result<Messag
         if let Some((name, value)) = rest.split_once('=') {
             let constant =
                 parse_constant(cx, line_no, type_string, trim_end(name), trim_start(value))?;
+            // Python accepts `@optional` before a constant too, where it means nothing.
+            optional = false;
             constants.push(Element {
                 item: constant,
                 comments: std::mem::take(&mut pending),
@@ -273,7 +291,8 @@ fn parse_lines(cx: &Context, lines: &[&str], first_line: usize) -> Result<Messag
             last = Some(Last::Constant);
         } else {
             let (name, default) = rest.split_once(' ').unwrap_or((rest, ""));
-            let field = parse_field(cx, line_no, type_string, name, trim_start(default))?;
+            let mut field = parse_field(cx, line_no, type_string, name, trim_start(default))?;
+            field.optional = std::mem::take(&mut optional);
             fields.push(Element {
                 item: field,
                 comments: std::mem::take(&mut pending),
@@ -382,6 +401,7 @@ fn parse_field(
         default,
         doc: None,
         unit: None,
+        optional: false,
     })
 }
 

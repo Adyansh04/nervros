@@ -44,7 +44,7 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 2
 # A dependency's debug-only self-check must not stop the app: Rerun's video cache check
-# (re_log::debug_panic!) ended a 25-minute GUI session.
+# (re_log::debug_panic!) panics in debug builds.
 debug-assertions = false
 
 [profile.release]
@@ -104,7 +104,8 @@ tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 # A world model's name made the executor's plain words: accents taken off, as in café to cafe.
 unicode-normalization = "=0.1.25"
 
-# r2r 0.9.7 with the graph queries it lacks (nodes, services, subscribers, a node's entities):
-# the fork at https://github.com/Adyansh04/r2r, branch nervros.
+# r2r 0.9.7 with the graph queries it lacks (nodes, services, subscribers, a node's entities), and
+# its message types' cfg flags kept when its build script reuses cached bindings: the fork at
+# https://github.com/Adyansh04/r2r, branch lyrical.
 [patch.crates-io]
-r2r = { git = "https://github.com/Adyansh04/r2r", branch = "nervros" }
+r2r = { git = "https://github.com/Adyansh04/r2r", branch = "lyrical" }

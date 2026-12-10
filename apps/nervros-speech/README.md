@@ -25,7 +25,7 @@ The first build downloads sherpa-onnx's prebuilt static library from its GitHub 
 
 Any node that publishes the microphone as below is a source. `audio_capture` from
 [audio_common](https://github.com/ros-drivers/audio_common) covers a laptop microphone, a headset
-and a USB microphone array (`sudo apt install ros-jazzy-audio-capture`):
+and a USB microphone array (`sudo apt install ros-lyrical-audio-capture`):
 
 ```bash
 ros2 run audio_capture audio_capture_node --ros-args -p format:=wave \

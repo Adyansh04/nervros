@@ -1,0 +1,5 @@
+{
+"optional_msgs":{
+"msg/Reading":{"kind":"msg","message":{"comment":["A reading whose fields a sensor may leave unset: `@optional` on its own line or before the type."],"fields":[{"name":"temperature","type":{"pkg":null,"name":"float64","bound":null,"array":false,"size":null,"upper":false},"comment":["Air temperature."],"unit":"degC","optional":true},{"name":"humidity","type":{"pkg":null,"name":"uint8","bound":null,"array":false,"size":null,"upper":false},"default":50,"comment":[],"unit":null,"optional":true},{"name":"id","type":{"pkg":null,"name":"int32","bound":null,"array":false,"size":null,"upper":false},"comment":[],"unit":null},{"name":"label","type":{"pkg":null,"name":"string","bound":null,"array":false,"size":null,"upper":false},"comment":["A comment between the annotation and its field."],"unit":null,"optional":true}],"constants":[{"name":"LIMIT","type":"int32","value":5,"comment":[],"unit":null,"optional":true}]}}
+}
+}

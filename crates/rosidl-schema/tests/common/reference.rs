@@ -146,6 +146,15 @@ fn compare_field(d: &mut Diffs, at: &str, ours: &Field, reference: &Value) {
         &ours.unit.as_deref(),
         &reference["unit"].as_str(),
     );
+    d.check(
+        at,
+        "optional",
+        &ours.optional,
+        &reference
+            .get("optional")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    );
 }
 
 fn compare_constant(d: &mut Diffs, at: &str, ours: &Constant, reference: &Value) {

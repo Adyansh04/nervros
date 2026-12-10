@@ -1,4 +1,4 @@
-# The whole workspace in ROS 2 Jazzy: the r2r node, the Rerun viewer and the app, with clippy and
+# The whole workspace in ROS 2 Lyrical: the r2r node, the Rerun viewer and the app, with clippy and
 # every test; the GUI snapshots render with the lavapipe software renderer. A cold build takes over
 # an hour on a hosted runner, and caches saved on a pull request are not shared with the next one,
 # so it runs by hand (Actions > full > Run workflow) rather than on every change: the same checks
@@ -22,7 +22,7 @@ env:
 
 jobs:
   ros:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 240
     steps:
       - name: Free disk space
@@ -31,7 +31,7 @@ jobs:
             /usr/local/share/boost /usr/local/.ghcup
           df -h /
       - uses: actions/checkout@v5
-      - name: ROS 2 Jazzy and system packages
+      - name: ROS 2 Lyrical and system packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -42,8 +42,8 @@ jobs:
             "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${version}/ros2-apt-source_${version}.${codename}_all.deb"
           sudo dpkg -i /tmp/ros2-apt-source.deb
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ros-jazzy-ros-base ros-dev-tools \
-            ros-jazzy-audio-common-msgs ros-jazzy-hri-msgs \
+          sudo apt-get install -y --no-install-recommends ros-lyrical-ros-base ros-dev-tools \
+            ros-lyrical-audio-common-msgs ros-lyrical-hri-msgs \
             clang libclang-dev mold pkg-config libssl-dev \
             libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libudev-dev libwayland-dev mesa-vulkan-drivers libvulkan1

@@ -18,7 +18,7 @@ const MAX_LINK_HOPS: usize = 40;
 /// A place to look for interface files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchPath {
-    /// An install prefix such as `/opt/ros/jazzy`, or one `install/<package>` folder of a colcon
+    /// An install prefix such as `/opt/ros/lyrical`, or one `install/<package>` folder of a colcon
     /// workspace. Reads `<prefix>/share/<package>/{msg,srv,action}/*`.
     Prefix(PathBuf),
     /// A package's source folder. Its `package.xml` names the package, and its `msg`, `srv` and

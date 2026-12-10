@@ -270,6 +270,8 @@ pub struct Field {
     pub doc: Option<String>,
     /// The `[unit]` found in the comment and removed from it.
     pub unit: Option<String>,
+    /// Whether the field is marked `@optional`: a message may leave it unset.
+    pub optional: bool,
 }
 
 impl Field {
@@ -357,6 +359,9 @@ impl fmt::Display for Message {
         }
         for field in &self.fields {
             write_comment(f, field.doc.as_deref(), field.unit.as_deref())?;
+            if field.optional {
+                f.write_str("@optional ")?;
+            }
             write!(f, "{}{} {}", field.ty, field.array, field.name)?;
             if let Some(default) = &field.default {
                 write!(f, " {default}")?;
