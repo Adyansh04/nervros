@@ -23,8 +23,8 @@ readonly REVISION="${LLM_REVISION:-3885219b6810b007914f3a7950a8d1b469d598a5}"
 readonly MODEL="${LLM_MODEL:-Qwen3.5-9B-Q4_K_M.gguf}"
 readonly MMPROJ=mmproj-F16.gguf
 readonly ALIAS="${LLM_ALIAS:-qwen3.5-9b}"
-# 32k with an 8-bit KV cache fits the VRAM 16k took at 16 bits; the tools and persona alone are
-# about 12k, so at 16k the conversation was summarised nearly every turn.
+# 32k with an 8-bit KV cache fits the VRAM 16k takes at 16 bits; the tools and persona alone are
+# about 12k, so at 16k the conversation would be summarised nearly every turn.
 readonly CTX="${LLM_CTX:-32768}"
 readonly KV="${LLM_KV:-q8_0}"
 

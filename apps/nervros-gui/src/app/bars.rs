@@ -15,8 +15,8 @@ use crate::theme;
 
 impl Gui {
     pub(super) fn top_bar(&mut self, ui: &mut egui::Ui) {
-        // With the viewer drawing the window's decorations, its hidden top bar took the window
-        // buttons and the drag handle with it; ours has them instead.
+        // With the viewer drawing the window's decorations, its top bar is hidden and its window
+        // buttons and drag handle with it; ours has them instead.
         let window_chrome = self.viewer.app_options().custom_window_decorations;
         if window_chrome {
             let bar = ui.interact(ui.max_rect(), ui.id().with("drag"), egui::Sense::click());
@@ -31,7 +31,8 @@ impl Gui {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(RichText::new("NervROS").strong().size(17.0));
             // The robot's name gives way, cut short with the whole of it on hover: squeezed
-            // instead, a chip ran under the controls and "Armed" broke into a column of letters.
+            // instead, a chip would run under the controls and "Armed" break into a column of
+            // letters.
             let room = (ui.available_width() - self.bar_reserved).max(0.0);
             ui.allocate_ui(egui::vec2(room, ui.available_height()), |ui| {
                 let name = RichText::new(&self.agent.profile.robot.name).color(theme::DIM);

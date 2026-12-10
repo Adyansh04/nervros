@@ -588,7 +588,7 @@ impl Tool for ReviewTool {
         let run = args.get("run").and_then(Value::as_str);
         let reviewed = match self.shared.run_dir(run) {
             // Its own task, so a turn stopped at its time limit does not stop the review half
-            // way: that left the object with no verdict, the last one cleared at the start.
+            // way: that would leave the object with no verdict, the last one cleared at the start.
             Ok(dir) => {
                 let (shared, object) = (Arc::clone(&self.shared), object.to_owned());
                 detached(async move { shared.review(&dir, &object, None).await })

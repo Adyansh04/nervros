@@ -348,7 +348,7 @@ fn panes(
             }),
         );
     // A plot shows its last two minutes up to now: the viewer's own window is centred on the time
-    // cursor, so half of it stayed empty and a walk's start scrolled away.
+    // cursor, so half of it would stay empty and a walk's start scroll away.
     let last_two_minutes =
         TimeAxis::new().with_view_range(rerun::blueprint::components::TimeRange(TimeRange {
             start: TimeRangeBoundary::CursorRelative(TimeInt(-PLOT_WINDOW_NS)),

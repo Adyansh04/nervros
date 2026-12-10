@@ -87,7 +87,7 @@ impl Gui {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 // What is selected and its clear button on one line: wrapped in with the actions,
-                // the button ended up alone on a second.
+                // the button would end up alone on a second.
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Selected").small().color(theme::FAINT));
                     ui.label(RichText::new(what).strong());

@@ -112,7 +112,7 @@ impl Condition {
             }
             "text" => match args["contains"].as_str().filter(|t| !t.is_empty()) {
                 None => Err("text needs `contains`".to_owned()),
-                // qwen wrote "bt_navigator.*begin.*navigate", which plain text never matches.
+                // A pattern such as "bt_navigator.*begin.*navigate" never matches plain text.
                 Some(t) if [".*", ".+", "\\"].iter().any(|p| t.contains(p)) => Err(format!(
                     "`contains` is plain text, not a pattern, so `{t}` would never match: give \
                      a few words of the message itself, such as \"begin navigating\""
@@ -443,7 +443,7 @@ pub(crate) async fn topic_of(
         .iter()
         .find(|(name, _)| *name == topic)
         .map(|(_, types)| types.first().cloned().unwrap_or_default())
-        // The local model took a one-off reading instead of setting the watch again.
+        // The error says to call again: a small model otherwise takes a one-off reading instead.
         .ok_or_else(|| {
             let names = graph.topics.iter().map(|(n, _)| n.as_str());
             format!(
@@ -1332,7 +1332,7 @@ mod tests {
             .plot(&json!({"topic": "/odom", "field": "child_frame_id"}))
             .await;
         assert!(text.unwrap_err().contains("not a number"));
-        // A grid's cells are named, not quoted: 40 000 of them once filled the model's context.
+        // A grid's cells are named, not quoted: tens of thousands would fill the model's context.
         let grid = watches
             .plot(&json!({"topic": "/odom", "field": "data"}))
             .await

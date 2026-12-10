@@ -1068,7 +1068,7 @@ mod tests {
         assert_eq!(state(&o, "feet"), State::Uncertain);
         assert_eq!(o.verdict, Verdict::NeedsReview);
         assert!(keys(&o).contains(&"feet"));
-        // The same answers with the share off fail, as before.
+        // The same answers with the share off fail.
         case.rules.min_defect_share = 0.0;
         assert_eq!(case.run().verdict, Verdict::Fail);
         // A clear defect (3 of 4) stays a fail.

@@ -437,7 +437,7 @@ pub(super) fn pose_model(
             continue;
         }
         // The frames' names go in every row: the viewer gives a row without them to the entity's
-        // own frame, which left the model at its rest pose with the pelvis on the floor.
+        // own frame, which leaves the model at its rest pose with the pelvis on the floor.
         put(
             rec,
             &frame.entity,

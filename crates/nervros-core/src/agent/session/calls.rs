@@ -191,7 +191,7 @@ impl Shared {
             NotApproved::Denied => {
                 // Only a no: a request nobody answered may be asked again.
                 lock(&self.denied).insert(request);
-                // "did not approve" read as "not yet": qwen answered "once approved, it will turn".
+                // Worded flatly: a small model reads "did not approve" as "not yet".
                 "the operator said no: it did not run, and it is not waiting for approval. Tell \
                  them it was not done"
                     .to_owned()
