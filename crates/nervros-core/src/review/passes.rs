@@ -1973,8 +1973,9 @@ mod tests {
             shots: Vec<Shot>,
             schema: &schemars::Schema,
         ) -> Result<Answer, String> {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+            // A file where the folder was: no user can write a log into it, root included.
+            let _ = std::fs::remove_dir_all(&self.0);
+            std::fs::write(&self.0, b"").unwrap();
             Fake.ask(role, preamble, prompt, shots, schema).await
         }
 
@@ -1985,7 +1986,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_whose_log_cannot_be_written_does_not_count() {
-        use std::os::unix::fs::PermissionsExt as _;
         let run = std::env::temp_dir().join(format!("review-nolog-{}", std::process::id()));
         let (config, rules, prompts) = fixture(&run);
         let checklist = small();
@@ -1995,7 +1995,6 @@ mod tests {
             .review_object(&run, "L1", &|_| {})
             .await
             .unwrap();
-        std::fs::set_permissions(&calls, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
             verdict
                 .outcome
