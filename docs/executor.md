@@ -238,10 +238,14 @@ none) and its inputs, and the most such a skill may take and hold:
 
 ```json
 "learnable": {"leaves": {"MoveHand": {"holds": "arms", "ports": {"arm": "'left' or 'right'.", "target": "...", "frame": "..."},
-                                      "one_of": [["target", "frame"]], "world_ids": ["target"]},
+                                      "one_of": [["target", "frame"]], "world_ids": ["target"], "time_s": 45.0},
                          "Wait": {"holds": "", "ports": {"seconds": "How long, 0 to 60 s."}, "world_ids": []}},
               "max_duration_s": 300.0, "max_nodes": 40}
 ```
+
+A leaf may say `time_s`, the longest it runs in seconds. NervROS gives a taught skill at least
+the time its leaves need, counting every branch and retry, and takes its own estimate for a leaf
+that does not say.
 
 Two optional rules on a leaf's inputs:
 

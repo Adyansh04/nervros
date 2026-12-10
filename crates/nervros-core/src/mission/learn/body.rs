@@ -44,10 +44,10 @@ struct Rules<'a> {
     world_args: &'a [&'a str],
 }
 
-/// Room for a leaf that moves an arm or the base: a plan and a slow move.
-// ponytail: one figure for every moving leaf; the executor could report each leaf's own time.
+/// Room for a leaf that moves an arm or the base, when the executor does not say its time: a plan
+/// and a slow move.
 const MOVE_S: f64 = 45.0;
-/// Room for a leaf that moves nothing, such as a look.
+/// Room for a leaf that moves nothing, such as a look, when the executor does not say its time.
 const STILL_S: f64 = 5.0;
 
 /// The least time a body needs to run through once, counting every branch and attempt, as the
@@ -63,8 +63,14 @@ pub fn least_s(body: &Value, learnable: &Learnable) -> f64 {
             Some(_) if name == "Wait" => {
                 fields.get("seconds").and_then(Value::as_f64).unwrap_or(0.0)
             }
-            Some(leaf) if !leaf.holds.is_empty() => MOVE_S,
-            _ => STILL_S,
+            Some(leaf) => leaf.time_s.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(
+                if leaf.holds.is_empty() {
+                    STILL_S
+                } else {
+                    MOVE_S
+                },
+            ),
+            None => STILL_S,
         };
     }
     if let Some(children) = fields.get("sequence").or_else(|| fields.get("fallback")) {
@@ -386,7 +392,7 @@ mod tests {
         let check = |body: Value| to_xml(&body, &rules, &["object"]).map_err(|p| p.join("; "));
         assert!(check(json!({"leaf": "MoveHand", "arm": "{arm}", "target": "{object}"})).is_ok());
         assert!(check(json!({"leaf": "MoveHand", "frame": "torso_link"})).is_ok());
-        // As a model taught them on 15 Oct: each failed only once its step ran.
+        // Both or neither of target and frame is refused when taught, not once its step runs.
         let both = check(json!({"leaf": "MoveHand", "target": "{object}", "frame": "map"}));
         assert!(
             both.unwrap_err()
@@ -427,6 +433,14 @@ mod tests {
             {"retry": 2, "do": {"leaf": "MoveHand", "arm": "{arm}", "mode": "reach"}}
         ]});
         assert!((least_s(&body, &learnable()) - (MOVE_S + 2.0 + 2.0 * MOVE_S)).abs() < 1e-9);
+        let mut timed = learnable();
+        if let Some(hand) = timed.leaves.get_mut("MoveHand") {
+            hand.time_s = Some(30.0);
+        }
+        assert!(
+            (least_s(&body, &timed) - (30.0 + 2.0 + 2.0 * 30.0)).abs() < 1e-9,
+            "the executor's own time for a leaf comes first"
+        );
         assert_eq!(
             crate::mission::plan::xml_attr("a<\"b\">&"),
             "a&lt;&quot;b&quot;&gt;&amp;"
