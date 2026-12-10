@@ -90,6 +90,7 @@ rusqlite = { version = "=0.40.2", features = ["bundled"] }
 roxmltree = "=0.20.0"
 schemars = "=1.2.2"
 sha2 = "=0.10.9"
+signal-hook = "=0.4.6"
 # Speech to text (Parakeet through ONNX Runtime) and Silero voice activity detection.
 sherpa-onnx = "=2.0.3"
 secrecy = "=0.10.3"
