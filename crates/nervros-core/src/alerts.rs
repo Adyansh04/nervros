@@ -1,11 +1,11 @@
 //! Alerts on topics (`[[alert]]`): conditions on each element of a list in a topic's messages,
 //! raised once per element's key as an [`Event::Alert`] with a note for the model, and drawn as a
-//! pin on a marker topic. An alert says something the operator should know now, such as a cart
+//! pin on a marker topic until the key has stopped meeting them for a while. An alert says something the operator should know now, such as a cart
 //! lying on the floor; it decides nothing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nervros_ros::{Publisher, RobotPort};
@@ -47,6 +47,19 @@ pub struct AlertConfig {
     pub severity: Severity,
     /// Where the pins are published (`visualization_msgs/msg/MarkerArray`, latched); optional.
     pub markers: Option<String>,
+    /// How long an element's key must stop meeting the conditions before it can raise again; its
+    /// pin goes then. A key flickering at a threshold within this raises once.
+    #[serde(
+        default = "default_rearm",
+        deserialize_with = "crate::config::profile::duration"
+    )]
+    pub rearm_after: Duration,
+}
+
+/// Long enough that an element lost for a few polls is not a new event, short enough that a cart
+/// lying again a minute later is one.
+fn default_rearm() -> Duration {
+    Duration::from_secs(30)
 }
 
 /// How much an alert matters: its colour in the window and on the pins.
@@ -144,15 +157,26 @@ fn fill(text: &str, element: &Value) -> String {
     out
 }
 
-/// The alerts one message raises: each element meeting every condition whose key has not been
-/// raised before. `raised` keeps the keys.
-// ponytail: a key raises once per session, so a confidence flickering at the threshold cannot
-// repeat it; re-arming after the key has been clear for a while waits for a need.
+/// The keys one alert has raised, each with when it last met every condition.
+type Raised = BTreeMap<String, Instant>;
+
+/// What one message changes for an alert.
+#[derive(Debug, Default)]
+pub(crate) struct Checked {
+    /// The alerts it raises.
+    pub(crate) raised: Vec<Alert>,
+    /// The keys that have not met the conditions for `rearm_after`: they may raise again.
+    pub(crate) cleared: Vec<String>,
+}
+
+/// What `msg` changes at `now`: an element meeting every condition raises its alert unless its
+/// key is raised, and keeps the key raised; a key that has not met them for `rearm_after` clears.
 pub(crate) fn check(
     config: &AlertConfig,
     msg: &Value,
-    raised: &mut BTreeSet<String>,
-) -> Vec<Alert> {
+    raised: &mut Raised,
+    now: Instant,
+) -> Checked {
     let elements: Vec<&Value> = if config.each.is_empty() {
         vec![msg]
     } else {
@@ -162,25 +186,37 @@ pub(crate) fn check(
             .unwrap_or_default()
     };
     let frame = plain(&msg["header"]["frame_id"]);
-    elements
+    let mut out = Checked::default();
+    for element in elements
         .into_iter()
         .filter(|e| config.when.iter().all(|c| c.met(e)))
-        .filter_map(|e| {
-            let key = plain(field(e, &config.key)?);
-            raised.insert(key.clone()).then(|| Alert {
+    {
+        let Some(key) = field(element, &config.key).map(plain) else {
+            continue;
+        };
+        if raised.insert(key.clone(), now).is_none() {
+            out.raised.push(Alert {
                 name: config.name.clone(),
                 key,
-                text: fill(&config.text, e),
+                text: fill(&config.text, element),
                 severity: config.severity,
                 position: config
                     .position
                     .as_deref()
-                    .and_then(|p| field(e, p))
+                    .and_then(|p| field(element, p))
                     .and_then(|p| Some([p["x"].as_f64()?, p["y"].as_f64()?, p["z"].as_f64()?])),
                 frame: frame.clone(),
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    raised.retain(|key, met| {
+        let holds = now.saturating_duration_since(*met) <= config.rearm_after;
+        if !holds {
+            out.cleared.push(key.clone());
+        }
+        holds
+    });
+    out
 }
 
 /// A pin per alert with a position, in its severity's colour, 0.6 m above it, with its words; the
@@ -264,8 +300,7 @@ impl Alerts {
 
 /// Reads one alert's topic for as long as the process runs.
 async fn watch(config: AlertConfig, shared: Arc<Shared>) {
-    let mut raised = BTreeSet::new();
-    let mut last: Option<Arc<Value>> = None;
+    let mut raised = Raised::new();
     loop {
         tokio::time::sleep(POLL).await;
         // Nothing is raised before the session can hear it.
@@ -279,15 +314,16 @@ async fn watch(config: AlertConfig, shared: Arc<Shared>) {
         else {
             continue;
         };
-        if last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &msg)) {
-            continue;
+        // Checked on every poll, not only when it changes: a topic published on change sends
+        // nothing new while its keys still hold, and they must not clear for that.
+        let checked = check(&config, &msg, &mut raised, Instant::now());
+        if !checked.cleared.is_empty() {
+            tracing::info!(alert = %config.name, keys = ?checked.cleared, "cleared");
+            crate::lock(&shared.raised)
+                .retain(|(_, a)| a.name != config.name || !checked.cleared.contains(&a.key));
         }
-        last = Some(Arc::clone(&msg));
-        let new = check(&config, &msg, &mut raised);
-        if new.is_empty() {
-            continue;
-        }
-        for alert in new {
+        let changed = !checked.raised.is_empty() || !checked.cleared.is_empty();
+        for alert in checked.raised {
             tracing::warn!(alert = %alert.name, key = %alert.key, "{}", alert.text);
             session.send(Command::Note(format!(
                 "Alert ({}): {}",
@@ -298,7 +334,7 @@ async fn watch(config: AlertConfig, shared: Arc<Shared>) {
             });
             crate::lock(&shared.raised).push((config.markers.clone(), alert));
         }
-        if let Some(topic) = &config.markers {
+        if changed && let Some(topic) = &config.markers {
             shared.publish(topic).await;
         }
     }
@@ -397,23 +433,32 @@ mod tests {
     #[test]
     fn a_key_raises_once_and_only_when_every_condition_holds() {
         let config = fallen();
-        let mut raised = BTreeSet::new();
+        let mut raised = Raised::new();
+        let now = Instant::now();
         let first = check(
             &config,
             &carts(&[("L1", 1, 0.9), ("L7", 2, 0.8), ("L9", 2, 0.5)]),
             &mut raised,
-        );
+            now,
+        )
+        .raised;
         assert_eq!(first.len(), 1, "{first:?}");
         assert_eq!(first[0].key, "L7");
         assert_eq!(first[0].text, "Cart L7 is lying on the floor");
         assert_eq!(first[0].position, Some([6.2, 5.6, 0.05]));
         assert_eq!(first[0].frame, "map");
-        assert!(check(&config, &carts(&[("L7", 2, 0.9)]), &mut raised).is_empty());
+        assert!(
+            check(&config, &carts(&[("L7", 2, 0.9)]), &mut raised, now)
+                .raised
+                .is_empty()
+        );
         let later = check(
             &config,
             &carts(&[("L7", 2, 0.9), ("L9", 2, 0.7)]),
             &mut raised,
-        );
+            now,
+        )
+        .raised;
         assert_eq!(
             later.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(),
             ["L9"]
@@ -423,9 +468,15 @@ mod tests {
     #[test]
     fn a_missing_field_or_list_raises_nothing() {
         let config = fallen();
-        let mut raised = BTreeSet::new();
-        assert!(check(&config, &json!({ "carts": [{ "id": "L2" }] }), &mut raised).is_empty());
-        assert!(check(&config, &json!({}), &mut raised).is_empty());
+        let mut raised = Raised::new();
+        let now = Instant::now();
+        let none = json!({ "carts": [{ "id": "L2" }] });
+        assert!(check(&config, &none, &mut raised, now).raised.is_empty());
+        assert!(
+            check(&config, &json!({}), &mut raised, now)
+                .raised
+                .is_empty()
+        );
         assert!(raised.is_empty());
     }
 
@@ -442,9 +493,9 @@ mod tests {
             "#,
         )
         .unwrap();
-        let mut raised = BTreeSet::new();
+        let mut raised = Raised::new();
         let msg = json!({ "header": { "frame_id": "battery" }, "percentage": 0.1 });
-        let alerts = check(&config, &msg, &mut raised);
+        let alerts = check(&config, &msg, &mut raised, Instant::now()).raised;
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].text, "Battery at 0.1, {missing} kept");
         assert_eq!(alerts[0].severity, Severity::Warning);
@@ -453,13 +504,57 @@ mod tests {
         );
         assert!(typo.is_err());
         assert_eq!(alerts[0].position, None);
+        let negative = toml::from_str::<AlertConfig>(
+            "name = \"n\"\ntopic = \"/t\"\ntype = \"m\"\nkey = \"k\"\ntext = \"t\"\nrearm_after = -1",
+        );
+        assert!(negative.is_err());
+    }
+
+    #[test]
+    fn a_key_raises_again_only_once_it_has_been_clear_for_rearm_after() {
+        let config = AlertConfig {
+            rearm_after: Duration::from_secs(30),
+            ..fallen()
+        };
+        assert_eq!(fallen().rearm_after, Duration::from_secs(30), "the default");
+        let mut raised = Raised::new();
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let lying = carts(&[("L7", 2, 0.8)]);
+        let unsure = carts(&[("L7", 2, 0.5)]);
+        assert_eq!(check(&config, &lying, &mut raised, at(0)).raised.len(), 1);
+        let flicker = check(&config, &unsure, &mut raised, at(10));
+        assert!(
+            flicker.cleared.is_empty(),
+            "a flicker within 30 s keeps the key"
+        );
+        let back = check(&config, &lying, &mut raised, at(20));
+        assert!(back.raised.is_empty(), "and does not raise it again");
+        let gone = check(&config, &unsure, &mut raised, at(51));
+        assert_eq!(gone.cleared, ["L7"]);
+        assert_eq!(
+            check(&config, &lying, &mut raised, at(60)).raised.len(),
+            1,
+            "clear for 30 s, it raises again"
+        );
+        let quick: AlertConfig = toml::from_str(
+            "name = \"n\"\ntopic = \"/t\"\ntype = \"m\"\nkey = \"k\"\ntext = \"t\"\nrearm_after = \"5s\"",
+        )
+        .unwrap();
+        assert_eq!(quick.rearm_after, Duration::from_secs(5));
     }
 
     #[test]
     fn pins_clear_first_and_skip_alerts_without_a_position() {
         let config = fallen();
-        let mut raised = BTreeSet::new();
-        let mut alerts = check(&config, &carts(&[("L7", 2, 0.8)]), &mut raised);
+        let mut raised = Raised::new();
+        let mut alerts = check(
+            &config,
+            &carts(&[("L7", 2, 0.8)]),
+            &mut raised,
+            Instant::now(),
+        )
+        .raised;
         alerts.push(Alert {
             position: None,
             ..alerts[0].clone()
