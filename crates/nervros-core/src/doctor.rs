@@ -79,23 +79,8 @@ pub async fn run(profile: &Profile, robot: &dyn RobotPort) -> Vec<Check> {
         );
     }
     if let Some(world) = &profile.world {
-        let topics = [
-            ("map", &world.map),
-            ("rooms", &world.rooms),
-            ("objects", &world.objects),
-            ("coverage", &world.coverage),
-            ("trail", &world.trail),
-        ];
-        for (what, topic) in topics {
-            if let Some(t) = topic {
-                report(has_topic(&t.topic), format!("world {what} {}", t.topic));
-            }
-        }
-        if let Some(history) = &world.history {
-            let ok = robot
-                .service_available(history, "canopy_msgs/srv/ObjectHistory", SERVICE_WAIT)
-                .await;
-            report(ok, format!("world history {history}"));
+        for check in world_checks(world, robot, &has_topic).await {
+            report(check.ok, check.what);
         }
     }
     if let Some(m) = &profile.mission {
@@ -144,6 +129,40 @@ pub async fn run(profile: &Profile, robot: &dyn RobotPort) -> Vec<Check> {
         }
     }
     out.extend(crate::integrations::discover(profile, robot).await);
+    out
+}
+
+/// One line per `[world]` topic, whether it is on the graph, and one for the history service.
+async fn world_checks(
+    world: &crate::profile::WorldConfig,
+    robot: &dyn RobotPort,
+    has_topic: &impl Fn(&str) -> bool,
+) -> Vec<Check> {
+    let topics = [
+        ("map", &world.map),
+        ("rooms", &world.rooms),
+        ("objects", &world.objects),
+        ("coverage", &world.coverage),
+        ("trail", &world.trail),
+    ];
+    let mut out: Vec<Check> = topics
+        .into_iter()
+        .filter_map(|(what, topic)| {
+            topic.as_ref().map(|t| Check {
+                ok: has_topic(&t.topic),
+                what: format!("world {what} {}", t.topic),
+            })
+        })
+        .collect();
+    if let Some(history) = &world.history {
+        let ok = robot
+            .service_available(history, "canopy_msgs/srv/ObjectHistory", SERVICE_WAIT)
+            .await;
+        out.push(Check {
+            ok,
+            what: format!("world history {history}"),
+        });
+    }
     out
 }
 
