@@ -21,6 +21,10 @@
             "description": "Share of all label votes held by `label`, 0..1.",
             "type": "number"
           },
+          "existence": {
+            "description": "Belief, 0 to 1, that it is still where it was seen, as of publishing.",
+            "type": "number"
+          },
           "first_seen": {
             "additionalProperties": false,
             "description": "This message communicates ROS Time defined here:\nhttps://design.ros2.org/articles/clock_and_time.html",
@@ -122,6 +126,10 @@
             },
             "type": "object"
           },
+          "robot": {
+            "description": "The robot that saw it last; empty with a single robot.",
+            "type": "string"
+          },
           "room_id": {
             "description": "Room the footprint centre falls in, and the object it rests on. Empty when unknown or on the\nfloor.",
             "type": "string"
@@ -142,6 +150,13 @@
               }
             },
             "type": "object"
+          },
+          "sources": {
+            "description": "The configured sources that have observed it since the world was loaded.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "state": {
             "enum": [
