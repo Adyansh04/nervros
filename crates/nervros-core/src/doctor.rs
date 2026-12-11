@@ -25,8 +25,8 @@ pub struct Check {
     pub what: String,
 }
 
-/// Checks the interface files, every tool, the camera and the mission executor. Call it after
-/// discovery has had a moment.
+/// Checks the interface files, every tool, the camera, the world model and the mission
+/// executor. Call it after discovery has had a moment.
 pub async fn run(profile: &Profile, robot: &dyn RobotPort) -> Vec<Check> {
     let mut out = Vec::new();
     let mut report = |ok: bool, what: String| out.push(Check { ok, what });
@@ -77,6 +77,26 @@ pub async fn run(profile: &Profile, robot: &dyn RobotPort) -> Vec<Check> {
             has_topic(&look.detections.topic),
             format!("look detections {}", look.detections.topic),
         );
+    }
+    if let Some(world) = &profile.world {
+        let topics = [
+            ("map", &world.map),
+            ("rooms", &world.rooms),
+            ("objects", &world.objects),
+            ("coverage", &world.coverage),
+            ("trail", &world.trail),
+        ];
+        for (what, topic) in topics {
+            if let Some(t) = topic {
+                report(has_topic(&t.topic), format!("world {what} {}", t.topic));
+            }
+        }
+        if let Some(history) = &world.history {
+            let ok = robot
+                .service_available(history, "canopy_msgs/srv/ObjectHistory", SERVICE_WAIT)
+                .await;
+            report(ok, format!("world history {history}"));
+        }
     }
     if let Some(m) = &profile.mission {
         let mut services = vec![
@@ -316,6 +336,30 @@ mod tests {
         let line = |w: &str| checks.iter().find(|c| c.what.contains(w)).unwrap().ok;
         assert!(!line("/cam"));
         assert!(line("/det"));
+    }
+
+    #[tokio::test]
+    async fn each_world_model_topic_and_the_history_get_a_line() {
+        let profile = Profile::from_toml(
+            r#"
+            [robot]
+            name = "t"
+            [world]
+            rooms = { topic = "/rooms", type = "canopy_msgs/msg/RoomArray" }
+            objects = { topic = "/objects", type = "canopy_msgs/msg/WorldObjectArray" }
+            history = "/object_history"
+            [models]
+            file = "m.toml"
+            "#,
+            std::path::Path::new("nervros.toml"),
+        )
+        .unwrap();
+        let robot = FakeRobot::new().with_topic("/rooms", serde_json::json!({}));
+        let checks = run(&profile, &robot).await;
+        let line = |w: &str| checks.iter().find(|c| c.what.contains(w)).unwrap().ok;
+        assert!(line("world rooms /rooms"));
+        assert!(!line("world objects /objects"));
+        assert!(!line("world history /object_history"));
     }
 
     #[tokio::test]

@@ -311,6 +311,9 @@ mission's report says where its object was last seen. An id the world model does
 as an executor's `mug_4`, names its object only when one object of that kind is known. With
 several mugs, the robot's own missions with `mug_4` say where it went instead.
 
+`nervros-cli doctor` and `health_check` give each of these topics a line, and the history service
+one, so a world model that is not running shows before the agent misreads an empty map.
+
 ### `[viz]`
 
 What the viewer draws beyond the world model, each optional:
