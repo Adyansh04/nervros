@@ -1,12 +1,68 @@
 {
+  "$defs": {
+    "builtin_interfaces.Time": {
+      "additionalProperties": false,
+      "description": "This message communicates ROS Time defined here:\nhttps://design.ros2.org/articles/clock_and_time.html",
+      "properties": {
+        "nanosec": {
+          "description": "The nanoseconds component, valid in the range [0, 1e9), to be added to the seconds component.\ne.g.\nThe time -1.7 seconds is represented as {sec: -2, nanosec: 3e8}\nThe time 1.7 seconds is represented as {sec: 1, nanosec: 7e8}",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sec": {
+          "description": "The seconds component, valid over all int32 values.",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "geometry_msgs.Point": {
+      "additionalProperties": false,
+      "description": "This contains the position of a point in free space",
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "z": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    }
+  },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "Objects matching a label, name or free text, best first.",
   "properties": {
+    "include_stale": {
+      "default": true,
+      "description": "Stale objects, looked at and not found, too, at half their score.",
+      "type": "boolean"
+    },
     "max_results": {
       "maximum": 4294967295,
       "minimum": 0,
       "type": "integer"
+    },
+    "min_existence": {
+      "description": "Least belief, 0 to 1, that an object is still where it was seen.",
+      "type": "number"
+    },
+    "near": {
+      "$ref": "#/$defs/geometry_msgs.Point",
+      "description": "Only objects whose box centre is within near_radius (m) of near (map frame; z unused), or of\nthe object near_object_id (\"O12\") when that is set. A near_radius of 0 leaves distance out."
+    },
+    "near_object_id": {
+      "type": "string"
+    },
+    "near_radius": {
+      "type": "number"
     },
     "query": {
       "type": "string"
@@ -18,9 +74,20 @@
       },
       "type": "array"
     },
+    "relation": {
+      "description": "Only objects that stand in this relation to relation_object_id (\"O3\"): \"on\" (resting on it),\n\"in\" (inside its box) or \"under\" (below its top, within its footprint). Empty for none.",
+      "type": "string"
+    },
+    "relation_object_id": {
+      "type": "string"
+    },
     "room": {
       "description": "Room id or name to search in; empty searches everywhere.",
       "type": "string"
+    },
+    "seen_after": {
+      "$ref": "#/$defs/builtin_interfaces.Time",
+      "description": "Only objects last seen at or after this; zero for any time."
     }
   },
   "type": "object"
