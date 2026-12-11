@@ -151,7 +151,7 @@ impl Llm {
             let kind = self.router.config().provider_of(model).map(|p| p.kind);
             // Anthropic's native structured output decodes the properties in the schema's order,
             // which is alphabetical (a status before its observation): its review replies
-            // collapsed to one item with no observation (22 Nov). The reply's shape stays in the
+            // collapse to one item with no observation. The reply's shape stays in the
             // preamble, and the caller checks every reply.
             if kind != Some(ProviderKind::Anthropic) {
                 builder = builder.output_schema_raw(schema.clone());

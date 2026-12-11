@@ -1010,7 +1010,7 @@ impl eframe::App for Gui {
         self.guard_close(ui.ctx());
         let edge = egui::Stroke::new(1.0, theme::BORDER);
         // Exact: a panel grown by one crowded frame, as when a chip arrives before the robot's name
-        // has given way, never shrank back.
+        // has given way, would never shrink back.
         egui::Panel::top("nervros_top")
             .exact_size(TOP_BAR_HEIGHT)
             .frame(

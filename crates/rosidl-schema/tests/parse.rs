@@ -485,3 +485,30 @@ fn printing_keeps_a_field_comment_from_turning_into_the_message_doc() {
     assert_eq!(m.doc, None);
     assert_eq!(msg(&m.to_string()), m);
 }
+
+#[test]
+fn optional_marks_the_next_field_inline_or_on_its_own_line() {
+    let m = msg("@optional\n# the comment stays\nint32 a\n@optional uint8 b 5\nint32 c\n");
+    let flags: Vec<_> = m
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.optional))
+        .collect();
+    assert_eq!(flags, [("a", true), ("b", true), ("c", false)]);
+    assert_eq!(m.fields[0].doc.as_deref(), Some("the comment stays"));
+    assert_eq!(m.fields[1].default.as_deref(), Some("5"));
+    assert_eq!(msg(&m.to_string()), m);
+}
+
+#[test]
+fn optional_before_a_constant_is_accepted_and_dropped() {
+    let m = msg("@optional int32 LIMIT=5\nint32 a\n");
+    assert_eq!(m.constants[0].name, "LIMIT");
+    assert!(!m.fields[0].optional);
+}
+
+#[test]
+fn optional_twice_before_one_element_is_an_error() {
+    let e = err("@optional\n@optional int32 a\n");
+    assert_eq!((e.line, e.kind), (2, ParseErrorKind::RepeatedOptional));
+}

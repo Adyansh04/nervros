@@ -16,7 +16,7 @@ fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 readonly ROOT
 readonly OVERLAY="${NERVROS_OVERLAY:-${HOME}/.cache/nervros/overlay}"
-readonly ROS_SETUP="${ROS_SETUP:-/opt/ros/${ROS_DISTRO:-jazzy}/setup.bash}"
+readonly ROS_SETUP="${ROS_SETUP:-/opt/ros/${ROS_DISTRO:-lyrical}/setup.bash}"
 
 # ROS setup files read unset variables, so nounset is off while they run.
 set +u

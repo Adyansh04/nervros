@@ -10,10 +10,9 @@ use serde_json::{Value, json};
 use super::{Detections, parse_detections};
 use crate::profile::{CameraConfig, LookConfig};
 
-/// Frames kept for matching detection stamps: 4 s at 10 Hz, 1.3 s at 30 Hz.
-// ponytail: a count, not a time span; a detector that lags more reads frames of its own
-// (`detection_image`), and those are kept apart.
-const FRAME_HISTORY: usize = 40;
+/// The most one camera's kept frames may hold, bytes: a 640x480 colour camera at 30 Hz keeps 7 s
+/// within it, past the age a detection is matched at by default.
+const HISTORY_BYTES: usize = 192 * 1024 * 1024;
 
 /// A camera that has sent nothing for this long has stopped, whatever its last frame shows.
 const CAMERA_QUIET: Duration = Duration::from_secs(3);
@@ -25,24 +24,57 @@ const FIRST_FRAME: Duration = Duration::from_secs(5);
 /// How often masks are looked for again while waiting for the ones of a kept frame.
 const DETECTION_POLL: Duration = Duration::from_millis(200);
 
-/// Recent frames of one camera, and when the newest arrived.
+/// Recent frames of one camera, as far back as a detection is matched, and when the newest
+/// arrived.
+#[derive(Debug)]
+pub(crate) struct History {
+    kept: Mutex<Kept>,
+    /// How far from the newest frame's stamp a frame is kept, s.
+    span_s: f64,
+    /// The most the kept frames may hold, bytes; the newest is always kept.
+    max_bytes: usize,
+}
+
 #[derive(Debug, Default)]
-pub(crate) struct History(Mutex<(VecDeque<Arc<Frame>>, Option<Instant>)>);
+struct Kept {
+    frames: VecDeque<Arc<Frame>>,
+    bytes: usize,
+    last: Option<Instant>,
+}
 
 impl History {
-    fn push(&self, f: Arc<Frame>) {
-        let mut h = crate::lock(&self.0);
-        h.0.push_back(f);
-        while h.0.len() > FRAME_HISTORY {
-            h.0.pop_front();
+    /// Keeps frames within `max_age` of the newest, and the match tolerance past it.
+    fn new(max_age: Duration, max_bytes: usize) -> Self {
+        Self {
+            kept: Mutex::default(),
+            span_s: max_age.as_secs_f64() + super::DETECTION_MATCH_S,
+            max_bytes,
         }
-        h.1 = Some(Instant::now());
+    }
+
+    fn push(&self, f: Arc<Frame>) {
+        let mut h = crate::lock(&self.kept);
+        let newest_s = f.stamp_s;
+        h.bytes += f.data.len();
+        h.frames.push_back(f);
+        // Either way of the newest: stamps start again when a simulator restarts.
+        while h.frames.len() > 1 {
+            let Some((stamp_s, bytes)) = h.frames.front().map(|o| (o.stamp_s, o.data.len())) else {
+                break;
+            };
+            if (newest_s - stamp_s).abs() <= self.span_s && h.bytes <= self.max_bytes {
+                break;
+            }
+            h.bytes -= bytes;
+            h.frames.pop_front();
+        }
+        h.last = Some(Instant::now());
     }
 
     /// The kept frame with the stamp `stamp_s`, give or take `within` seconds.
     pub(crate) fn closest(&self, stamp_s: f64, within: f64) -> Option<Arc<Frame>> {
-        crate::lock(&self.0)
-            .0
+        crate::lock(&self.kept)
+            .frames
             .iter()
             .min_by(|a, b| {
                 (a.stamp_s - stamp_s)
@@ -54,16 +86,16 @@ impl History {
     }
 
     pub(crate) fn newest(&self) -> Option<Arc<Frame>> {
-        crate::lock(&self.0).0.back().cloned()
+        crate::lock(&self.kept).frames.back().cloned()
     }
 
     /// How long since a frame arrived, once one has.
     fn quiet_for(&self) -> Option<Duration> {
-        crate::lock(&self.0).1.map(|t| t.elapsed())
+        crate::lock(&self.kept).last.map(|t| t.elapsed())
     }
 
     pub(crate) fn recent(&self) -> Vec<Arc<Frame>> {
-        crate::lock(&self.0).0.iter().cloned().collect()
+        crate::lock(&self.kept).frames.iter().cloned().collect()
     }
 }
 
@@ -199,10 +231,14 @@ impl Camera {
     }
 }
 
-/// Starts keeping the recent frames of an image topic.
-fn keep(robot: &Arc<dyn RobotPort>, topic: &str) -> Result<Arc<History>, nervros_ros::RosError> {
+/// Starts keeping the frames of an image topic a detection up to `max_age` old may be matched to.
+fn keep(
+    robot: &Arc<dyn RobotPort>,
+    topic: &str,
+    max_age: Duration,
+) -> Result<Arc<History>, nervros_ros::RosError> {
     let mut frames = robot.frames(topic)?;
-    let history = Arc::new(History::default());
+    let history = Arc::new(History::new(max_age, HISTORY_BYTES));
     let kept = Arc::clone(&history);
     tokio::spawn(async move {
         loop {
@@ -234,11 +270,11 @@ impl Cameras {
     ) -> Result<Arc<Self>, nervros_ros::RosError> {
         let mut cameras = Vec::new();
         for (name, config) in look.all_cameras() {
-            let history = keep(robot, &config.image)?;
+            let history = keep(robot, &config.image, look.max_age)?;
             let detected = config
                 .detection_image
                 .as_deref()
-                .map(|topic| keep(robot, topic))
+                .map(|topic| keep(robot, topic, look.max_age))
                 .transpose()?;
             cameras.push(Camera {
                 name,
@@ -297,5 +333,65 @@ impl Cameras {
             "enum": self.names(),
             "description": format!("Which camera. {}", about.join(" "))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(stamp_s: f64, size: usize) -> Arc<Frame> {
+        Arc::new(Frame {
+            stamp_s,
+            frame_id: "camera".to_owned(),
+            width: 1,
+            height: 1,
+            encoding: "mono8".to_owned(),
+            step: 1,
+            is_bigendian: false,
+            data: bytes::Bytes::from(vec![0; size]),
+        })
+    }
+
+    #[test]
+    fn frames_are_kept_as_far_back_as_a_detection_is_matched() {
+        let history = History::new(Duration::from_secs(5), HISTORY_BYTES);
+        for k in 0..=300 {
+            history.push(frame(f64::from(k) / 30.0, 16));
+        }
+        let kept = history.recent();
+        let oldest = kept.first().map_or(f64::NAN, |f| f.stamp_s);
+        assert!(
+            oldest >= 10.0 - 5.0 - super::super::DETECTION_MATCH_S - 1e-9,
+            "{oldest}"
+        );
+        assert!(
+            oldest <= 5.0,
+            "a 30 Hz camera keeps 5 s, not 40 frames: {oldest}"
+        );
+        assert!(history.closest(5.1, 0.02).is_some());
+    }
+
+    #[test]
+    fn a_stamp_that_runs_backwards_drops_the_earlier_run() {
+        let history = History::new(Duration::from_secs(5), HISTORY_BYTES);
+        for k in 0..10 {
+            history.push(frame(100.0 + f64::from(k), 16));
+        }
+        history.push(frame(0.5, 16));
+        assert_eq!(history.recent().len(), 1);
+    }
+
+    #[test]
+    fn the_byte_cap_keeps_the_newest_frames() {
+        let history = History::new(Duration::from_hours(1), 100);
+        for k in 0..10 {
+            history.push(frame(f64::from(k), 30));
+        }
+        let kept: Vec<f64> = history.recent().iter().map(|f| f.stamp_s).collect();
+        assert_eq!(kept, [7.0, 8.0, 9.0]);
+        let lone = History::new(Duration::from_secs(1), 10);
+        lone.push(frame(0.0, 50));
+        assert_eq!(lone.recent().len(), 1, "the newest stays, however large");
     }
 }

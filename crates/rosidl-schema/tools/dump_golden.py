@@ -2,12 +2,12 @@
 """Dumps what ROS 2's own interface parser sees, as JSON, for the golden tests.
 
 The Rust parser must agree with `rosidl_adapter.parser` on every field, type, array shape,
-default, constant, comment and unit. This script runs the reference parser and writes what it
-found; the Rust tests compare their own result with that file.
+default, constant, comment, unit and `@optional`. This script runs the reference parser and
+writes what it found; the Rust tests compare their own result with that file.
 
-    source /opt/ros/jazzy/setup.bash
+    source /opt/ros/lyrical/setup.bash
     python3 tools/dump_golden.py tests/fixtures/std_msgs > tests/golden/std_msgs.json
-    python3 tools/dump_golden.py --scan /opt/ros/jazzy/share > all.json
+    python3 tools/dump_golden.py --scan /opt/ros/lyrical/share > all.json
 
 A PACKAGE_DIR holds msg/, srv/ and action/ folders and is named like the package. --scan takes
 a folder of such directories, for example an install's share/ folder; folders without
@@ -56,6 +56,8 @@ def type_(t):
 def annotated(element, out):
     out['comment'] = list(element.annotations.get('comment', []))
     out['unit'] = element.annotations.get('unit')
+    if element.annotations.get('optional'):
+        out['optional'] = True
     return out
 
 
@@ -102,7 +104,7 @@ def main():
     args = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     args.add_argument('dirs', nargs='*', metavar='PACKAGE_DIR')
     args.add_argument('--scan', action='append', default=[], metavar='DIR')
-    args.add_argument('--ros-prefix', default='/opt/ros/jazzy')
+    args.add_argument('--ros-prefix', default='/opt/ros/lyrical')
     args.add_argument('--lenient', action='store_true', help='record rejected files, do not stop')
     args.add_argument('-o', '--output', help='write here instead of stdout')
     opts = args.parse_args()

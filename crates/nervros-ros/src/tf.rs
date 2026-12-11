@@ -1,7 +1,8 @@
 //! A small TF buffer: the newest transform per frame pair, chained through a common ancestor.
 //!
-//! ponytail: newest-only, no interpolation in time. Enough for "where is the robot" and for placing
-//! detections; add time-indexed buffers if a caller needs a transform at a past stamp.
+//! Every caller asks where a frame is now (the robot, a point the model names, a keep-out mask),
+//! so no history is kept. Sensor data is placed by the world model, which looks TF up at the
+//! data's own stamp.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};

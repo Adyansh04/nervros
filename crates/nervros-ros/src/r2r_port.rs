@@ -928,7 +928,9 @@ fn subscribe_image(
     topic: &str,
     tx: watch::Sender<Option<Arc<Frame>>>,
 ) {
-    let qos = auto_qos(node, topic, 1, 1);
+    // Best effort hears a camera of either kind, and one restarted with another profile later,
+    // which a profile copied from today's publishers would not.
+    let qos = QosProfile::sensor_data().keep_last(1);
     match node.subscribe::<r2r::sensor_msgs::msg::Image>(topic, qos) {
         Ok(mut stream) => {
             runtime.spawn(async move {

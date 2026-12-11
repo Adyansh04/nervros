@@ -9,7 +9,8 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -24,6 +25,7 @@ use r2r::audio_common_msgs::msg::{AudioDataStamped, AudioInfo};
 use r2r::hri_msgs::msg::LiveSpeech;
 use r2r::std_msgs::msg::Header;
 use r2r::std_srvs::srv::SetBool;
+use signal_hook::consts::{SIGINT, SIGTERM};
 
 /// Audio kept from before the button went down, in tenths of a second: the first word is often
 /// begun as it is pressed.
@@ -219,13 +221,25 @@ struct Job {
     done: oneshot::Sender<(bool, String)>,
 }
 
-/// Runs the node until the process is ended.
+/// A flag SIGINT or SIGTERM sets; a second signal while it is set ends the process at once.
+fn stop_on_signals() -> std::io::Result<Arc<AtomicBool>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [SIGINT, SIGTERM] {
+        signal_hook::flag::register_conditional_shutdown(signal, 1, Arc::clone(&stop))?;
+        signal_hook::flag::register(signal, Arc::clone(&stop))?;
+    }
+    Ok(stop)
+}
+
+/// Runs the node until SIGINT or SIGTERM, then lets the recognizer finish the utterance it holds;
+/// a second signal ends the process at once.
 ///
 /// # Errors
 ///
-/// ROS would not start the node, a parameter has the wrong type, or the speech model will not
-/// load.
+/// ROS would not start the node, a parameter has the wrong type, the speech model will not load,
+/// the signals cannot be handled, or the recognizer panicked.
 pub fn run() -> anyhow::Result<()> {
+    let stop = stop_on_signals()?;
     let ctx = r2r::Context::create()?;
     let mut node = r2r::Node::create(ctx, "speech", "")?;
     let logger = node.logger().to_owned();
@@ -255,11 +269,11 @@ pub fn run() -> anyhow::Result<()> {
     let (jobs, queue) = mpsc::channel::<Job>();
     let worker_logger = logger.clone();
     let vad = settings.vad;
-    // ponytail: never joined; the node runs until it is killed, which ends this thread with it.
-    let _worker = std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("speech-recognizer".to_owned())
         .spawn(move || recognize(&transcriber, &vad, &transcripts, &queue, &worker_logger))?;
     r2r::log_info!(&logger, "ready: hold ~/listen on to speak");
+    let stop_logger = logger.clone();
 
     let recorder = Rc::new(RefCell::new(Recorder::default()));
     let last_header = Rc::new(RefCell::new(Header::default()));
@@ -313,10 +327,19 @@ pub fn run() -> anyhow::Result<()> {
         }
         ready(())
     }))?;
-    loop {
+    while !stop.load(Ordering::Relaxed) {
         node.spin_once(Duration::from_millis(10));
         pool.run_until_stalled();
     }
+    r2r::log_info!(
+        &stop_logger,
+        "stopping: the recognizer finishes what it holds"
+    );
+    // The pool's tasks hold the only sender of the recognizer's queue: dropped, the queue ends.
+    drop(pool);
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("the speech recognizer stopped with a panic"))
 }
 
 /// How `~/listen` is answered: at once, or once the recognizer is done.

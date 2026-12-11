@@ -16,6 +16,7 @@ anyhow.workspace = true
 futures.workspace = true
 nervros-voice = { path = "../../crates/nervros-voice" }
 r2r.workspace = true
+signal-hook.workspace = true
 
 [dev-dependencies]
 sherpa-onnx.workspace = true

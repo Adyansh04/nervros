@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn each_pose_names_the_frames_it_moves() {
-        // A row without frame names moves the entity's own frame: the model then kept its rest
+        // A row without frame names moves the entity's own frame: the model then keeps its rest
         // pose with the pelvis on the floor.
         use rerun::external::re_chunk::Chunk;
         use rerun::external::re_log_types::LogMsg;

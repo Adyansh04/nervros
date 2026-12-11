@@ -234,7 +234,7 @@ async fn ask(
         };
         let result = llm::chat(model, Arc::clone(source), setup, &mut updated, text).await;
         // A busy provider often answers a moment later: again, waiting longer each time, while
-        // nothing came back or was done that a try would repeat. A 503 spike outlasted one 2 s wait.
+        // nothing came back or was done that a try would repeat.
         let busy = matches!(&result, Err(e) if e.setback() == Some(llm::Setback::Busy));
         let allowed = if last { llm::BUSY_BACKOFF.len() } else { 1 };
         if busy

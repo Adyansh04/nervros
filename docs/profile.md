@@ -92,7 +92,7 @@ that never came up.
 | `transport` | `default` | `udp` turns Fast DDS shared memory off, for a graph run by another user, such as a root container: shared memory between users fails without an error. The agent then needs `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`, which `scripts/ros-env.sh` exports with `NERVROS_UDP_ONLY=1`. |
 | `node_name` | `nervros` | The agent's node. |
 | `discovery_timeout` | `"20s"` | The longest a `nervros-cli` command waits for discovery to settle before it reads the graph. |
-| `interfaces` | none | Where interface packages are: an install prefix such as `/opt/ros/jazzy`, or a package's source directory. Tool schemas come from these. |
+| `interfaces` | none | Where interface packages are: an install prefix such as `/opt/ros/lyrical`, or a package's source directory. Tool schemas come from these. |
 | `remap` | none | Path prefixes to rewrite, for an install tree whose links point at another machine's paths. |
 | `map_frame` | `map` | The frame of places and poses. |
 | `base_frame` | `base_footprint` | The robot's base. |
@@ -597,7 +597,7 @@ hand that holds something, or may). See [integrations](integrations.md#native-st
 | `scaling` | `0.2` | The share of the arms' top speed NervROS's own arm moves start at; `arm_settings` changes it. |
 | `max_scaling` | `0.5` | The most `arm_settings` may raise it to. |
 
-`nervros-cli doctor` says whether it runs. The host needs `ros-jazzy-moveit-msgs` to build NervROS
+`nervros-cli doctor` says whether it runs. The host needs `ros-lyrical-moveit-msgs` to build NervROS
 with MoveIt's messages.
 
 The obstacles NervROS adds are kept on the map, per robot in the state directory, and sent again
@@ -742,8 +742,8 @@ after_review = ["read-tags", "{run}", "--object", "{object}"]  # optional: run a
 ### `[[alert]]`
 
 Something on a topic the operator must hear about at once, such as a fallen cart. Each entry
-reads one topic and checks every element of a list in its messages; the first time an element
-meets every condition, its alert is raised.
+reads one topic and checks every element of a list in its messages; when an element meets every
+condition and its key is not raised already, its alert is raised.
 
 ```toml
 [[alert]]
@@ -757,12 +757,15 @@ text = "Cart {id} is lying on the floor"   # {field} stands for an element's fie
 position = "pose.position"               # optional: where to pin it (x, y, z)
 severity = "error"                       # info, warning (the default) or error
 markers = "/nervros/alerts"              # optional: the pins, a latched MarkerArray
+rearm_after = "30s"                      # optional: how long a key stays clear before it raises again
 ```
 
 - A condition takes `equals` (numbers compare by value), `at_least` or `at_most` on a field.
 - A raised alert shows as a card in the chat and a toast, is a note the model reads with the
-  operator's next message, and stays in the agent's notes for the session. Each key is raised
-  once per session.
+  operator's next message, and stays in the agent's notes for the session.
+- A key stays raised while it keeps meeting the conditions, so one flickering at a threshold is
+  raised once. When it has not met them for `rearm_after` (30 s unless set), its pin goes and it
+  can be raised again.
 - The pins sit 0.6 m above each position in the severity's colour, with the text above; add the
   `markers` topic as a `[[viz.layer]]` to see them.
 - An alert decides nothing: it neither stops the robot nor changes a verdict.

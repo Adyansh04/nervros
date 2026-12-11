@@ -26,7 +26,7 @@ place, sped up four times while the robot works.*
 
 NervROS fits any ROS 2 robot through one profile file, and it answers with a local model by
 default. It is built and tested in simulation on [grove-g1](https://github.com/Adyansh04/grove-g1),
-a Unitree G1 stack on ROS 2 Jazzy. It is in early development.
+a Unitree G1 stack on ROS 2 Lyrical. It is in early development.
 
 ## What you can do
 
@@ -146,13 +146,13 @@ Also included:
 
 ## Quick start
 
-You need Ubuntu 24.04 with ROS 2 Jazzy, Rust through rustup (`rust-toolchain.toml` pins the
+You need Ubuntu 26.04 with ROS 2 Lyrical, Rust through rustup (`rust-toolchain.toml` pins the
 version), and these packages:
 
 ```bash
 sudo apt install ros-dev-tools clang libclang-dev mold pkg-config libssl-dev libxkbcommon-dev \
   libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libudev-dev libwayland-dev libvulkan1 \
-  ros-jazzy-audio-common-msgs ros-jazzy-hri-msgs
+  ros-lyrical-audio-common-msgs ros-lyrical-hri-msgs
 ```
 
 The local model runs in Docker with the NVIDIA container toolkit and needs about 7 GB of GPU

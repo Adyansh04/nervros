@@ -9,7 +9,7 @@
 name = "A humanoid test robot in a two-room flat"
 
 [ros]
-interfaces = ["/opt/ros/jazzy", "../robot/interfaces"]
+interfaces = ["/opt/ros/lyrical", "../robot/interfaces"]
 
 [policy]
 start_armed = false

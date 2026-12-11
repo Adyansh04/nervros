@@ -61,6 +61,9 @@ pub struct LearnableLeaf {
     /// `right`: an argument fed to one takes only these too.
     #[serde(default)]
     pub values: BTreeMap<String, Vec<String>>,
+    /// The longest the leaf runs, s, when the executor says.
+    #[serde(default)]
+    pub time_s: Option<f64>,
 }
 
 /// A skill whose catalog entry does not say counts as idempotent, as before the field existed.
