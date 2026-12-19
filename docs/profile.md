@@ -217,6 +217,7 @@ vision model available, `look` returns the marks alone and says why.
 | `detection_image` | none | The image topic the detector reads, when it is not `image`, such as frames from a still base. Its frames are kept apart, so the marks are drawn on the frame they were cut from; while it sends none, as when the base moves, `look` and `point` wait up to `max_age` for new masks and say why there are none. |
 | `max_marks` | `12` | |
 | `max_age` | `"5s"` | Older detections are left out, and `look` and `point` wait this long for ones of a kept frame. A slow detector needs more. |
+| `refresh` | none | A `canopy_msgs/srv/LookNow` service, such as canopy's `/canopy/look_now`, asked for a new look through the camera, by its name here, when the newest detections are older than `max_age`. canopy has the cameras of a robot at work segmented only now and then, so without it most looks there would have no marks. |
 | `about` | none | What the vision model should know about the camera, such as where it points and how far it sees. |
 
 More cameras go under `[look.cameras.<name>]` with `image`, `about` and, optionally, `detections`

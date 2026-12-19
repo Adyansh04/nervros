@@ -559,6 +559,84 @@ pub(crate) mod tests {
         assert_eq!(out.data["marks"][0]["label"], "dustbin", "{}", out.data);
     }
 
+    /// A robot whose detector marked its last still frame long ago, and whose look service
+    /// answers `answer` after `on_look` ran.
+    fn marked_long_ago(
+        answer: Value,
+        on_look: impl Fn(&FakeRobot) + Send + Sync + 'static,
+    ) -> Arc<FakeRobot> {
+        Arc::new_cyclic(|this: &std::sync::Weak<FakeRobot>| {
+            let this = this.clone();
+            FakeRobot::new()
+                .with_frame("/camera", frame(90.0))
+                .with_frame("/still", frame(30.0))
+                .with_topic("/masks", masks(30.0))
+                .with_service("/canopy/look_now", move |_| {
+                    on_look(
+                        &this
+                            .upgrade()
+                            .expect("the robot is there while it is called"),
+                    );
+                    Ok(answer.clone())
+                })
+        })
+    }
+
+    fn refreshed() -> LookConfig {
+        LookConfig {
+            refresh: Some("/canopy/look_now".to_owned()),
+            ..still_frames("1s")
+        }
+    }
+
+    #[tokio::test]
+    async fn detections_too_old_are_asked_for_anew() {
+        let fake = marked_long_ago(json!({"success": true, "message": ""}), |robot| {
+            robot.set_frame("/still", frame(90.0));
+            robot.set_topic("/masks", masks(90.0));
+        });
+        let robot: Arc<dyn RobotPort> = fake.clone();
+        let look = start(
+            &refreshed(),
+            robot,
+            Arc::new(SnapshotStore::default()),
+            None,
+        );
+        tokio::task::yield_now().await;
+        let out = look.call(json!({})).await;
+        assert_eq!(out.data["marks"][0]["label"], "dustbin", "{}", out.data);
+        assert_eq!(out.data["age_s"], 0.0);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, "/canopy/look_now");
+        assert_eq!(calls[0].1["cameras"], json!(["main"]));
+        assert_eq!(calls[0].1["save"], false);
+        // What it shows now is new enough: nothing is asked.
+        look.call(json!({})).await;
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_look_that_could_not_be_had_says_why() {
+        let fake = marked_long_ago(
+            json!({"success": false, "message": "does the robot stand still?"}),
+            |_| {},
+        );
+        let robot: Arc<dyn RobotPort> = fake;
+        let look = start(
+            &refreshed(),
+            robot,
+            Arc::new(SnapshotStore::default()),
+            None,
+        );
+        tokio::task::yield_now().await;
+        let out = look.call(json!({})).await;
+        assert_eq!(out.data["marks"], json!([]));
+        let why = out.data["no_marks"].as_str().unwrap_or_default();
+        assert!(why.contains("only the frames it reads"), "{why}");
+        assert!(why.contains("does the robot stand still?"), "{why}");
+    }
+
     #[tokio::test]
     async fn masks_of_a_frame_never_kept_are_waited_out_for_the_next() {
         let fake = Arc::new(

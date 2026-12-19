@@ -37,6 +37,10 @@
         "first_seen": {
           "$ref": "#/$defs/builtin_interfaces.Time"
         },
+        "held_by": {
+          "description": "Who holds it, a robot's id or \"robot\" with a single one: it stands nowhere, and its pose is the\nhand's. Empty for an object that stands somewhere.",
+          "type": "string"
+        },
         "id": {
           "description": "Stable for the life of the world file: \"O12\". Never reused after removal.",
           "type": "string"

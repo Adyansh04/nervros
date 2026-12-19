@@ -117,13 +117,15 @@ fn matches(o: &Value, words: &str) -> Option<bool> {
     named(o, crate::mission::check::singular(head)).then_some(false)
 }
 
-/// Each object the world model has under these words, where it stood.
+/// Each object the world model has under these words, where it stood; one in a robot's hand stands
+/// nowhere to go and look.
 fn sightings(seen: &Seen<'_>) -> Vec<Lookout> {
     let words = bare(seen.words);
     seen.objects["objects"]
         .as_array()
         .map_or(&[][..], Vec::as_slice)
         .iter()
+        .filter(|o| text(o, "held_by").is_empty())
         .filter_map(|o| matches(o, &words).map(|exact| (o, exact)))
         .map(|(o, exact)| {
             let at = crate::stamp_s(&o["last_seen"]);
@@ -169,11 +171,17 @@ fn sightings(seen: &Seen<'_>) -> Vec<Lookout> {
         .collect()
 }
 
-/// Where the world model saw it go: the room of each move, newest counting most.
+/// Where the world model saw it go, or a robot put it: the room of each move, newest counting
+/// most.
 fn moves(seen: &Seen<'_>) -> Vec<Lookout> {
     seen.events
         .iter()
-        .filter(|e| matches!(text(e, "kind"), "moved" | "appeared" | "seen_again"))
+        .filter(|e| {
+            matches!(
+                text(e, "kind"),
+                "moved" | "appeared" | "seen_again" | "placed"
+            )
+        })
         .filter(|e| !text(e, "room_id").is_empty())
         .map(|e| {
             let at = crate::stamp_s(&e["stamp"]);
@@ -183,10 +191,10 @@ fn moves(seen: &Seen<'_>) -> Vec<Lookout> {
                 why: format!(
                     "{} {} there {}",
                     text(e, "label"),
-                    if text(e, "kind") == "moved" {
-                        "was moved"
-                    } else {
-                        "turned up"
+                    match text(e, "kind") {
+                        "moved" => "was moved",
+                        "placed" => "was put down",
+                        _ => "turned up",
                     },
                     ago(at, seen.now_s)
                 ),
@@ -421,6 +429,27 @@ mod tests {
         assert_eq!(ranked[0].target, "R3");
         assert_eq!(ranked[0].why, "mug was moved there 60 s ago");
         assert_eq!(ranked.iter().filter(|l| l.target == "R3").count(), 1);
+    }
+
+    #[test]
+    fn a_thing_a_robot_put_down_is_looked_for_there_and_one_in_its_hand_nowhere() {
+        let objects = json!({"objects": [
+            {"id": "O7", "label": "mug", "held_by": "robot", "state": 0, "room_id": "R1",
+             "last_seen": {"sec": NOW - 5.0}, "pose": {"position": {"x": 0.0, "y": 0.0}}}]});
+        let rooms = rooms();
+        let events = [json!({"kind": "placed", "label": "mug", "room_id": "R3",
+                             "position": {"x": 2.0, "y": 0.0}, "stamp": {"sec": NOW - 60.0}})];
+        let ranked = rank(&Seen {
+            words: "mug",
+            objects: &objects,
+            rooms: &rooms,
+            events: &events,
+            robot: None,
+            now_s: NOW,
+            places: &[],
+        });
+        assert_eq!(ranked[0].why, "mug was put down there 60 s ago");
+        assert!(ranked.iter().all(|l| l.target != "O7"));
     }
 
     #[test]
