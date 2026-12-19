@@ -8,7 +8,7 @@ use nervros_ros::{Frame, RobotPort};
 use serde_json::{Value, json};
 
 use super::{Detections, parse_detections};
-use crate::profile::{CameraConfig, LookConfig};
+use crate::profile::{CameraConfig, LookConfig, TopicRef};
 
 /// The most one camera's kept frames may hold, bytes: a 640x480 colour camera at 30 Hz keeps 7 s
 /// within it, past the age a detection is matched at by default.
@@ -23,6 +23,12 @@ const FIRST_FRAME: Duration = Duration::from_secs(5);
 
 /// How often masks are looked for again while waiting for the ones of a kept frame.
 const DETECTION_POLL: Duration = Duration::from_millis(200);
+
+/// The type of the service asked for new detections.
+const LOOK_NOW_TYPE: &str = "canopy_msgs/srv/LookNow";
+
+/// How long past its own limit that service is given to say there was no look.
+const ANSWER_SLACK: Duration = Duration::from_secs(2);
 
 /// Recent frames of one camera, as far back as a detection is matched, and when the newest
 /// arrived.
@@ -99,6 +105,28 @@ impl History {
     }
 }
 
+/// Why no detections can be drawn, and whether the detector's next ones may be.
+struct Missed {
+    why: String,
+    may_pass: bool,
+}
+
+impl Missed {
+    fn for_now(why: String) -> Self {
+        Self {
+            why,
+            may_pass: true,
+        }
+    }
+
+    fn for_good(why: String) -> Self {
+        Self {
+            why,
+            may_pass: false,
+        }
+    }
+}
+
 /// One camera and its recent frames.
 #[derive(Debug)]
 pub struct Camera {
@@ -111,6 +139,8 @@ pub struct Camera {
     pub(crate) detected: Option<Arc<History>>,
     /// Detections of a frame older than this, against the newest, are of another moment.
     pub(crate) max_age: Duration,
+    /// The service asked for new detections when the newest are older.
+    pub(crate) refresh: Option<String>,
     /// At most this many marks, the surest first: a mark's number means one thing in every tool.
     pub(crate) max_marks: usize,
 }
@@ -172,53 +202,98 @@ impl Camera {
         };
         // Just after start-up the newest masks can be of a frame taken before any was kept, and
         // the detector's next ones match: wait for those while masks may still be that old.
-        let deadline = tokio::time::Instant::now() + self.max_age;
+        let mut deadline = tokio::time::Instant::now() + self.max_age;
+        let mut ask = self.refresh.as_deref();
+        let mut refused = String::new();
         loop {
             // Ages count from what the camera shows now, which the wait below moves on.
             let newest = self.newest().unwrap_or_else(|_| Arc::clone(&newest));
-            // A detector may publish less often than any fixed wait; one older than max_age is
-            // refused anyway.
-            let msg = match robot
-                .latest_shared(&topic.topic, &topic.msg_type, self.max_age)
-                .await
-            {
-                Ok(msg) => msg,
-                Err(e) => return unmarked(newest, Some(format!("no detections ({e})"))),
+            // With a service to ask, what is there already decides whether to ask it. Without one,
+            // a detector may publish less often than any fixed wait; detections older than
+            // max_age are refused anyway.
+            let wait = if ask.is_some() {
+                Duration::ZERO
+            } else {
+                self.max_age
             };
-            let dets = parse_detections(&msg);
-            // Either way: detections much newer than the newest frame mean a stalled camera.
-            let age = newest.stamp_s - dets.stamp_s;
-            let stale = age.abs() > self.max_age.as_secs_f64();
-            if stale && (age < 0.0 || self.detected.is_none()) {
-                let why = format!(
-                    "the detections are {:.1} s apart from the camera's newest frame; the \
-                     detector or the camera may be stopped",
-                    age.abs()
-                );
-                return unmarked(newest, Some(why));
+            let missed = match self.matched(robot, topic, &newest, wait).await {
+                Ok((dets, frame, age)) => return (dets, frame, age, None),
+                Err(missed) => missed,
+            };
+            if let Some(service) = ask.take() {
+                if let Err(why) = self.ask_to_look(robot, service).await {
+                    refused = format!("; {service} gave no new look: {why}");
+                }
+                deadline = tokio::time::Instant::now() + self.max_age;
+                continue;
             }
-            if let Some(frame) = self.frame_of(dets.stamp_s).filter(|_| !stale) {
-                let mut dets = dets;
-                dets.instances.sort_by(|a, b| b.score.total_cmp(&a.score));
-                dets.instances.truncate(self.max_marks);
-                return (dets, frame, age, None);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                // A detector of frames of its own, such as a still base's, has none while the
-                // robot moves: old masks are what to expect then, not a fault.
-                let why = if stale {
-                    format!(
-                        "the newest detections are {age:.1} s old: this camera's detector marks \
-                         only the frames it reads, such as ones taken while the robot stands \
-                         still"
-                    )
-                } else {
-                    "the frame the detections came from is no longer kept".to_owned()
-                };
-                return unmarked(newest, Some(why));
+            if !missed.may_pass || tokio::time::Instant::now() >= deadline {
+                return unmarked(newest, Some(missed.why + refused.as_str()));
             }
             tokio::time::sleep(DETECTION_POLL).await;
         }
+    }
+
+    /// The newest detections and the kept frame they were cut from, with that frame's age against
+    /// `newest`, waiting up to `wait` for a first message.
+    async fn matched(
+        &self,
+        robot: &dyn RobotPort,
+        topic: &TopicRef,
+        newest: &Frame,
+        wait: Duration,
+    ) -> Result<(Detections, Arc<Frame>, f64), Missed> {
+        let msg = robot
+            .latest_shared(&topic.topic, &topic.msg_type, wait)
+            .await
+            .map_err(|e| Missed::for_good(format!("no detections ({e})")))?;
+        let mut dets = parse_detections(&msg);
+        // Either way: detections much newer than the newest frame mean a stalled camera.
+        let age = newest.stamp_s - dets.stamp_s;
+        let stale = age.abs() > self.max_age.as_secs_f64();
+        if stale && (age < 0.0 || self.detected.is_none()) {
+            return Err(Missed::for_good(format!(
+                "the detections are {:.1} s apart from the camera's newest frame; the detector \
+                 or the camera may be stopped",
+                age.abs()
+            )));
+        }
+        if stale {
+            // A detector of frames of its own, such as a still base's, has none while the robot
+            // moves: old masks are what to expect then, not a fault.
+            return Err(Missed::for_now(format!(
+                "the newest detections are {age:.1} s old: this camera's detector marks only the \
+                 frames it reads, such as ones taken while the robot stands still"
+            )));
+        }
+        let frame = self.frame_of(dets.stamp_s).ok_or_else(|| {
+            Missed::for_now("the frame the detections came from is no longer kept".to_owned())
+        })?;
+        dets.instances.sort_by(|a, b| b.score.total_cmp(&a.score));
+        dets.instances.truncate(self.max_marks);
+        Ok((dets, frame, age))
+    }
+
+    /// Has canopy look through this camera now; its detector's answer is out once this returns.
+    async fn ask_to_look(&self, robot: &dyn RobotPort, service: &str) -> Result<(), String> {
+        let request = json!({
+            "robot": "",
+            "cameras": [self.name],
+            "also": [],
+            "save": false,
+            "timeout_s": self.max_age.as_secs_f64(),
+        });
+        let answer = robot
+            .call(service, LOOK_NOW_TYPE, request, self.max_age + ANSWER_SLACK)
+            .await
+            .map_err(|e| e.to_string())?;
+        if answer["success"] == true {
+            return Ok(());
+        }
+        Err(answer["message"]
+            .as_str()
+            .unwrap_or("no reason given")
+            .to_owned())
     }
 
     /// The kept frame that detections stamped `stamp_s` were cut from: one its detector reads,
@@ -282,6 +357,7 @@ impl Cameras {
                 history,
                 detected,
                 max_age: look.max_age,
+                refresh: look.refresh.clone(),
                 max_marks: look.max_marks,
             });
         }

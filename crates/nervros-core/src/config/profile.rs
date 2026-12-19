@@ -400,6 +400,10 @@ pub struct LookConfig {
     /// Detections older than this are ignored, and `look` waits this long for the first.
     #[serde(default = "default_look_age", deserialize_with = "duration")]
     pub max_age: Duration,
+    /// A `canopy_msgs/srv/LookNow` service asked for a new look when the newest detections are
+    /// too old: canopy has a working robot's cameras segmented only now and then.
+    #[serde(default)]
+    pub refresh: Option<String>,
     /// What the vision model should know about this camera, such as where it points and how far
     /// it sees, so it does not take a view of the floor for an empty room.
     #[serde(default)]
