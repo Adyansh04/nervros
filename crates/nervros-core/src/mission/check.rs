@@ -419,9 +419,11 @@ pub fn story(events: &[Value], now_s: f64) -> Vec<String> {
             "seen_again" => format!("seen again {ago} ago"),
             "removed" => format!("removed {ago} ago"),
             "merged" => format!("found to be part of {other} {ago} ago"),
+            "picked" => format!("picked up {ago} ago"),
+            "placed" => format!("put down {ago} ago"),
             other => format!("{other} {ago} ago"),
         };
-        if !room.is_empty() && matches!(text(e, "kind"), "appeared" | "moved") {
+        if !room.is_empty() && matches!(text(e, "kind"), "appeared" | "moved" | "placed") {
             let _ = write!(phrase, " in {room}");
         }
         if text(e, "kind") == "appeared" && !other.is_empty() {
@@ -487,7 +489,12 @@ pub fn describe_seen(found: &Value, seen: &Observed, now_s: f64) -> String {
         .into_iter()
         .find(|n| !n.is_empty())
         .unwrap_or("object");
-    let mut line = format!("{label} {}: last seen", text(found, "id"));
+    let held = !text(found, "held_by").is_empty();
+    let mut line = format!(
+        "{label} {}: {}last seen",
+        text(found, "id"),
+        if held { "in a robot's hand, " } else { "" }
+    );
     let age = now_s - seen_at(found);
     if seen_at(found) > 0.0 && (0.0..86_400.0).contains(&age) {
         let _ = write!(line, " {} ago", how_long(age));
@@ -683,6 +690,14 @@ mod tests {
                 "O12 mug: appeared 2 h ago in R2; went missing 60 min ago; removed 30 min ago",
                 "O31 mug: appeared 40 min ago in R3, maybe O12 moved there",
             ]
+        );
+        let carried = [
+            event("O12", "picked", 120.0, "R2", ""),
+            event("O12", "placed", 60.0, "R3", ""),
+        ];
+        assert_eq!(
+            story(&carried, 10_000.0),
+            ["O12 mug: picked up 2 min ago; put down 60 s ago in R3"]
         );
     }
 
