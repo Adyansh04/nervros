@@ -34,7 +34,7 @@ impl Missions {
              starts, so never ask them yourself. Each step names a skill and gives every one of its \
              arguments as {{name, value}}, such as {{\"skill\": \"GoToPlace\", \"args\": \
              [{{\"name\": \"place\", \"value\": \"kitchen\"}}]}}. Use ids from list_places and \
-             find_objects. A walk up to an object that a step must be near is added for you. A \
+             find_objects. Going up to an object that a step must be near is added for you. A \
              step that hands something on gets an id, and a later step takes it as the whole \
              value {{id.name}}: {{\"id\": \"look\", \"skill\": \"FindInView\", ...}} then \
              {{\"name\": \"object_id\", \"value\": \"{{look.object_id}}\"}}. \
@@ -269,5 +269,6 @@ pub(super) fn questioned(concerns: &[Concern]) -> ToolOutcome {
         ),
         data: json!({"ok": false, "concerns": lines}),
         images: Vec::new(),
+        sight: None,
     }
 }

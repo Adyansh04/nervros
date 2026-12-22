@@ -75,6 +75,7 @@ pub fn run(args: &Args) -> Result<()> {
     let main_thread = re_viewer::MainThreadToken::i_promise_i_am_on_the_main_thread();
     let memory_limit = re_memory::MemoryLimit::parse(&args.memory_limit).map_err(|e| anyhow!(e))?;
     re_crash_handler::install_crash_handlers(re_viewer::build_info());
+    nervros_core::contain::end_on_panic();
 
     let runtime = tokio::runtime::Runtime::new().context("starting tokio")?;
     let _entered = runtime.enter();

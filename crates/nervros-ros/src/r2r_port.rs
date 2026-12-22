@@ -22,6 +22,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::lock;
+use crate::parts::Parts;
 use crate::tf::TfBuffer;
 use crate::{
     Endpoint, Frame, Goal, GoalResult, GoalStatus, Graph, GraphDetail, NamesAndTypes, NodeEntities,
@@ -37,6 +38,8 @@ pub struct R2rConfig {
     pub namespace: String,
     /// Time between spins.
     pub spin_period: Duration,
+    /// Follows `/clock`, as does the node parameter of that name.
+    pub use_sim_time: bool,
 }
 
 impl Default for R2rConfig {
@@ -45,6 +48,7 @@ impl Default for R2rConfig {
             node_name: "nervros".to_owned(),
             namespace: String::new(),
             spin_period: Duration::from_millis(5),
+            use_sim_time: false,
         }
     }
 }
@@ -139,11 +143,13 @@ fn conversion(name: &str, e: impl std::fmt::Display) -> RosError {
 
 type Key = (String, String);
 
-/// A message as it arrived.
+/// What a topic says since its newest message arrived.
 #[derive(Debug, Clone)]
 struct Sample {
     at: Instant,
     value: Arc<Value>,
+    /// Until when a read waits for the parts it may lack; see [`Parts`].
+    settles: Option<Instant>,
 }
 
 /// A topic read as JSON, kept subscribed for the next read.
@@ -184,6 +190,8 @@ const IDLE: Duration = Duration::from_mins(1);
 const QUIET: Duration = Duration::from_secs(5);
 /// How many messages of a latched topic a recording asks for: `/tf_static` holds many.
 const LATCHED_DEPTH: usize = 100;
+/// How many messages a topic read in parts queues: its publishers may speak at once.
+const PARTS_DEPTH: usize = 10;
 
 /// A running r2r node.
 pub struct R2rPort {
@@ -487,12 +495,18 @@ impl R2rPort {
             s.as_ref()
                 .is_some_and(|s| max_age.is_none_or(|max| s.at.elapsed() <= max))
         };
-        let answer = match tokio::time::timeout(wait, rx.wait_for(fresh)).await {
-            Ok(Ok(s)) => s.as_ref().map(|s| Arc::clone(&s.value)),
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut answer = match tokio::time::timeout_at(deadline, rx.wait_for(fresh)).await {
+            Ok(Ok(s)) => s.clone(),
             _ => None,
         };
+        if let Some(settles) = answer.as_ref().and_then(|s| s.settles) {
+            let whole = |s: &Option<Sample>| s.as_ref().is_some_and(|s| s.settles.is_none());
+            let _ = tokio::time::timeout_at(deadline.min(settles.into()), rx.wait_for(whole)).await;
+            answer.clone_from(&rx.borrow());
+        }
         // Nothing came because nothing could be read: say why rather than that nothing came.
-        answer.ok_or_else(|| {
+        answer.map(|s| s.value).ok_or_else(|| {
             let why = lock(&self.json)
                 .get(topic)
                 .and_then(|t| lock(&t.undecodable).clone());
@@ -583,11 +597,13 @@ fn spin(
         tracing::warn!(error = %e, "TF listener not started");
         to_rosout(&format!("TF listener not started: {e}"));
     }
-    // Launched with `use_sim_time:=true`, the clock follows `/clock` as an rclcpp node's does.
-    let sim_time = matches!(
-        lock(&node.params).get("use_sim_time").map(|p| &p.value),
-        Some(r2r::ParameterValue::Bool(true))
-    );
+    // Asked for, or launched with `use_sim_time:=true`, the clock follows `/clock` as an rclcpp
+    // node's does.
+    let sim_time = config.use_sim_time
+        || matches!(
+            lock(&node.params).get("use_sim_time").map(|p| &p.value),
+            Some(r2r::ParameterValue::Bool(true))
+        );
     if sim_time && let Err(e) = node.get_time_source().enable_sim_time(&mut node) {
         tracing::warn!(error = %e, "simulated time not followed");
         to_rosout(&format!("simulated time not followed: {e}"));
@@ -888,7 +904,13 @@ fn subscribe_json(
         .map(endpoints)
         .unwrap_or_default();
     let blind = publishers.is_empty();
-    let qos = auto_qos(node, &topic, 1, 1);
+    let mut parts = Parts::of(ty, publishers.len());
+    // What a subscription made again carries over stands until each part of it is said again.
+    if let (Some(parts), Some(carried)) = (&mut parts, &*tx.borrow()) {
+        parts.add(carried.at, Arc::clone(&carried.value));
+    }
+    let depth = if parts.is_some() { PARTS_DEPTH } else { 1 };
+    let qos = auto_qos(node, &topic, depth, depth);
     let mut stream = node
         .subscribe_untyped(&topic, ty, qos)
         .map_err(|e| type_error(ty, &e))?;
@@ -899,10 +921,13 @@ fn subscribe_json(
                 () = tx.closed() => break,
                 msg = stream.next() => match msg {
                     Some(Ok(v)) => {
-                        tx.send_replace(Some(Sample {
-                            at: Instant::now(),
-                            value: Arc::new(v),
-                        }));
+                        let (at, mut value) = (Instant::now(), Arc::new(v));
+                        let mut settles = None;
+                        if let Some(parts) = &mut parts {
+                            value = parts.add(at, value);
+                            settles = parts.settles();
+                        }
+                        tx.send_replace(Some(Sample { at, value, settles }));
                     }
                     Some(Err(e)) => {
                         // Once per subscription, not at the topic's rate; a read says why.

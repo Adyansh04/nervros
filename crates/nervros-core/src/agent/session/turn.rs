@@ -4,14 +4,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde_json::json;
+
 use super::Shared;
 use super::calls::Caller;
 use super::event::Event;
-use super::window::{condense_after_overflow, fit_window, preamble, report_context};
-use crate::llm::{AgentSource, History, LoopTool};
+use super::window::{condense_after_overflow, fit_window, report_context};
+use crate::contain::contained;
+use crate::llm::{AgentSource, History, LoopTool, ToolReply};
 use crate::providers::Role;
 use crate::providers::router::Need;
-use crate::tools::Registry;
+use crate::tools::{Registry, Status};
 use crate::{llm, lock};
 
 /// Each model call's cost, to the log and to `used`, the context gauge's count; `answered` notes
@@ -138,8 +141,12 @@ pub(super) struct TurnFlags {
     pub(super) acted: AtomicBool,
     /// What each act did, for the history when the reply after it is lost.
     pub(super) done: Mutex<Vec<String>>,
-    /// Something started that reports back later, so no more tools are offered.
+    /// Something started that reports back later, so no more tools can be called.
     pub(super) started: Arc<AtomicBool>,
+    /// The model under way sees an image in a tool's result.
+    pub(super) sees: AtomicBool,
+    /// The calls running now are the turn's last: the model must answer after them.
+    pub(super) last_calls: Arc<AtomicBool>,
 }
 
 /// This turn's tools, each call going through the guard and recorded in `flags`.
@@ -162,13 +169,25 @@ fn loop_tools(
                     let (tool, shared, flags) =
                         (Arc::clone(&tool), Arc::clone(&shared), Arc::clone(&flags));
                     Box::pin(async move {
-                        let caller = Caller::Model;
-                        shared.invoke(&tool, turn, args, &flags, caller).await
+                        let call = shared.invoke(&tool, turn, args, &flags, Caller::Model);
+                        contained(call).await.unwrap_or_else(|why| crashed(&why))
                     })
                 }),
             }
         })
         .collect()
+}
+
+/// What the model reads of a call that crashed.
+fn crashed(why: &str) -> ToolReply {
+    tracing::error!(why, "a tool crashed");
+    json!({
+        "status": Status::Failed.as_str(),
+        "message": format!(
+            "the tool crashed ({why}), so what it did is not known: check before trying it again"
+        ),
+    })
+    .into()
 }
 
 /// Logs the turn's start and what started it, and gives the text the model gets.
@@ -209,13 +228,20 @@ async fn ask(
     (turn, text, tools): (u64, &str, &[LoopTool]),
     history: &History,
 ) -> (Result<String, llm::LlmError>, History, u64) {
-    let system = preamble(shared);
-    // The reasoning in the history is the last turn's model's, and only it takes it back.
-    let theirs = lock(&shared.answered_by).as_deref() != Some(model);
+    // The reasoning in the history is the last turn's model's, and only it takes it back, or
+    // another of its provider's that sorts out for itself what it can read.
+    let theirs = lock(&shared.answered_by).as_deref().is_none_or(|last| {
+        last != model && !(source.binds_reasoning(last) && source.binds_reasoning(model))
+    });
     let mut tries = 0;
     let mut updated = history.clone();
     if theirs {
         updated.drop_reasoning();
+    }
+    let sees = source.sees_results(model);
+    flags.sees.store(sees, Ordering::SeqCst);
+    if !sees {
+        updated.drop_images();
     }
     // A try only appends: the next one starts from the same messages without copying them again.
     let start = updated.len();
@@ -224,10 +250,11 @@ async fn ask(
         let used = Arc::new(AtomicU64::new(0));
         let answered = Arc::new(AtomicBool::new(false));
         let setup = llm::TurnSetup {
-            preamble: &system,
+            preamble: &shared.config.preamble,
             max_turns: shared.config.max_model_calls,
             tools,
             started: Arc::clone(&flags.started),
+            last_calls: Arc::clone(&flags.last_calls),
             window: source.context(model),
             on_call: Some(costs(shared, turn, model, &used, &answered)),
             delta: Some(deltas(shared, turn, &answered)),
@@ -326,8 +353,6 @@ pub(super) async fn run_turn(
     };
     let mut candidates = source.candidates(Role::Routine, need).into_iter();
     let mut history = history;
-    // A stale look or listing would otherwise go with every call of every later turn.
-    history.mask();
     fit_window(
         &shared,
         &source,
@@ -359,10 +384,11 @@ pub(super) async fn run_turn(
         let window = source.context(&model);
         let last = candidates.as_slice().is_empty();
         lock(&shared.steer_heard).clear();
-        let (result, mut updated, used) = ask(
+        let said = history.with_notes(&text, &shared.config.notes);
+        let (result, updated, used) = ask(
             (&model, last),
             (&shared, &source, &flags),
-            (turn, &text, &tools),
+            (turn, &said, &tools),
             &history,
         )
         .await;
@@ -377,7 +403,6 @@ pub(super) async fn run_turn(
                 if let Some(window) = window {
                     report_context(&shared, &tools, &updated, used, window);
                 }
-                updated.trim(shared.config.history_max);
                 return Some(updated);
             }
             Err(e) => {

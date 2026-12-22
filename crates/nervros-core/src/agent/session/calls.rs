@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ use super::event::{Event, NotApproved};
 use super::turn::TurnFlags;
 use super::{Shared, millis};
 use crate::guard::{Decision, Refusal, RuleAction};
+use crate::llm::{ImageInput, ToolReply};
 use crate::lock;
 use crate::tools::{Assessment, Lane, Resource, Risk, Status, Tool, ToolOutcome, ToolSpec};
 
@@ -30,32 +31,54 @@ pub(super) struct Approved {
     pub(super) resources: Vec<Resource>,
 }
 
+/// Told with the result of what started something that reports back.
+const STARTED: &str = "It runs now and reports when it ends. You cannot call another tool in this \
+    reply: tell the operator what you started.";
+/// Told with the results of a turn's last tool calls.
+const OUT_OF_STEPS: &str = "You cannot call another tool: this request is out of steps. Answer the \
+    operator in plain words with what you found, and what is left to do.";
+
 /// The same failure this many times in a row in a turn is stuck, not unlucky.
 const STUCK_AFTER: u32 = 3;
 
 /// Ends a tool call's chip however the call ends: a stop or the turn's time limit drops the
-/// call before it returns.
+/// call before it returns, and so does a crash in it.
 struct Calling<'a> {
     shared: &'a Shared,
+    flags: &'a TurnFlags,
     turn: u64,
     call: u64,
     tool: String,
     started: Instant,
+    /// The tool was called, and it is one that may move the robot or change something.
+    acting: AtomicBool,
     done: bool,
 }
 
 impl Drop for Calling<'_> {
     fn drop(&mut self) {
-        if !self.done {
-            self.shared.emit(Event::ToolFinished {
-                turn: self.turn,
-                call: self.call,
-                tool: std::mem::take(&mut self.tool),
-                status: Status::Stopped,
-                message: "stopped before it finished".to_owned(),
-                ms: millis(self.started.elapsed()),
-            });
+        if self.done {
+            return;
         }
+        let (status, message) = if std::thread::panicking() {
+            (Status::Failed, "it crashed")
+        } else {
+            (Status::Stopped, "stopped before it finished")
+        };
+        let tool = std::mem::take(&mut self.tool);
+        // It may have done what it was asked: the next model must not ask for it again.
+        if self.acting.load(Ordering::SeqCst) {
+            self.flags.acted.store(true, Ordering::SeqCst);
+            lock(&self.flags.done).push(format!("{tool}: {message}, so what it did is not known"));
+        }
+        self.shared.emit(Event::ToolFinished {
+            turn: self.turn,
+            call: self.call,
+            tool,
+            status,
+            message: message.to_owned(),
+            ms: millis(self.started.elapsed()),
+        });
     }
 }
 
@@ -93,7 +116,13 @@ impl Drop for Held {
 }
 
 impl Shared {
-    async fn run(&self, tool: &Arc<dyn Tool>, args: Value, resources: &[Resource]) -> ToolOutcome {
+    async fn run(
+        &self,
+        tool: &Arc<dyn Tool>,
+        args: Value,
+        resources: &[Resource],
+        (lane, calling): (Lane, &Calling<'_>),
+    ) -> ToolOutcome {
         let mut held = Held(None, false);
         if !resources.is_empty() {
             match self.guard.lock(resources) {
@@ -101,6 +130,9 @@ impl Shared {
                 Err(r) => return ToolOutcome::refused(r.message),
             }
         }
+        calling
+            .acting
+            .store(lane != Lane::Observe, Ordering::SeqCst);
         let out = tool.call(args).await;
         held.1 = true;
         out
@@ -141,7 +173,7 @@ impl Shared {
         spec: &ToolSpec,
         args: Value,
         reason: String,
-        caller: Caller,
+        (caller, calling): (Caller, &Calling<'_>),
     ) -> ToolOutcome {
         if caller == Caller::Model && self.denials.load(Ordering::SeqCst) >= DENIAL_BREAK {
             return ToolOutcome::refused(format!(
@@ -174,7 +206,8 @@ impl Shared {
                 "the robot was disarmed while this waited for approval; nothing ran",
             );
         }
-        self.run(tool, a.args, &a.resources).await
+        self.run(tool, a.args, &a.resources, (spec.lane(), calling))
+            .await
     }
 
     /// What the model is told of a request that did not run, and why, in so many words: a small
@@ -258,7 +291,7 @@ impl Shared {
         args: Value,
         flags: &TurnFlags,
         caller: Caller,
-    ) -> Value {
+    ) -> ToolReply {
         let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
         // The stop is never held up: no budget, loop breaker, rule or argument check applies.
         let stopping = self.stop.as_ref().is_some_and(|s| Arc::ptr_eq(s, tool));
@@ -309,13 +342,15 @@ impl Shared {
         });
         let mut calling = Calling {
             shared: self,
+            flags,
             turn,
             call,
             tool: spec.name.clone(),
             started: Instant::now(),
+            acting: AtomicBool::new(false),
             done: false,
         };
-        let outcome = match early {
+        let mut outcome = match early {
             Some(out) => out,
             None if stopping => {
                 self.guard.note_stop();
@@ -336,11 +371,16 @@ impl Shared {
                         (Some(what), None) => what,
                         (None, _) => reason,
                     };
-                    self.approved_run(tool, &spec, args, reason, caller).await
+                    self.approved_run(tool, &spec, args, reason, (caller, &calling))
+                        .await
                 }
-                Decision::Allow => self.run(tool, args, &spec.resources).await,
+                Decision::Allow => {
+                    let running = (spec.lane(), &calling);
+                    self.run(tool, args, &spec.resources, running).await
+                }
             },
         };
+        let image = self.show(&mut outcome, caller, flags).await;
         self.took_effect(&spec, &outcome, flags);
         calling.done = true;
         self.emit(Event::ToolFinished {
@@ -351,7 +391,41 @@ impl Shared {
             message: crate::tools::clip(&outcome.message, 2000),
             ms: millis(calling.started.elapsed()),
         });
-        self.for_model(&spec.name, &outcome, caller)
+        ToolReply {
+            data: self.for_model(&spec.name, &outcome, caller, flags),
+            image,
+        }
+    }
+
+    /// Has the model see what a tool saw: the image itself where it sees images in results, and
+    /// else in the words of a vision model, asked about it.
+    async fn show(
+        &self,
+        outcome: &mut ToolOutcome,
+        caller: Caller,
+        flags: &TurnFlags,
+    ) -> Option<ImageInput> {
+        let sight = outcome
+            .sight
+            .take()
+            .filter(|_| caller == Caller::Model && outcome.status.ok())?;
+        if flags.sees.load(Ordering::SeqCst) {
+            outcome.data["frame"] = json!("in this result: look at it yourself");
+            return Some(sight.image);
+        }
+        let ask = sight.ask?;
+        let seen = match &self.config.eyes {
+            Some(eyes) => eyes.see(&ask, sight.image).await,
+            None => Err("no vision model is set up to look at images".to_owned()),
+        };
+        match seen {
+            Ok((answer, model)) => {
+                outcome.data["answer"] = json!(crate::tools::from_world(&answer));
+                outcome.data["seen_by"] = json!(model);
+            }
+            Err(why) => outcome.data["not_seen"] = json!(why),
+        }
+        None
     }
 
     /// Notes what a call did for the turn, and shows its images.
@@ -376,9 +450,16 @@ impl Shared {
         }
     }
 
-    /// What the model reads of an outcome: what the operator said meanwhile, and whether the turn
-    /// is stuck, go in fields of their own, past the cut of the message, so they always reach it.
-    fn for_model(&self, tool: &str, outcome: &ToolOutcome, caller: Caller) -> Value {
+    /// What the model reads of an outcome: what the operator said meanwhile, whether the turn is
+    /// stuck and that it must answer now go in fields of their own, past the cut of the message,
+    /// so they always reach it.
+    fn for_model(
+        &self,
+        tool: &str,
+        outcome: &ToolOutcome,
+        caller: Caller,
+        flags: &TurnFlags,
+    ) -> Value {
         let mut out = outcome.for_model(self.config.result_chars);
         if caller == Caller::Model {
             let said = std::mem::take(&mut *lock(&self.steer));
@@ -395,6 +476,12 @@ impl Shared {
                 "came back the same {n} times in a row: do not try it again; tell the operator \
                  what is stuck"
             ));
+        }
+        // Told nothing, a small model writes its next tool call as text.
+        if flags.started.load(Ordering::SeqCst) {
+            out["next"] = json!(STARTED);
+        } else if flags.last_calls.load(Ordering::SeqCst) {
+            out["next"] = json!(OUT_OF_STEPS);
         }
         out
     }

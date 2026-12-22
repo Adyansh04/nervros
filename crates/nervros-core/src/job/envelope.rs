@@ -115,16 +115,16 @@ fn skill_risk(catalog: &Catalog, name: &str) -> Risk {
     }
 }
 
-/// A skill's risk, from what it holds: the arms are manipulation, the base motion.
+/// A skill's risk, from what it holds: the base is motion, and anything else an arm, whatever the
+/// executor calls it.
 #[must_use]
 pub fn risk_of(skill: &Skill) -> Risk {
-    let holds = |r: &str| skill.resources.iter().any(|x| x == r);
-    if holds("left_arm") || holds("right_arm") {
+    if skill.resources.iter().any(|r| r != "base") {
         Risk::Manipulation
-    } else if holds("base") {
-        Risk::Motion
-    } else {
+    } else if skill.resources.is_empty() {
         Risk::Observe
+    } else {
+        Risk::Motion
     }
 }
 

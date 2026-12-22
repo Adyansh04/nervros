@@ -102,12 +102,12 @@ fn straight(
                 {
                     format!(
                         "{} stays inside the keep-out zone `{}`, where the robot stands: \
-                         walk it out",
+                         move it out",
                         step.summary, zone.name
                     )
                 } else {
                     format!(
-                        "{} would {} after {d:.1} m: walk less, or around it",
+                        "{} would {} after {d:.1} m: go less far, or around it",
                         step.summary,
                         zone.broken_by()
                     )
@@ -141,7 +141,7 @@ fn blind_walk(start: Option<Pose>, metres: f64, zones: &Zones) -> Option<String>
     let Some((x, y, _)) = start else {
         return Some(
             "starts where the robot's place on the map is unknown, so it cannot be checked \
-             against the keep-out zones: walk to a place first"
+             against the keep-out zones: go to a place first"
                 .to_owned(),
         );
     };
@@ -155,7 +155,7 @@ fn blind_walk(start: Option<Pose>, metres: f64, zones: &Zones) -> Option<String>
         format!("within {metres:.1} m of the zone `{}`", zone.name)
     };
     Some(format!(
-        "starts facing a way the plan cannot tell, {near}: walk to a place with a heading first"
+        "starts facing a way the plan cannot tell, {near}: go to a place with a heading first"
     ))
 }
 

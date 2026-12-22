@@ -11,10 +11,13 @@ use async_trait::async_trait;
 use nervros_ros::RobotPort;
 use serde_json::{Value, json};
 
-use crate::profile::Profile;
+use crate::profile::{Profile, WorldConfig};
 use crate::tools::{Risk, Tool, ToolKind, ToolOutcome, ToolSpec};
 
 const SERVICE_WAIT: Duration = Duration::from_secs(5);
+
+/// Where a simulator sends its time.
+const CLOCK: &str = "/clock";
 
 /// One line of the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +55,9 @@ pub async fn run(profile: &Profile, robot: &dyn RobotPort) -> Vec<Check> {
         Ok(Err(e)) => report(false, format!("interface files: {e}")),
         Err(e) => report(false, format!("interface files: {e}")),
     }
+    if let Some(check) = clock_check(profile.ros.use_sim_time, robot).await {
+        report(check.ok, check.what);
+    }
     // A robot that is down answers no service: waited for together, that is one wait, not one
     // per service.
     let tools = futures::future::join_all(profile.tools.iter().map(|t| async move {
@@ -84,57 +90,92 @@ pub async fn run(profile: &Profile, robot: &dyn RobotPort) -> Vec<Check> {
         }
     }
     if let Some(m) = &profile.mission {
-        let mut services = vec![
-            (
-                "validate",
-                &m.validate,
-                "nervros_interfaces/srv/ValidateMission",
-            ),
-            ("catalog", &m.catalog, "nervros_interfaces/srv/GetCatalog"),
-            ("stop", &m.stop, "nervros_interfaces/srv/StopAll"),
-        ];
-        // Each optional service the profile names is one the agent will call.
-        let optional = [
-            ("pause", &m.pause, "nervros_interfaces/srv/PauseMission"),
-            (
-                "preview",
-                &m.preview,
-                "nervros_interfaces/srv/PreviewMission",
-            ),
-            (
-                "define_skill",
-                &m.define_skill,
-                "nervros_interfaces/srv/DefineSkill",
-            ),
-            (
-                "forget_skill",
-                &m.forget_skill,
-                "nervros_interfaces/srv/ForgetSkill",
-            ),
-            ("lend", &m.lend, "nervros_interfaces/srv/LendResources"),
-        ];
-        for (what, name, ty) in optional {
-            if let Some(name) = name {
-                services.push((what, name, ty));
-            }
-        }
-        let answered = futures::future::join_all(
-            services
-                .iter()
-                .map(|(_, name, ty)| robot.service_available(name, ty, SERVICE_WAIT)),
-        )
-        .await;
-        for ((what, name, _), ok) in services.iter().zip(answered) {
-            report(ok, format!("mission {what} {name}"));
-        }
+        out.extend(mission_checks(m, robot).await);
     }
     out.extend(crate::integrations::discover(profile, robot).await);
     out
 }
 
-/// One line per `[world]` topic, whether it is on the graph, and one for the history service.
+/// A line per service of the executor, whether it answers.
+async fn mission_checks(m: &crate::profile::MissionConfig, robot: &dyn RobotPort) -> Vec<Check> {
+    let mut services = vec![
+        (
+            "validate",
+            &m.validate,
+            "nervros_interfaces/srv/ValidateMission",
+        ),
+        ("catalog", &m.catalog, "nervros_interfaces/srv/GetCatalog"),
+        ("stop", &m.stop, "nervros_interfaces/srv/StopAll"),
+    ];
+    // Each optional service the profile names is one the agent will call.
+    let optional = [
+        ("pause", &m.pause, "nervros_interfaces/srv/PauseMission"),
+        (
+            "preview",
+            &m.preview,
+            "nervros_interfaces/srv/PreviewMission",
+        ),
+        (
+            "define_skill",
+            &m.define_skill,
+            "nervros_interfaces/srv/DefineSkill",
+        ),
+        (
+            "forget_skill",
+            &m.forget_skill,
+            "nervros_interfaces/srv/ForgetSkill",
+        ),
+        ("lend", &m.lend, "nervros_interfaces/srv/LendResources"),
+    ];
+    for (what, name, ty) in optional {
+        if let Some(name) = name {
+            services.push((what, name, ty));
+        }
+    }
+    answering("mission", services, robot).await
+}
+
+/// A line per service of `part`, each given by what it is for, its name and its type.
+async fn answering(
+    part: &str,
+    services: Vec<(&str, &String, &str)>,
+    robot: &dyn RobotPort,
+) -> Vec<Check> {
+    let asked = services.into_iter().map(|(what, name, ty)| async move {
+        Check {
+            ok: robot.service_available(name, ty, SERVICE_WAIT).await,
+            what: format!("{part} {what} {name}"),
+        }
+    });
+    futures::future::join_all(asked).await
+}
+
+/// Whether NervROS is on the clock the robot's nodes are: simulated time where something publishes
+/// it. None for a robot on the wall clock, which has none to check.
+async fn clock_check(use_sim_time: bool, robot: &dyn RobotPort) -> Option<Check> {
+    let published = !robot.endpoints(CLOCK).await.ok()?.publishers.is_empty();
+    let (ok, what) = match (use_sim_time, published) {
+        (false, false) => return None,
+        (true, true) => (true, format!("simulated time from {CLOCK}")),
+        (true, false) => (
+            false,
+            format!("nothing publishes {CLOCK}, and [ros] use_sim_time follows it"),
+        ),
+        (false, true) => (
+            false,
+            format!(
+                "{CLOCK} is published, but [ros] use_sim_time is off: what the world model saw is \
+                 aged by the wall clock"
+            ),
+        ),
+    };
+    Some(Check { ok, what })
+}
+
+/// One line per `[world]` topic, whether it is on the graph, and one per service, whether it
+/// answers.
 async fn world_checks(
-    world: &crate::profile::WorldConfig,
+    world: &WorldConfig,
     robot: &dyn RobotPort,
     has_topic: &impl Fn(&str) -> bool,
 ) -> Vec<Check> {
@@ -154,15 +195,15 @@ async fn world_checks(
             })
         })
         .collect();
-    if let Some(history) = &world.history {
-        let ok = robot
-            .service_available(history, "canopy_msgs/srv/ObjectHistory", SERVICE_WAIT)
-            .await;
-        out.push(Check {
-            ok,
-            what: format!("world history {history}"),
-        });
-    }
+    let services = [
+        ("history", &world.history, WorldConfig::HISTORY_TYPE),
+        ("approach", &world.approach, WorldConfig::APPROACH_TYPE),
+    ];
+    let named = services
+        .into_iter()
+        .filter_map(|(what, name, ty)| Some((what, name.as_ref()?, ty)))
+        .collect();
+    out.extend(answering("world", named, robot).await);
     out
 }
 
@@ -358,7 +399,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_world_model_topic_and_the_history_get_a_line() {
+    async fn each_world_model_topic_and_service_gets_a_line() {
         let profile = Profile::from_toml(
             r#"
             [robot]
@@ -367,18 +408,39 @@ mod tests {
             rooms = { topic = "/rooms", type = "canopy_msgs/msg/RoomArray" }
             objects = { topic = "/objects", type = "canopy_msgs/msg/WorldObjectArray" }
             history = "/object_history"
+            approach = "/approach"
             [models]
             file = "m.toml"
             "#,
             std::path::Path::new("nervros.toml"),
         )
         .unwrap();
-        let robot = FakeRobot::new().with_topic("/rooms", serde_json::json!({}));
+        let robot = FakeRobot::new()
+            .with_topic("/rooms", serde_json::json!({}))
+            .with_service("/approach", |_| Ok(serde_json::json!({})));
         let checks = run(&profile, &robot).await;
         let line = |w: &str| checks.iter().find(|c| c.what.contains(w)).unwrap().ok;
         assert!(line("world rooms /rooms"));
         assert!(!line("world objects /objects"));
         assert!(!line("world history /object_history"));
+        assert!(line("world approach /approach"));
+    }
+
+    #[tokio::test]
+    async fn a_clock_the_profile_does_not_follow_or_nobody_sends_fails_its_line() {
+        let quiet = FakeRobot::new();
+        let simulated = FakeRobot::new().with_endpoints(
+            CLOCK,
+            nervros_ros::TopicEndpoints {
+                publishers: vec![nervros_ros::Endpoint::default()],
+                subscribers: Vec::new(),
+            },
+        );
+        assert_eq!(clock_check(false, &quiet).await, None);
+        let ok = |c: Option<Check>| c.map(|c| c.ok);
+        assert_eq!(ok(clock_check(true, &simulated).await), Some(true));
+        assert_eq!(ok(clock_check(true, &quiet).await), Some(false));
+        assert_eq!(ok(clock_check(false, &simulated).await), Some(false));
     }
 
     #[tokio::test]

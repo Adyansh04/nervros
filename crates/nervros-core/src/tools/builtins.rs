@@ -12,7 +12,7 @@ use nervros_ros::RobotPort;
 use serde_json::{Value, json};
 
 use crate::guard::Guard;
-use crate::mission::held_by;
+use crate::mission::hands::Hands;
 use crate::profile::{MissionConfig, Profile, TopicRef};
 use crate::tools::{Risk, Tool, ToolOutcome, ToolSpec};
 
@@ -193,7 +193,8 @@ pub struct RobotState {
     robot: Arc<dyn RobotPort>,
     frames: (String, String),
     rooms: Option<TopicRef>,
-    executor_state: Option<String>,
+    /// The executor's state, and the hands it speaks of.
+    executor: Option<(String, Hands)>,
     guard: Arc<Guard>,
 }
 
@@ -216,7 +217,10 @@ impl RobotState {
                 profile.ros.base_frame.clone(),
             ),
             rooms: profile.world.as_ref().and_then(|w| w.rooms.clone()),
-            executor_state: profile.mission.as_ref().map(|m| m.state.clone()),
+            executor: profile
+                .mission
+                .as_ref()
+                .map(|m| (m.state.clone(), m.hands.clone())),
             guard,
         }
     }
@@ -232,8 +236,8 @@ impl Tool for RobotState {
         let mut out = json!({"armed": self.guard.armed()});
         // The rooms and the executor's state are read together: each can wait its full time.
         let state = async {
-            match &self.executor_state {
-                Some(topic) => Some(
+            match &self.executor {
+                Some((topic, hands)) => Some(
                     self.robot
                         .latest_fresh(
                             topic,
@@ -241,7 +245,8 @@ impl Tool for RobotState {
                             Duration::from_secs(1),
                             crate::mission::STATE_FRESH,
                         )
-                        .await,
+                        .await
+                        .map(|state| (state, hands)),
                 ),
                 None => None,
             }
@@ -259,13 +264,11 @@ impl Tool for RobotState {
             Err(e) => out["pose_error"] = Value::String(e.to_string()),
         }
         match state {
-            Some(Ok(state)) => {
+            Some(Ok((state, hands))) => {
                 let field = |k: &str| state[k].clone();
                 out["executor"] = json!({
                     "mission": field("mission_id"),
                     "step": field("mission_step"),
-                    "holding_left": held_by(&state, "left"),
-                    "holding_right": held_by(&state, "right"),
                     "resources_held": field("resources_held"),
                     "stopped": field("stopped"),
                     // A pause is the operator's, made without the model: it reads it here.
@@ -276,6 +279,9 @@ impl Tool for RobotState {
                     "tilt_deg": field("tilt_deg"),
                     "teleop": field("teleop"),
                 });
+                for (hand, held) in hands.all(&state) {
+                    out["executor"][format!("holding_{hand}")] = Value::String(held);
+                }
             }
             Some(Err(_)) => {
                 out["executor"] = json!("not heard from lately: its state is unknown");

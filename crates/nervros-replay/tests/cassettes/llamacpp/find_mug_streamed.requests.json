@@ -1,0 +1,14 @@
+{
+  "interactions": [
+    {
+      "index": 1,
+      "changes": [
+        {
+          "path": "/messages/3/content",
+          "recorded": "{\"objects\":[{\"id\":\"O12\",\"label\":\"red mug\",\"room\":\"kitchen\"}]}",
+          "sent": "{\"objects\":[{\"id\":\"O4471\",\"label\":\"red mug\",\"room\":\"kitchen\"}]}"
+        }
+      ]
+    }
+  ]
+}

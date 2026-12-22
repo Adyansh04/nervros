@@ -6,7 +6,7 @@ description: Use when an arm move or a pick fails because MoveIt finds no plan o
 # The arm cannot reach
 
 1. Call `arm_check` with `reach` for the object, once with each arm: which arm reaches, if either.
-   If neither does, the robot stands too far or too low: walk to the object first, then check
+   If neither does, the robot stands too far or too low: go to the object first, then check
    again.
 2. Call `arm_check` with `preview`. "The goal is in a collision" or "the arm starts in a
    collision" means something in MoveIt's planning scene is in the way.

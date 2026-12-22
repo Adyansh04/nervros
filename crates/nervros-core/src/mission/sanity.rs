@@ -4,8 +4,8 @@
 //! `TurnInPlace(degrees=-90)` for "turn left"; only an eval caught it.
 //!
 //! The rules speak only when the words are plain. "Go back to the start" is a place, not a
-//! direction, so `back` counts only beside a distance; two distances in one request are not
-//! summed, and "right now" is not a side.
+//! direction, so `back` is one only with a distance of its own; two distances in one request are
+//! not summed, and "right now" is not a side.
 
 use std::fmt::Write as _;
 
@@ -72,7 +72,36 @@ struct Asked {
     degrees: Option<f64>,
     backward: Option<bool>,
     metres: Option<f64>,
+    /// The robot is to come back after it: the side, the way and the amounts are the way out's.
+    and_back: bool,
     arm: Option<Side>,
+}
+
+impl Asked {
+    /// How many of a request's moves its side or way is about: all, or the first when the robot is
+    /// to come back.
+    fn one_way(&self) -> usize {
+        if self.and_back { 1 } else { usize::MAX }
+    }
+
+    /// How far `moves` (negative the other way) go in all, or for a robot that is to come back at
+    /// the end of each, when none of these is `want` give or take `spare`.
+    fn misses(&self, want: f64, spare: f64, moves: &[f64]) -> Option<f64> {
+        if !self.and_back {
+            let total: f64 = moves.iter().map(|m| m.abs()).sum();
+            return ((total - want).abs() > spare).then_some(total);
+        }
+        let mut at = 0.0;
+        let mut farthest: f64 = 0.0;
+        for m in moves {
+            at += m;
+            if (f64::abs(at) - want).abs() <= spare {
+                return None;
+            }
+            farthest = farthest.max(at.abs());
+        }
+        Some(farthest)
+    }
 }
 
 /// The concerns about `steps` for `request`, for the skills `skills` names: turns, then walks,
@@ -143,7 +172,7 @@ fn turns(asked: &Asked, skill: &TurnSkill, steps: &[PlannedStep], out: &mut Vec<
         Side::Right
     };
     if let Some(side) = asked.turn {
-        for &(s, degrees) in &turns {
+        for &(s, degrees) in turns.iter().take(asked.one_way()) {
             if degrees != 0.0 && (degrees > 0.0) != (side == positive) {
                 out.push(Concern::new(
                     &s.id,
@@ -153,7 +182,8 @@ fn turns(asked: &Asked, skill: &TurnSkill, steps: &[PlannedStep], out: &mut Vec<
                         side.name(),
                         positive.name()
                     ),
-                    Some((arg, (-degrees).to_string())),
+                    // The turn back would have to change with it.
+                    (!asked.and_back).then(|| (arg, (-degrees).to_string())),
                 ));
             }
         }
@@ -161,10 +191,10 @@ fn turns(asked: &Asked, skill: &TurnSkill, steps: &[PlannedStep], out: &mut Vec<
     let Some(want) = asked.degrees.filter(|_| !turns.is_empty()) else {
         return;
     };
-    let total: f64 = turns.iter().map(|(_, d)| d.abs()).sum();
-    if (total - want).abs() <= (want * 0.1).max(15.0) {
+    let amounts: Vec<f64> = turns.iter().map(|(_, d)| *d).collect();
+    let Some(got) = asked.misses(want, (want * 0.1).max(15.0), &amounts) else {
         return;
-    }
+    };
     // One turn of at most half a turn can simply be set; more takes another step.
     let fix = match turns.as_slice() {
         [(s, degrees)] if want <= 180.0 => {
@@ -175,7 +205,11 @@ fn turns(asked: &Asked, skill: &TurnSkill, steps: &[PlannedStep], out: &mut Vec<
     };
     out.push(Concern::new(
         fix.as_ref().map_or("", |(s, _)| s.id.as_str()),
-        format!("the operator asked for {want} degrees, but the turns add up to {total}"),
+        if asked.and_back {
+            format!("the operator asked for {want} degrees and back, but the turns go to {got}")
+        } else {
+            format!("the operator asked for {want} degrees, but the turns add up to {got}")
+        },
         fix.map(|(_, f)| f),
     ));
 }
@@ -191,16 +225,16 @@ fn walks(asked: &Asked, skill: &WalkSkill, steps: &[PlannedStep], out: &mut Vec<
         .collect();
     if let Some(backward) = asked.backward {
         let way = |b: bool| if b { "backward" } else { "forward" };
-        for &(s, walks_backward, _) in &walks {
+        for &(s, walks_backward, _) in walks.iter().take(asked.one_way()) {
             if walks_backward != backward {
                 out.push(Concern::new(
                     &s.id,
                     format!(
-                        "the operator said {}, but this step walks {}",
+                        "the operator said {}, but this step goes {}",
                         way(backward),
                         way(walks_backward)
                     ),
-                    Some((skill.direction.as_str(), way(backward).to_owned())),
+                    (!asked.and_back).then(|| (skill.direction.as_str(), way(backward).to_owned())),
                 ));
             }
         }
@@ -208,10 +242,13 @@ fn walks(asked: &Asked, skill: &WalkSkill, steps: &[PlannedStep], out: &mut Vec<
     let Some(want) = asked.metres.filter(|_| !walks.is_empty()) else {
         return;
     };
-    let total: f64 = walks.iter().map(|(_, _, m)| m).sum();
-    if (total - want).abs() <= (want * 0.25).max(0.15) {
+    let amounts: Vec<f64> = walks
+        .iter()
+        .map(|&(_, backward, m)| if backward { -m } else { m })
+        .collect();
+    let Some(got) = asked.misses(want, (want * 0.25).max(0.15), &amounts) else {
         return;
-    }
+    };
     let fix = match walks.as_slice() {
         [(s, ..)] if (0.1..=skill.max_m).contains(&want) => {
             Some((*s, (skill.metres.as_str(), want.to_string())))
@@ -220,7 +257,11 @@ fn walks(asked: &Asked, skill: &WalkSkill, steps: &[PlannedStep], out: &mut Vec<
     };
     out.push(Concern::new(
         fix.as_ref().map_or("", |(s, _)| s.id.as_str()),
-        format!("the operator asked for {want} m, but the walks add up to {total} m"),
+        if asked.and_back {
+            format!("the operator asked for {want} m and back, but the moves go {got} m")
+        } else {
+            format!("the operator asked for {want} m, but the moves add up to {got} m")
+        },
         fix.map(|(_, f)| f),
     ));
 }
@@ -301,15 +342,10 @@ fn read(request: &str) -> Asked {
     }
 
     asked.metres = single(&words, &METRES).or_else(|| single(&words, &CM).map(|cm| cm / 100.0));
-    let distance = words
-        .iter()
-        .any(|w| METRES.contains(&w.as_str()) || CM.contains(&w.as_str()));
+    let (back_off, come_back) = backs(&words);
+    asked.and_back = come_back || has("return") || has("original");
     let forward = has("forward") || has("forwards") || has("ahead");
-    let backward = has("backward")
-        || has("backwards")
-        || has("reverse")
-        || pair("back", "up")
-        || (has("back") && distance);
+    let backward = has("backward") || has("backwards") || has("reverse") || back_off;
     asked.backward = match (forward, backward) {
         (true, false) => Some(false),
         (false, true) => Some(true),
@@ -346,6 +382,27 @@ fn sides(words: &[String]) -> (bool, bool) {
         }
     }
     (left, right)
+}
+
+/// Whether "back" appears as a direction, with "up", "off" or a distance of its own ("back half a
+/// metre", "1 m back"), and whether as the way back ("turn back", "and come back to me").
+fn backs(words: &[String]) -> (bool, bool) {
+    let unit = |w: &String| METRES.contains(&w.as_str()) || CM.contains(&w.as_str());
+    let (mut direction, mut returning) = (false, false);
+    for (i, _) in words.iter().enumerate().filter(|(_, w)| *w == "back") {
+        let next = words.get(i + 1).map_or("", String::as_str);
+        let far = words[i + 1..]
+            .iter()
+            .take_while(|w| !matches!(w.as_str(), "and" | "then" | "to" | "again"))
+            .any(unit);
+        let far_before = i > 0 && unit(&words[i - 1]) && !matches!(next, "to" | "again");
+        if far || far_before || matches!(next, "up" | "off" | "away") {
+            direction = true;
+        } else {
+            returning = true;
+        }
+    }
+    (direction, returning)
 }
 
 /// The one number before one of `units`, as in "90 degrees", "two metres" or "half a metre";
@@ -883,6 +940,54 @@ mod tests {
             )),
             [("s1".into(), "direction".into(), "backward".into())]
         );
+    }
+
+    #[test]
+    fn a_way_back_is_not_part_of_what_was_asked() {
+        let turns = |degrees: &[&str]| degrees.iter().map(|d| turn(d)).collect::<Vec<_>>();
+        for request in [
+            "Turn left 60 degrees, then turn back.",
+            "turn left by 60° and back again",
+            "Turn left 60 degrees and return to your original heading",
+        ] {
+            assert!(
+                check(request, &turns(&["60", "-60"])).is_empty(),
+                "{request}"
+            );
+            // Out by another way or another amount.
+            for wrong in [["-60", "60"], ["120", "-120"]] {
+                let concerns = check(request, &turns(&wrong));
+                assert_eq!(concerns.len(), 1, "{request} {wrong:?}: {concerns:?}");
+                assert!(concerns[0].fix.is_none(), "the turn back would not match");
+            }
+        }
+        let far = "Turn left 270 degrees, look, and turn back";
+        assert!(check(far, &turns(&["180", "90", "-180", "-90"])).is_empty());
+
+        let there = walk("s1", "forward", "2.0");
+        let backward = [there.clone(), walk("s2", "backward", "2.0")];
+        let turned = [there.clone(), turn("180"), walk("s3", "forward", "2.0")];
+        for request in [
+            "Go forward 2 metres and come back",
+            "walk 2 m forward, turn around and come back to me",
+        ] {
+            assert!(check(request, &backward).is_empty(), "{request}");
+            assert!(check(request, &turned).is_empty(), "{request}");
+            let short = [walk("s1", "forward", "1.0"), walk("s2", "backward", "1.0")];
+            assert_eq!(check(request, &short).len(), 1, "{request}");
+        }
+        // "Back" with a distance of its own stays a direction.
+        for request in [
+            "Go back 2 metres",
+            "move back by about 2 m",
+            "2 metres back",
+        ] {
+            let forward = std::slice::from_ref(&there);
+            assert_eq!(check(request, forward).len(), 1, "{request}");
+        }
+        // The way to a place is none.
+        let place = "Go back to the kitchen and stop 2 metres from the fridge";
+        assert!(check(place, &[there]).is_empty());
     }
 
     #[test]

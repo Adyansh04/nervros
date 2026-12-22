@@ -5,7 +5,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use super::priors::{room_type, rooms_for};
+use super::priors::{is_surface, room_type, rooms_for, stands_on_floor};
 use crate::builtins::holds;
 use crate::mission::check::named;
 use crate::profile::PlaceConfig;
@@ -16,12 +16,20 @@ const DAY_S: f64 = 86_400.0;
 /// What each metre to walk takes off a lookout's score: a near room beats a far one of the same
 /// odds, a far sighting still beats a near guess.
 const PER_METRE: f64 = 0.01;
+/// How near a table or shelf a named place that faces it is for the robot to see it from there, m.
+const FROM_PLACE_M: f64 = 1.0;
+/// What each further table or shelf of a room counts of the one before it: the thing lies on one
+/// of them, and the next room should not wait for all.
+const FURTHER: f64 = 0.9;
 
 /// A place to look.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Lookout {
     /// What to walk to: an object's or a room's id, as `GoToPlace` takes it.
     pub target: String,
+    /// What the target is, for a table or shelf to look at: "coffee table".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
     /// Why look there, for the operator: "a mug was seen there 3 h ago".
     pub why: String,
     /// The room it is in, when known.
@@ -32,6 +40,13 @@ pub struct Lookout {
     /// Where it is on the map, when known.
     #[serde(skip)]
     pub xy: Option<(f64, f64)>,
+}
+
+impl Lookout {
+    /// The target as the operator reads it: "coffee table O12".
+    pub(super) fn at(&self) -> String {
+        format!("{} {}", self.label, self.target).trim().to_owned()
+    }
 }
 
 /// What a search is ranked from.
@@ -162,6 +177,7 @@ fn sightings(seen: &Seen<'_>) -> Vec<Lookout> {
             let sure = if exact { 1.0 } else { 0.6 };
             Lookout {
                 target: text(o, "id").to_owned(),
+                label: String::new(),
                 why,
                 room: text(o, "room_id").to_owned(),
                 score: f64::from(u8::from(live)) + sure * weight * fresh(at, seen.now_s),
@@ -188,6 +204,7 @@ fn moves(seen: &Seen<'_>) -> Vec<Lookout> {
             let p = &e["position"];
             Lookout {
                 target: text(e, "room_id").to_owned(),
+                label: String::new(),
                 why: format!(
                     "{} {} there {}",
                     text(e, "label"),
@@ -207,10 +224,17 @@ fn moves(seen: &Seen<'_>) -> Vec<Lookout> {
 }
 
 /// Every room: those such things are usually in first, each counting more the less of it the
-/// camera has seen, since a seen room would have shown the thing. A room with named places in it
-/// is looked at from each of them: from its middle the cameras see little of what is on a table.
+/// camera has seen, since a seen room would have shown the thing. From its middle the cameras see
+/// little of what is on a table, so a room is looked at from each named place in it and from
+/// before each other table and shelf, and from its middle only when it has none of them or the
+/// thing stands on the floor.
 fn rooms(seen: &Seen<'_>) -> Vec<Lookout> {
     let usual = rooms_for(seen.words);
+    let surfaces = if stands_on_floor(seen.words) {
+        Vec::new()
+    } else {
+        surfaces(seen)
+    };
     seen.rooms["rooms"]
         .as_array()
         .map_or(&[][..], Vec::as_slice)
@@ -243,32 +267,84 @@ fn rooms(seen: &Seen<'_>) -> Vec<Lookout> {
             } else {
                 why
             };
-            let room = text(r, "id").to_owned();
-            let inside: Vec<Lookout> = seen
+            let room = text(r, "id");
+            let look = |target: &str, label: &str, xy, share: f64| Lookout {
+                target: target.to_owned(),
+                label: label.to_owned(),
+                why: why.clone(),
+                room: room.to_owned(),
+                score: odds * unseen * share,
+                xy,
+            };
+            let mut out: Vec<Lookout> = seen
                 .places
                 .iter()
                 .filter(|p| holds(&r["outline"], p.pose.x, p.pose.y))
-                .map(|p| Lookout {
-                    target: p.name.clone(),
-                    why: why.clone(),
-                    room: room.clone(),
-                    score: odds * unseen,
-                    xy: Some((p.pose.x, p.pose.y)),
-                })
+                .map(|p| look(&p.name, "", Some((p.pose.x, p.pose.y)), 1.0))
                 .collect();
-            if !inside.is_empty() {
-                return inside;
+            let first = i32::from(!out.is_empty());
+            let others = surfaces.iter().filter(|s| s.room == room);
+            out.extend(
+                (first..)
+                    .zip(others)
+                    .map(|(n, s)| look(s.id, s.label, Some(s.xy), FURTHER.powi(n))),
+            );
+            if out.is_empty() {
+                let c = &r["centroid"];
+                out.push(look(room, "", c["x"].as_f64().zip(c["y"].as_f64()), 1.0));
             }
-            let c = &r["centroid"];
-            vec![Lookout {
-                target: room.clone(),
-                why,
-                room,
-                score: odds * unseen,
-                xy: c["x"].as_f64().zip(c["y"].as_f64()),
-            }]
+            out
         })
         .collect()
+}
+
+/// Something in a room that things lie on.
+struct Surface<'a> {
+    id: &'a str,
+    label: &'a str,
+    room: &'a str,
+    xy: (f64, f64),
+    size: (f64, f64),
+}
+
+/// The tables and shelves no named place looks at, and what else the world model has seen things
+/// lie on, the largest first. A tray on a table is looked at with the table.
+fn surfaces<'a>(seen: &Seen<'a>) -> Vec<Surface<'a>> {
+    let objects = seen.objects["objects"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let holding: std::collections::BTreeSet<&str> =
+        objects.iter().map(|o| text(o, "support_id")).collect();
+    let mut out: Vec<Surface<'a>> = objects
+        .iter()
+        .filter(|o| o["state"].as_u64().unwrap_or(0) == 0)
+        .filter(|o| text(o, "support_id").is_empty() && text(o, "held_by").is_empty())
+        .filter(|o| is_surface(text(o, "label")) || holding.contains(text(o, "id")))
+        .filter_map(|o| {
+            let (p, size) = (&o["pose"]["position"], &o["size"]);
+            Some(Surface {
+                id: Some(text(o, "id")).filter(|id| !id.is_empty())?,
+                label: text(o, "label"),
+                room: text(o, "room_id"),
+                xy: p["x"].as_f64().zip(p["y"].as_f64())?,
+                size: size["x"]
+                    .as_f64()
+                    .zip(size["y"].as_f64())
+                    .unwrap_or_default(),
+            })
+        })
+        .filter(|s| !seen.places.iter().any(|p| looks_at(p, s)))
+        .collect();
+    out.sort_by(|a, b| (b.size.0 * b.size.1).total_cmp(&(a.size.0 * a.size.1)));
+    out
+}
+
+/// Whether a robot at `place` has `surface` before it.
+fn looks_at(place: &PlaceConfig, surface: &Surface<'_>) -> bool {
+    let (dx, dy) = (surface.xy.0 - place.pose.x, surface.xy.1 - place.pose.y);
+    let away = dx.hypot(dy);
+    let ahead = dx * place.pose.yaw.cos() + dy * place.pose.yaw.sin();
+    away < surface.size.0.hypot(surface.size.1) / 2.0 + FROM_PLACE_M && ahead > 0.5 * away
 }
 
 #[cfg(test)]
@@ -450,6 +526,92 @@ mod tests {
         });
         assert_eq!(ranked[0].why, "mug was put down there 60 s ago");
         assert!(ranked.iter().all(|l| l.target != "O7"));
+    }
+
+    /// A living room with a bookshelf, a coffee table that holds a tray and a vase, an armchair a
+    /// book was seen on, a table long gone, and an office with nothing in it.
+    fn furnished() -> (Value, Value) {
+        let object = |id: &str, label: &str, x: f64, side: f64, on: &str| {
+            json!({"id": id, "label": label, "room_id": "R1", "state": 0, "support_id": on,
+                   "pose": {"position": {"x": x, "y": 0.0}}, "size": {"x": side, "y": side}})
+        };
+        let mut gone = object("O7", "dining table", 3.0, 2.0, "");
+        gone["state"] = json!(1);
+        let objects = json!({"objects": [
+            object("O1", "bookshelf", 1.0, 0.5, ""),
+            object("O2", "coffee table", 3.0, 1.0, ""),
+            object("O3", "tray", 3.0, 0.4, "O2"),
+            object("O4", "vase", 3.0, 0.1, "O3"),
+            object("O5", "armchair", 2.0, 0.8, ""),
+            object("O6", "book", 2.0, 0.2, "O5"),
+            gone]});
+        let square = json!({"points": [{"x": 0.0, "y": -2.0}, {"x": 4.0, "y": -2.0},
+                                       {"x": 4.0, "y": 2.0}, {"x": 0.0, "y": 2.0}]});
+        let rooms = json!({"rooms": [
+            {"id": "R1", "type": "living_room", "outline": square, "floor_coverage": 0.5,
+             "centroid": {"x": 2.0, "y": 0.0}},
+            {"id": "R2", "type": "office", "centroid": {"x": 8.0, "y": 0.0},
+             "floor_coverage": 0.5}]});
+        (objects, rooms)
+    }
+
+    #[test]
+    fn a_small_thing_is_looked_for_at_a_rooms_tables_and_shelves_the_largest_first() {
+        let (objects, rooms) = furnished();
+        let seen = Seen {
+            words: "my wallet",
+            objects: &objects,
+            rooms: &rooms,
+            events: &[],
+            robot: None,
+            now_s: NOW,
+            places: &[],
+        };
+        let ranked = rank(&seen);
+        let at: Vec<String> = ranked.iter().map(Lookout::at).collect();
+        assert_eq!(at, ["coffee table O2", "armchair O5", "bookshelf O1", "R2"]);
+        assert!(
+            ranked[0].why.contains("the living room"),
+            "{}",
+            ranked[0].why
+        );
+        // A dog is on none of them.
+        let dog = Seen {
+            words: "the dog",
+            ..seen
+        };
+        assert_eq!(order(&dog), ["R1", "R2"]);
+    }
+
+    #[test]
+    fn a_table_a_named_place_faces_is_looked_at_from_that_place() {
+        let (objects, rooms) = furnished();
+        let place = |x: f64, yaw: f64| PlaceConfig {
+            name: "table_side".to_owned(),
+            aliases: Vec::new(),
+            frame: "map".to_owned(),
+            pose: crate::profile::PlacePose { x, y: 0.0, yaw },
+            near: Vec::new(),
+        };
+        // At the coffee table and too far from the armchair behind it, first facing them, then
+        // turned away.
+        let places = [place(3.9, std::f64::consts::PI)];
+        let seen = Seen {
+            words: "wallet",
+            objects: &objects,
+            rooms: &rooms,
+            events: &[],
+            robot: None,
+            now_s: NOW,
+            places: &places,
+        };
+        assert_eq!(order(&seen), ["table_side", "O5", "O1", "R2"]);
+        let turned = [place(3.9, 0.0)];
+        let seen = Seen {
+            places: &turned,
+            ..seen
+        };
+        assert_eq!(order(&seen), ["table_side", "O2", "O5", "O1", "R2"]);
     }
 
     #[test]

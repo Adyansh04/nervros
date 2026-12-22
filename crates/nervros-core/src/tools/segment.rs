@@ -461,14 +461,13 @@ impl SegmentTool {
         };
         // Tens of milliseconds of pixels: off the threads that serve the stop.
         let (outlined, source) = (regions.clone(), Arc::clone(&frame));
-        let (img, drawn, jpeg) = tokio::task::spawn_blocking(move || {
+        let (img, drawn, jpeg) = crate::contain::blocking(move || {
             let img = source.to_rgb().map_err(|e| e.to_string())?;
             let drawn = draw(&img, &outlined, view);
             let jpeg = crate::vision::jpeg(&drawn)?;
             Ok::<_, String>((img, drawn.dimensions(), jpeg))
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         let listed: Vec<Value> = regions
             .iter()
             .enumerate()

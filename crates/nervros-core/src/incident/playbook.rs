@@ -130,6 +130,10 @@ pub struct Check {
     /// A node that runs twice under one name, or `*` for any.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub node_duplicated: String,
+    /// For `node_duplicated`: nodes that may run twice, such as one a library starts in every
+    /// process that uses it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<String>,
     /// `[target, source]`: no transform links them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tf_missing: Vec<String>,
@@ -163,7 +167,10 @@ pub(crate) enum Test {
         at_least: usize,
     },
     NodeMissing(String),
-    NodeDuplicated(String),
+    NodeDuplicated {
+        name: String,
+        except: Vec<String>,
+    },
     TfMissing {
         target: String,
         source: String,
@@ -203,7 +210,7 @@ impl Test {
             // The log is /rosout's, which the profile may keep from being read too.
             Self::Log { .. } => crate::watch::readable("/rosout", read_deny),
             Self::NodeMissing(_)
-            | Self::NodeDuplicated(_)
+            | Self::NodeDuplicated { .. }
             | Self::TfMissing { .. }
             | Self::Failure(_) => Ok(()),
         }
@@ -268,7 +275,10 @@ impl Check {
             return Ok(Test::NodeMissing(self.node_missing.clone()));
         }
         if !self.node_duplicated.is_empty() {
-            return Ok(Test::NodeDuplicated(self.node_duplicated.clone()));
+            return Ok(Test::NodeDuplicated {
+                name: self.node_duplicated.clone(),
+                except: self.except.clone(),
+            });
         }
         if !self.tf_missing.is_empty() {
             let (target, source) = pair(&self.tf_missing, "tf_missing")?;

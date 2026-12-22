@@ -217,8 +217,8 @@ impl Arms {
     }
 
     /// What the hand of `group` holds by the executor's state: an object id,
-    /// [`crate::mission::UNKNOWN_HELD`], or empty for nothing. Empty where no executor holds the
-    /// arms.
+    /// [`crate::mission::hands::UNKNOWN_HELD`], or empty for nothing. Empty where no executor
+    /// holds the arms.
     ///
     /// # Errors
     ///
@@ -227,11 +227,7 @@ impl Arms {
         let Some(mission) = &self.profile.mission else {
             return Ok(String::new());
         };
-        let side = if group.contains("left") {
-            "left"
-        } else {
-            "right"
-        };
+        let hand = mission.hands.of_group(group);
         // Fresh only: a stale "nothing held" from before a pick would let a full hand open.
         let state = self
             .robot
@@ -242,8 +238,11 @@ impl Arms {
                 crate::mission::STATE_FRESH,
             )
             .await
-            .map_err(|e| format!("what the {side} hand holds is not known: {e}"))?;
-        Ok(crate::mission::held_by(&state, side))
+            .map_err(|e| {
+                let hand = crate::mission::hands::in_words(hand);
+                format!("what the {hand} holds is not known: {e}")
+            })?;
+        Ok(mission.hands.held(&state, hand).unwrap_or_default())
     }
 
     /// The path constraint a hand of `group` moves under, turned as `turned`: what it holds stays
@@ -633,6 +632,11 @@ impl Integration for MoveIt {
 
     fn status(&self) -> Vec<String> {
         self.watcher.parts()
+    }
+
+    fn lasting(&self) -> Vec<String> {
+        // The headline alone: the arms move, and take and leave things, with every mission.
+        self.watcher.parts().into_iter().take(1).collect()
     }
 
     fn attach(&self, session: &crate::session::SessionHandle) {

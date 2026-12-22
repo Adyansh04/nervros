@@ -177,6 +177,7 @@ pub fn connect(profile: &Profile) -> Result<Arc<dyn RobotPort>, StartError> {
     }
     let config = nervros_ros::R2rConfig {
         node_name: profile.ros.node_name.clone(),
+        use_sim_time: profile.ros.use_sim_time,
         ..nervros_ros::R2rConfig::default()
     };
     Ok(Arc::new(
@@ -227,12 +228,10 @@ fn seeing_tools(
     if let Some(look) = profile.look.clone() {
         let cameras = Cameras::start(&look, &robot).map_err(StartError::Look)?;
         seen_by = Some(Arc::clone(&cameras));
-        let eyes: Arc<dyn crate::look::Eyes> = Arc::clone(&llm) as Arc<dyn crate::look::Eyes>;
         let look_tool = Arc::new(LookTool::new(
             Arc::clone(&cameras),
             Arc::clone(&robot),
             Arc::clone(&snapshots),
-            Some(eyes),
         ));
         looked_by = Some(Arc::clone(&look_tool));
         registry.add(look_tool)?;
@@ -264,8 +263,7 @@ fn seeing_tools(
         None => None,
     };
     if let Some(editor) = &editor {
-        let eyes: Arc<dyn crate::look::Eyes> = Arc::clone(&llm) as Arc<dyn crate::look::Eyes>;
-        for tool in crate::editor::tools(editor, &robot, &snapshots, Some(eyes)) {
+        for tool in crate::editor::tools(editor, &robot, &snapshots) {
             registry.add(tool)?;
         }
     }
@@ -401,7 +399,7 @@ type MissionPort = (Arc<dyn RobotPort>, Option<crate::profile::MissionConfig>);
 /// too, with their tools, and what runs missions.
 fn zone_and_stack_tools(
     profile: &Profile,
-    robot: &Arc<dyn RobotPort>,
+    (robot, schemas): (&Arc<dyn RobotPort>, &Arc<dyn SchemaSource>),
     (ledger, places, guard, llm): (&Path, &Arc<crate::places::Places>, &Arc<Guard>, &Arc<Llm>),
     registry: &mut Registry,
 ) -> Result<(Arc<crate::zones::Zones>, Arc<Integrations>, MissionPort), StartError> {
@@ -420,6 +418,7 @@ fn zone_and_stack_tools(
         places,
         ledger,
         llm,
+        schemas,
     });
     for tool in integrations.tools() {
         registry.add(tool)?;
@@ -939,7 +938,7 @@ pub fn start_with(
     let places = place_tools(&profile, &robot, ledger, &mut registry)?;
     let stack_parts = (ledger, &places, &guard, &llm);
     let (zones, integrations, port) =
-        zone_and_stack_tools(&profile, &robot, stack_parts, &mut registry)?;
+        zone_and_stack_tools(&profile, (&robot, &schemas), stack_parts, &mut registry)?;
     let goals = integrations.goals();
     robot_tools(&profile, &robot, (&schemas, &guard), goals, &mut registry)?;
     let (watches, incidents) = debug_tools(&profile, (&robot, &schemas), ledger, &mut registry)?;
@@ -974,6 +973,7 @@ pub fn start_with(
         pending_file,
         history_file: options.history,
         resume: options.resume,
+        eyes: Some(Arc::clone(&llm) as Arc<dyn crate::look::Eyes>),
         ..session_config(
             &profile,
             &skills,

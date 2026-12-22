@@ -57,6 +57,9 @@ jobs:
       - name: Clippy
         run: source scripts/ros-env.sh && cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
+        env:
+          # A request that differs from its recording and its kept difference fails the replay.
+          RIG_CASSETTE_SNAPSHOTS: check
         run: source scripts/ros-env.sh && cargo test --workspace
       - name: Disk left
         if: always()

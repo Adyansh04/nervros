@@ -15,8 +15,8 @@ use super::sanity::{Concern, Verdict};
 use super::tool::{concern_line, questioned};
 use super::{
     CATALOG_RETRY, CRITIC_TIMEOUT, KEPT_PLANS, MAX_PLAN_ATTEMPTS, MIN_HASH_PREFIX, Missions,
-    PREVIEW_TIMEOUT, SERVICE_TIMEOUT, STATE, STATE_FRESH, WORLD_WAIT, advice, held_by, ledger,
-    plan, preview, sanity,
+    PREVIEW_TIMEOUT, SERVICE_TIMEOUT, STATE, STATE_FRESH, WORLD_WAIT, advice, ledger, plan,
+    preview, sanity,
 };
 use crate::lock;
 use crate::session::Event;
@@ -94,7 +94,7 @@ impl Missions {
             .filter(|r| !r.is_empty())
             .unwrap_or("the robot says so");
         Some(format!(
-            "the robot cannot walk now: {reason}. Tell the operator; plan no walk until they say it is fixed"
+            "the robot cannot move now: {reason}. Tell the operator; plan no move until they say it is fixed"
         ))
     }
 
@@ -201,9 +201,10 @@ impl Missions {
                 })
                 .unwrap_or_default()
         };
-        let holding = ["left", "right"]
-            .into_iter()
-            .map(|arm| (arm.to_owned(), held_by(&seen.state, arm)))
+        let holding = seen
+            .hands
+            .all(&seen.state)
+            .map(|(hand, held)| (hand.to_owned(), held))
             .collect();
         World {
             places: self.places.all(),
@@ -596,6 +597,7 @@ impl Missions {
             data,
             message,
             images: Vec::new(),
+            sight: None,
         }
     }
 
@@ -760,11 +762,13 @@ impl Missions {
             .ok()
             .map(|t| (t.translation[0], t.translation[1]));
         Observed {
+            now_s: self.robot.ros_now_s(),
             pose,
             places: self.places.all(),
             rooms,
             objects,
             state,
+            hands: self.config.hands.clone(),
             arms,
         }
     }
@@ -778,6 +782,7 @@ impl Missions {
             self.latest(world.and_then(|w| w.objects.as_ref()).filter(|_| objects)),
         );
         Observed {
+            now_s: self.robot.ros_now_s(),
             places: self.places.all(),
             rooms,
             objects,

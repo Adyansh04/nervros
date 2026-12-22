@@ -1,15 +1,16 @@
-//! The Robot tab: how the robot is (upright, able to walk, what each hand holds, where it is and
+//! The Robot tab: how the robot is (able to move, what each hand holds, where it is and
 //! in which room, its motors and battery when it reports them), and driving it by hand.
 //!
 //! Driving goes through the executor, which owns the base: it refuses while a mission runs,
 //! clamps and ramps each command, and stops the base when commands pause, so a closed window or
 //! a dropped link stops the robot too.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::theme;
-use nervros_core::mission::held_by;
+use nervros_core::mission::hands::{Hands, in_words};
 use nervros_core::profile::Profile;
 use nervros_ros::{Publisher, RobotPort, lock};
 use rerun::external::egui::{self, Key, RichText};
@@ -28,6 +29,8 @@ pub type Pose = (f64, f64, f64);
 pub struct Status {
     /// The executor's `RobotState`.
     pub state: Option<Value>,
+    /// The hands it speaks of.
+    pub hands: Hands,
     pub pose: Option<Pose>,
     /// The world model's rooms message.
     pub rooms: Option<Value>,
@@ -268,12 +271,12 @@ fn state_section(ui: &mut egui::Ui, status: &Status) {
     };
     let can_move = state["can_move"].as_bool().unwrap_or(true);
     let (colour, text) = if can_move {
-        (theme::SUCCESS, "Upright and able to walk".to_owned())
+        (theme::SUCCESS, "Able to move".to_owned())
     } else {
         (
             theme::ERROR,
             format!(
-                "Cannot walk: {}",
+                "Cannot move: {}",
                 state["cannot_move_reason"].as_str().unwrap_or("it says so")
             ),
         )
@@ -283,7 +286,7 @@ fn state_section(ui: &mut egui::Ui, status: &Status) {
         ui.label(RichText::new(text).strong().color(colour));
     });
     ui.add_space(6.0);
-    let mut facts: Vec<(&str, String)> = Vec::new();
+    let mut facts: Vec<(Cow<'_, str>, String)> = Vec::new();
     if let Some((x, y, yaw)) = status.pose {
         let room = status
             .rooms
@@ -296,15 +299,14 @@ fn state_section(ui: &mut egui::Ui, status: &Status) {
             })
             .unwrap_or_default();
         facts.push((
-            "Where",
+            "Where".into(),
             format!("x {x:.2}, y {y:.2}, facing {:.0}°{room}", yaw.to_degrees()),
         ));
     }
     if let Some(tilt) = state["tilt_deg"].as_f64().filter(|t| t.is_finite()) {
-        facts.push(("Tilt", format!("{tilt:.0}° from upright")));
+        facts.push(("Tilt".into(), format!("{tilt:.0}° from upright")));
     }
-    for (hand, key) in [("left", "Left hand"), ("right", "Right hand")] {
-        let held = held_by(state, hand);
+    for (hand, held) in status.hands.all(state) {
         let text = if held.is_empty() {
             "free".to_owned()
         } else {
@@ -314,13 +316,13 @@ fn state_section(ui: &mut egui::Ui, status: &Status) {
                 .map_or_else(String::new, |n| format!(" ({n})"));
             format!("holds {held}{name}")
         };
-        facts.push((key, text));
+        facts.push((crate::chat::capitalise(&in_words(hand)).into(), text));
     }
     if let Some(step) = state["mission_step"].as_str().filter(|s| !s.is_empty()) {
-        facts.push(("Mission", format!("running, at {step}")));
+        facts.push(("Mission".into(), format!("running, at {step}")));
     }
     if let Some((motor, celsius)) = status.motors.as_ref().and_then(hottest) {
-        facts.push(("Motors", format!("hottest {motor}, {celsius:.0} °C")));
+        facts.push(("Motors".into(), format!("hottest {motor}, {celsius:.0} °C")));
     }
     if let Some(battery) = &status.battery {
         let percent = battery["percentage"].as_f64().filter(|p| p.is_finite());
@@ -332,7 +334,7 @@ fn state_section(ui: &mut egui::Ui, status: &Status) {
             (None, None) => String::new(),
         };
         if !text.is_empty() {
-            facts.push(("Battery", text));
+            facts.push(("Battery".into(), text));
         }
     }
     // Rows, not a grid: a grid lays its rows over each other on the frame it first shows.
@@ -432,7 +434,7 @@ fn drive_section(ui: &mut egui::Ui, status: &Status, drive: &mut Drive) {
         return;
     }
     ui.label(
-        RichText::new("Hold W S to walk, A D to turn, Q E to step sideways, or hold a button.")
+        RichText::new("Hold W S to drive, A D to turn, Q E to go sideways, or hold a button.")
             .size(13.0)
             .color(theme::DIM),
     );
@@ -454,9 +456,9 @@ fn drive_section(ui: &mut egui::Ui, status: &Status, drive: &mut Drive) {
                     held[axis] = sign;
                 }
             };
-            pad(ui, "Q · step left", 1, 1.0);
+            pad(ui, "Q · go left", 1, 1.0);
             pad(ui, "W · forward", 0, 1.0);
-            pad(ui, "E · step right", 1, -1.0);
+            pad(ui, "E · go right", 1, -1.0);
             ui.end_row();
             pad(ui, "A · turn left", 2, 1.0);
             pad(ui, "S · back", 0, -1.0);
@@ -502,6 +504,7 @@ mod tests {
                 json!({"can_move": true, "tilt_deg": 2.4, "holding_left": "",
                 "holding_right": "O17", "message": "", "mission_step": "", "teleop": true}),
             ),
+            hands: Hands::default(),
             pose: Some((1.2, 2.5, std::f64::consts::FRAC_PI_2)),
             rooms: Some(rooms),
             names: [("O17".to_owned(), "red mug".to_owned())].into(),

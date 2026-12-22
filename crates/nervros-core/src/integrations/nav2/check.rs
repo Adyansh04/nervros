@@ -10,8 +10,9 @@ use nervros_ros::RobotPort;
 use serde_json::{Value, json};
 
 use super::Nav2Config;
+use super::shapes::{Shapes, cost_in};
 use super::status::Watcher;
-use crate::integrations::{Spot, locate, stamped};
+use crate::integrations::{Spot, stamped, stand_at};
 use crate::places::Places;
 use crate::profile::Profile;
 use crate::tools::{Risk, Tool, ToolOutcome, ToolSpec};
@@ -20,8 +21,6 @@ use crate::zones::{Rule, Zone, Zones};
 /// The planner may take a while on a large map.
 const PLAN_WAIT: Duration = Duration::from_secs(15);
 const COST_WAIT: Duration = Duration::from_secs(3);
-/// How far from an object's box a path is planned to.
-const BESIDE_M: f64 = 0.5;
 /// Nav2's costs: no obstacle near, inside the inflation, inscribed, lethal, unknown.
 const INSCRIBED: f64 = 253.0;
 const LETHAL: f64 = 254.0;
@@ -36,6 +35,7 @@ pub(super) struct NavCheck {
     places: Arc<Places>,
     zones: Arc<Zones>,
     watcher: Arc<Watcher>,
+    shapes: Shapes,
 }
 
 impl NavCheck {
@@ -43,21 +43,21 @@ impl NavCheck {
         config: &Nav2Config,
         profile: &Profile,
         (robot, places, zones): (Arc<dyn RobotPort>, Arc<Places>, Arc<Zones>),
-        watcher: Arc<Watcher>,
+        (watcher, shapes): (Arc<Watcher>, Shapes),
     ) -> Self {
         let spec = ToolSpec::new(
             "nav_check",
-            "Asks Nav2 without moving the robot. path: whether it can walk to a place, a room, an \
+            "Asks Nav2 without moving the robot. path: whether it can get to a place, a room, an \
              object or x and y on the map, how far it is, about how long it takes, and which \
              zones the way crosses (from where it stands, or from from_place); the planned way \
              is drawn in the 3D view. cost: how close to an obstacle a spot is in Nav2's \
-             costmap. Not while Nav2 is walking: a path request would cut into its own planner.",
+             costmap. Not while Nav2 is on its way: a path request would cut into its own planner.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["path", "cost"]},
                     "place": {"type": "string", "description": "A named place"},
-                    "room": {"type": "string", "description": "A room's id or name"},
+                    "room": {"type": "string", "description": "A room's id or name; the spot to stand at in it"},
                     "object": {"type": "string", "description": "An object's id from find_objects; the spot beside it"},
                     "x": {"type": "number"},
                     "y": {"type": "number"},
@@ -75,6 +75,7 @@ impl NavCheck {
             places,
             zones,
             watcher,
+            shapes,
         }
     }
 
@@ -122,7 +123,7 @@ impl NavCheck {
         let from = match args["from_place"].as_str().filter(|p| !p.trim().is_empty()) {
             Some(place) => {
                 let at = json!({"place": place});
-                match locate(&at, self.ctx(), None, BESIDE_M).await {
+                match stand_at(&at, self.ctx(), None).await {
                     Ok(spot) => Some(spot),
                     Err(why) => return ToolOutcome::failed(why),
                 }
@@ -133,7 +134,7 @@ impl NavCheck {
             .as_ref()
             .map(|s| (s.x, s.y))
             .or_else(|| self.robot_xy());
-        let to = match locate(args, self.ctx(), start_xy, BESIDE_M).await {
+        let to = match stand_at(args, self.ctx(), start_xy).await {
             Ok(spot) => to_face(spot, start_xy),
             Err(why) => return ToolOutcome::failed(why),
         };
@@ -189,7 +190,7 @@ impl NavCheck {
         if !way.keep_out.is_empty() {
             // Nav2 plans around its keepout mask; a way through one means it does not read it.
             out["warning"] = json!(format!(
-                "Nav2's path would {}: a walk this way would be refused",
+                "Nav2's path would {}: going this way would be refused",
                 way.keep_out
                     .iter()
                     .map(Zone::broken_by)
@@ -203,7 +204,7 @@ impl NavCheck {
     }
 
     async fn cost(&self, args: &Value) -> ToolOutcome {
-        let spot = match locate(args, self.ctx(), self.robot_xy(), 0.0).await {
+        let spot = match stand_at(args, self.ctx(), self.robot_xy()).await {
             Ok(s) => s,
             Err(why) => return ToolOutcome::failed(why),
         };
@@ -211,14 +212,11 @@ impl NavCheck {
             return ToolOutcome::failed("the profile names no costmap");
         };
         let service = self.config.name(&costmap_service(costmap, "get_cost"));
-        let request = json!({"use_footprint": false, "x": spot.x, "y": spot.y, "theta": 0.0});
-        match self
-            .robot
-            .call(&service, "nav2_msgs/srv/GetCost", request, COST_WAIT)
-            .await
-        {
+        let at = (spot.x, spot.y);
+        let (ty, request) = self.shapes.cost_at(&self.profile.ros.map_frame, at);
+        match self.robot.call(&service, ty, request, COST_WAIT).await {
             Ok(r) => {
-                let cost = r["cost"].as_f64().unwrap_or(UNKNOWN);
+                let cost = cost_in(&r).unwrap_or(UNKNOWN);
                 ToolOutcome::ok(json!({"at": spot.what, "cost": cost, "means": cost_words(cost)}))
             }
             Err(e) => ToolOutcome::failed(format!("Nav2's costmap did not answer: {e}")),
@@ -290,7 +288,6 @@ fn no_path(code: u64, said: Option<&str>) -> String {
 
 /// A costmap cost in words.
 fn cost_words(cost: f64) -> &'static str {
-    // GetCost answers -1 for a point off the costmap.
     if cost < 0.0 {
         "unknown: outside the costmap"
     } else if cost >= UNKNOWN {

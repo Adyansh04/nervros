@@ -19,6 +19,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 #[cfg(any(test, feature = "scripted"))]
 pub mod fake;
 pub mod image;
+#[cfg(any(test, feature = "rcl"))]
+mod parts;
 #[cfg(feature = "rcl")]
 mod r2r_port;
 #[cfg(any(test, feature = "scripted"))]
@@ -37,6 +39,13 @@ pub fn now_s() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// `seconds` on a ROS clock as a `builtin_interfaces/msg/Time`.
+#[must_use]
+pub fn stamp(seconds: f64) -> Value {
+    let since = Duration::try_from_secs_f64(seconds).unwrap_or_default();
+    serde_json::json!({"sec": since.as_secs(), "nanosec": since.subsec_nanos()})
 }
 
 /// A mutex's guard, poisoned or not: a panic while it was held leaves data still worth reading.
@@ -335,11 +344,9 @@ pub struct TfLink {
     pub age: Duration,
 }
 
-fn unsupported<T>(what: &str) -> Result<T, RosError> {
-    Err(RosError::Unsupported(what.to_owned()))
-}
-
-/// Everything the agent core needs from a robot.
+/// Everything the agent core needs from a robot. A port answers each question itself, for one that
+/// wraps another passes on whatever it does not change: only what is made of other methods has a
+/// body here.
 #[async_trait]
 pub trait RobotPort: Send + Sync {
     /// Calls a service by name and type string (`pkg/srv/Name`) with a JSON request.
@@ -361,7 +368,8 @@ pub trait RobotPort: Send + Sync {
     ) -> Result<Goal, RosError>;
 
     /// The newest message on a topic as JSON, waiting up to `wait` for the first one, however
-    /// old it is: a latched map is as good as ever.
+    /// old it is: a latched map is as good as ever. Joint states and diagnostics, which several
+    /// nodes may each send a part of, come with the parts of them all.
     async fn latest(&self, topic: &str, msg_type: &str, wait: Duration) -> Result<Value, RosError>;
 
     /// As [`RobotPort::latest`], shared rather than copied: a reader that polls a large message,
@@ -371,22 +379,17 @@ pub trait RobotPort: Send + Sync {
         topic: &str,
         msg_type: &str,
         wait: Duration,
-    ) -> Result<Arc<Value>, RosError> {
-        self.latest(topic, msg_type, wait).await.map(Arc::new)
-    }
+    ) -> Result<Arc<Value>, RosError>;
 
     /// As [`RobotPort::latest`], but only a message that arrived within `max_age`, waiting up to
     /// `wait` for one: what a publisher said before it went quiet is not its state now.
-    /// A port that keeps no arrival times answers as `latest` does.
     async fn latest_fresh(
         &self,
         topic: &str,
         msg_type: &str,
         wait: Duration,
-        _max_age: Duration,
-    ) -> Result<Value, RosError> {
-        self.latest(topic, msg_type, wait).await
-    }
+        max_age: Duration,
+    ) -> Result<Value, RosError>;
 
     /// As [`RobotPort::latest_fresh`], shared rather than copied: a reader that polls a topic for
     /// one field copies nothing.
@@ -396,11 +399,7 @@ pub trait RobotPort: Send + Sync {
         msg_type: &str,
         wait: Duration,
         max_age: Duration,
-    ) -> Result<Arc<Value>, RosError> {
-        self.latest_fresh(topic, msg_type, wait, max_age)
-            .await
-            .map(Arc::new)
-    }
+    ) -> Result<Arc<Value>, RosError>;
 
     /// The newest frame of an image topic (`sensor_msgs/msg/Image`), kept up to date.
     ///
@@ -419,9 +418,7 @@ pub trait RobotPort: Send + Sync {
     /// Now on the robot's ROS clock, seconds: the simulator's time under `use_sim_time`, else
     /// the wall clock's. Header stamps, and what the world model keeps from them, are compared
     /// with this, never with [`now_s`].
-    fn ros_now_s(&self) -> f64 {
-        now_s()
-    }
+    fn ros_now_s(&self) -> f64;
 
     /// The topics in the graph.
     async fn graph(&self) -> Result<Graph, RosError>;
@@ -430,49 +427,37 @@ pub trait RobotPort: Send + Sync {
     async fn service_available(&self, service: &str, service_type: &str, wait: Duration) -> bool;
 
     /// Topics, services and nodes.
-    async fn graph_detail(&self) -> Result<GraphDetail, RosError> {
-        unsupported("listing services and nodes")
-    }
+    async fn graph_detail(&self) -> Result<GraphDetail, RosError>;
 
     /// A topic's publishers and subscribers.
-    async fn endpoints(&self, _topic: &str) -> Result<TopicEndpoints, RosError> {
-        unsupported("listing a topic's endpoints")
-    }
+    async fn endpoints(&self, topic: &str) -> Result<TopicEndpoints, RosError>;
 
     /// What a node (`/namespace/name`) publishes, subscribes to, serves and calls.
-    async fn node_entities(&self, _node: &str) -> Result<NodeEntities, RosError> {
-        unsupported("listing a node's topics and services")
-    }
+    async fn node_entities(&self, node: &str) -> Result<NodeEntities, RosError>;
 
     /// The serialized size of each message on a topic from now until the stream is dropped,
     /// subscribing best effort as `ros2 topic hz` does: one subscription for a reader that keeps
     /// counting.
     async fn arrivals(
         &self,
-        _topic: &str,
-        _msg_type: &str,
-    ) -> Result<BoxStream<'static, usize>, RosError> {
-        unsupported("following a topic")
-    }
+        topic: &str,
+        msg_type: &str,
+    ) -> Result<BoxStream<'static, usize>, RosError>;
 
     /// Each message on a topic until the stream is dropped, serialized as it arrives, subscribing
     /// as its publishers offer, so that a latched topic gives what it holds already.
     async fn raw(
         &self,
-        _topic: &str,
-        _msg_type: &str,
-    ) -> Result<BoxStream<'static, Vec<u8>>, RosError> {
-        unsupported("following a topic")
-    }
+        topic: &str,
+        msg_type: &str,
+    ) -> Result<BoxStream<'static, Vec<u8>>, RosError>;
 
     /// Each message on a topic from now until the stream is dropped, as JSON.
     async fn messages(
         &self,
-        _topic: &str,
-        _msg_type: &str,
-    ) -> Result<BoxStream<'static, Result<Value, RosError>>, RosError> {
-        unsupported("following a topic")
-    }
+        topic: &str,
+        msg_type: &str,
+    ) -> Result<BoxStream<'static, Result<Value, RosError>>, RosError>;
 
     /// Arrival times since the start and serialized sizes of a topic's messages over `window`,
     /// at most `max` of them.
@@ -519,33 +504,21 @@ pub trait RobotPort: Send + Sync {
     /// matched when it started.
     async fn publish(
         &self,
-        _topic: &str,
-        _msg_type: &str,
-        _message: Value,
-        _count: usize,
-        _period: Duration,
-    ) -> Result<usize, RosError> {
-        unsupported("publishing")
-    }
+        topic: &str,
+        msg_type: &str,
+        message: Value,
+        count: usize,
+        period: Duration,
+    ) -> Result<usize, RosError>;
 
     /// A publisher kept for messages sent again and again, where one per message would pay
     /// discovery every time.
-    async fn publisher(&self, _topic: &str, _msg_type: &str) -> Result<Publisher, RosError> {
-        unsupported("keeping a publisher")
-    }
+    async fn publisher(&self, topic: &str, msg_type: &str) -> Result<Publisher, RosError>;
 
     /// As [`RobotPort::publisher`], latched: transient local and reliable, so a subscriber that
     /// joins later still gets the last message, as a costmap filter reading a mask needs.
-    async fn latched_publisher(
-        &self,
-        _topic: &str,
-        _msg_type: &str,
-    ) -> Result<Publisher, RosError> {
-        unsupported("keeping a latched publisher")
-    }
+    async fn latched_publisher(&self, topic: &str, msg_type: &str) -> Result<Publisher, RosError>;
 
     /// Every frame link TF has seen.
-    fn tf_links(&self) -> Vec<TfLink> {
-        Vec::new()
-    }
+    fn tf_links(&self) -> Vec<TfLink>;
 }

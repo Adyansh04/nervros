@@ -153,6 +153,12 @@ impl Router {
         self.config.pools.get(name).map(|p| (name, p.rpd))
     }
 
+    /// Whether the model takes images and the privacy mode lets it have them.
+    #[must_use]
+    pub fn may_see(&self, model: &ModelConfig) -> bool {
+        model.vision && (self.privacy == PrivacyMode::Sim || model.privacy.local)
+    }
+
     fn skip_reason(&self, model: &ModelConfig, need: Need, now: SystemTime) -> Option<Skip> {
         if need.vision && !model.vision {
             return Some(Skip::NoVision);

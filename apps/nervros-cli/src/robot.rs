@@ -17,7 +17,7 @@ pub(crate) async fn look(profile_path: &Path, camera: Option<String>, out: &Path
         .context("the profile has no [look] section")?;
     let robot = nervros_core::app::connect(&profile)?;
     let cameras = Cameras::start(&config, &robot).context("subscribing to the cameras")?;
-    let tool = LookTool::new(cameras, robot, Arc::new(SnapshotStore::default()), None);
+    let tool = LookTool::new(cameras, robot, Arc::new(SnapshotStore::default()));
     run_once(&tool, serde_json::json!({ "camera": camera }), out).await
 }
 

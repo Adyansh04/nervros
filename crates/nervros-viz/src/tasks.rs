@@ -194,8 +194,16 @@ fn outline(mask: &[u8], (x0, y0, w, h): (u32, u32, u32, u32)) -> Vec<[f32; 2]> {
 }
 
 pub(super) fn moved(a: &Transform, b: &Transform) -> bool {
-    let near = |x: &[f64], y: &[f64], eps: f64| x.iter().zip(y).all(|(p, q)| (p - q).abs() < eps);
-    !near(&a.translation, &b.translation, 0.005) || !near(&a.rotation, &b.rotation, 0.001)
+    apart(a, b, 0.005, 0.002)
+}
+
+/// Whether two poses are more than `metres` or `radians` apart.
+fn apart(a: &Transform, b: &Transform, metres: f64, radians: f64) -> bool {
+    let step = a.translation.iter().zip(&b.translation);
+    let away = step.map(|(p, q)| (p - q).powi(2)).sum::<f64>().sqrt();
+    // A quaternion and its negative are the same turn.
+    let alike: f64 = a.rotation.iter().zip(&b.rotation).map(|(p, q)| p * q).sum();
+    away > metres || 2.0 * alike.abs().min(1.0).acos() > radians
 }
 
 pub(super) async fn pose(
@@ -555,21 +563,53 @@ pub(super) type Drawer = Box<dyn FnMut(&RecordingStream, &str, &Value) -> bool +
 
 /// How many of a topic's own gaps between messages pass before it reads as gone quiet.
 const QUIET_GAPS: u32 = 4;
+/// How long what a camera saw stays on its picture once the camera moves or TF does not place it.
+const ON_PICTURE: Duration = Duration::from_secs(3);
+/// How far a camera sways, m and rad, before what it saw no longer lies where the picture has it.
+const SWAY: (f64, f64) = (0.05, 0.04);
+
+/// A topic's newest message.
+struct Heard {
+    msg: Arc<Value>,
+    at: tokio::time::Instant,
+    /// The time from the message before it; a latched one has none.
+    gap: Option<Duration>,
+    /// For what a camera saw, its frame and where it stood then.
+    camera: Option<(String, Option<Transform>)>,
+}
+
+impl Heard {
+    /// Whether it is not to be drawn as live: its topic has stopped, or the camera that saw it has
+    /// moved on. `place` says where a frame is now.
+    fn gone(&self, place: impl Fn(&str) -> Option<Transform>) -> bool {
+        let age = self.at.elapsed();
+        let stood = |frame: &str, then: &Option<Transform>| {
+            then.zip(place(frame))
+                .is_some_and(|(then, now)| !apart(&then, &now, SWAY.0, SWAY.1))
+        };
+        self.gap.is_some_and(|gap| age > gap * QUIET_GAPS)
+            || self
+                .camera
+                .as_ref()
+                .is_some_and(|(frame, then)| age > ON_PICTURE && !stood(frame, then))
+    }
+}
 
 /// Polls a topic and redraws when its message changed, or clears the layer while it is hidden.
+/// What a camera saw, on a layer over its picture, also goes when the camera moves in `map`.
 pub(super) async fn sample(
     rec: RecordingStream,
     robot: Arc<dyn RobotPort>,
     topic: TopicRef,
     period: Duration,
-    layer: Layer,
+    (layer, map): (Layer, Option<String>),
     mut draw: Drawer,
 ) {
     let mut tick = interval(period);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last: Option<Arc<Value>> = None;
-    // The newest message heard, when it came and the gap before it: a latched one has no gap.
-    let mut heard: Option<(Arc<Value>, tokio::time::Instant, Option<Duration>)> = None;
+    let mut heard: Option<Heard> = None;
+    let place = |frame: &str| robot.transform(map.as_ref()?, frame).ok();
     loop {
         tick.tick().await;
         if !layer.shown() {
@@ -584,14 +624,15 @@ pub(super) async fn sample(
         else {
             continue;
         };
-        if heard.as_ref().is_none_or(|(h, ..)| !Arc::ptr_eq(h, &msg)) {
-            let now = tokio::time::Instant::now();
-            let gap = heard.as_ref().map(|(_, at, _)| now - *at);
-            heard = Some((Arc::clone(&msg), now, gap));
-        } else if let Some((_, at, Some(gap))) = &heard
-            && at.elapsed() > *gap * QUIET_GAPS
-        {
-            // A topic that came every `gap` and has stopped is not drawn as if it were live.
+        if heard.as_ref().is_none_or(|h| !Arc::ptr_eq(&h.msg, &msg)) {
+            let frame = msg["header"]["frame_id"].as_str().unwrap_or_default();
+            heard = Some(Heard {
+                msg: Arc::clone(&msg),
+                at: tokio::time::Instant::now(),
+                gap: heard.as_ref().map(|h| h.at.elapsed()),
+                camera: map.is_some().then(|| (frame.to_owned(), place(frame))),
+            });
+        } else if heard.as_ref().is_some_and(|h| h.gone(place)) {
             if last.take().is_some() {
                 layer.clear(&rec);
             }
@@ -738,6 +779,40 @@ pub(super) fn plot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn boxes_stay_while_the_camera_stands_and_go_soon_after_it_moves() {
+        let at = |x: f64, yaw: f64| Transform::from_yaw([x, 0.0, 1.2], yaw);
+        let heard = |then: Option<Transform>| Heard {
+            msg: Arc::new(json!({})),
+            at: tokio::time::Instant::now(),
+            gap: Some(Duration::from_secs(10)),
+            camera: Some(("camera".to_owned(), then)),
+        };
+        let boxes = heard(Some(at(1.0, 0.0)));
+        let unplaced = heard(None);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(!boxes.gone(|_| Some(at(1.5, 0.0))), "just heard");
+        assert!(!unplaced.gone(|_| None), "just heard");
+        tokio::time::advance(Duration::from_secs(8)).await;
+        assert!(!boxes.gone(|_| Some(at(1.02, 0.02))), "it only sways");
+        assert!(boxes.gone(|_| Some(at(1.1, 0.0))), "it drove");
+        assert!(boxes.gone(|_| Some(at(1.0, 0.1))), "it turned");
+        assert!(boxes.gone(|_| None) && unplaced.gone(|_| Some(at(1.0, 0.0))));
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(boxes.gone(|_| Some(at(1.0, 0.0))), "the topic stopped");
+    }
+
+    #[test]
+    fn the_same_turn_is_one_place_whatever_the_quaternions_sign() {
+        let a = Transform::from_yaw([0.0; 3], 1.0);
+        let b = Transform {
+            rotation: a.rotation.map(|q| -q),
+            ..a
+        };
+        assert!(!moved(&a, &b));
+        assert!(moved(&a, &Transform::from_yaw([0.0; 3], 1.01)));
+    }
 
     #[test]
     fn a_mask_outline_is_its_edge_pixels_only() {

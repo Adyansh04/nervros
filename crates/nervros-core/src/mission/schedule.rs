@@ -321,7 +321,7 @@ impl Drop for Schedules {
 fn spec() -> ToolSpec {
     ToolSpec::new(
         "schedule",
-        "Runs a mission again and again, such as a patrol: \"every 30 minutes walk through the \
+        "Runs a mission again and again, such as a patrol: \"every 30 minutes go through the \
          rooms\". It takes a plan's steps as run_mission does, every_min and times; it runs at \
          once and then every every_min minutes, times runs in all. With when instead of \
          every_min it runs each time something happens, up to times runs within for_min \

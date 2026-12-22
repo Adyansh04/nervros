@@ -617,7 +617,8 @@ impl GeofenceTool {
              name), an object (id), a place (name) or a polygon of map corners [[x, y], ...]: a \
              keep-out zone, a slow zone when slow_percent or slow_mps is given above 0, or with \
              keep_in a keep-in zone the robot stays inside (where none reaches is kept out); \
-             speed changes a slow zone's speed; remove one the operator added; propose draws a \
+             speed changes a slow zone's speed; remove one the operator added, only when they ask \
+             for it to go and never to make way for a mission; propose draws a \
              keep-in zone round the mapped space the robot stands in (its openings cut where the \
              floor runs on beyond them), and approve adds that one (`site` unless named). Removing a zone or \
              speeding one up needs the operator's approval; a zone the profile sets cannot be \
@@ -917,7 +918,7 @@ impl GeofenceTool {
             };
             if zone.contains(t.translation[0], t.translation[1]) {
                 return ToolOutcome::refused(format!(
-                    "the robot stands inside `{}`: walk it out first, or it could not move at \
+                    "the robot stands inside `{}`: move it out first, or it could not move at \
                      all",
                     zone.name
                 ));

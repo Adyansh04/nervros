@@ -7,6 +7,7 @@ pub mod agent;
 pub mod alerts;
 pub mod app;
 pub mod config;
+pub mod contain;
 pub mod doctor;
 pub mod incident;
 pub mod integrations;
@@ -56,14 +57,6 @@ pub(crate) fn stamp_s(stamp: &serde_json::Value) -> f64 {
 }
 
 pub use nervros_ros::now_s;
-
-/// Now as a ROS `builtin_interfaces/Time`.
-pub(crate) fn stamp_now() -> serde_json::Value {
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    serde_json::json!({"sec": since.as_secs(), "nanosec": since.subsec_nanos()})
-}
 
 /// `n` and its noun, which takes an "s" unless `n` is 1: "1 step", "3 steps".
 pub(crate) fn counted<N: std::fmt::Display + PartialEq + From<u8> + Copy>(

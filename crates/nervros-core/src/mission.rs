@@ -14,6 +14,7 @@ pub mod check;
 pub(crate) mod composite;
 pub mod digest;
 pub mod goals;
+pub mod hands;
 pub mod history;
 pub mod inbox;
 pub mod learn;
@@ -30,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use nervros_ros::{Publisher, RobotPort};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use self::catalog::Catalog;
 use self::ledger::Ledger;
@@ -233,24 +234,6 @@ impl Fault {
     }
 }
 
-/// What a hand holds when the executor cannot say: after a pick that was cut off, it trusts the
-/// hand again only once a place with it succeeds.
-pub const UNKNOWN_HELD: &str = "something unknown";
-
-/// What a `RobotState` (as JSON) says one hand holds: an object id, [`UNKNOWN_HELD`], or empty
-/// for nothing. The executor leaves `holding_*` empty for an unknown hand and says so in
-/// `message`, as "<arm> hand unknown".
-#[must_use]
-pub fn held_by(state: &Value, arm: &str) -> String {
-    let held = state[format!("holding_{arm}")].as_str().unwrap_or_default();
-    let message = state["message"].as_str().unwrap_or_default();
-    if held.is_empty() && message.contains(&format!("{arm} hand unknown")) {
-        UNKNOWN_HELD.to_owned()
-    } else {
-        held.to_owned()
-    }
-}
-
 /// The mission in flight.
 struct Running {
     id: String,
@@ -351,7 +334,7 @@ impl crate::session::Pulse for Missions {
     fn pulse(&self) {
         if let Some(publisher) = lock(&self.heartbeat).as_ref() {
             publisher.send(json!({
-                "stamp": crate::stamp_now(),
+                "stamp": nervros_ros::stamp(self.robot.ros_now_s()),
                 "client": self.client,
             }));
         }
@@ -367,6 +350,11 @@ impl std::fmt::Debug for Missions {
 }
 
 impl Missions {
+    /// The robot's hands.
+    pub(crate) fn hands(&self) -> &hands::Hands {
+        &self.config.hands
+    }
+
     /// For a profile with a `[mission]` section.
     #[must_use]
     pub fn new(

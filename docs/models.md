@@ -99,19 +99,24 @@ privacy = { trains = true }                     # free endpoints may train on wh
 | `privacy.local` | `false` | Runs on this machine; see the profile's `[privacy]`. |
 | `privacy.trains` | `false` | The provider may train on what it is sent. |
 | `params` | none | Request fields passed to the provider as they are, such as Gemini's `{ generation_config = { thinking_level = "low" } }`. |
-| `context` | none | Its context window in tokens; see below. Unset, nothing is cut. |
+| `context` | none | Its context window in tokens; see below. Unset, only a conversation of more than 200 messages is condensed. |
 | `stream` | `false` | Its replies appear word by word in the window. |
 | `price` | none | US dollars per million tokens: `input`, `output`, `cache_read`, `cache_write`; needed on a budgeted provider. |
 | `max_tokens` | none | The longest reply, in tokens; needed on `anthropic`, and the bound on a streamed reply. |
 | `max_tokens_field` | none | The request field `max_tokens` goes out in when the API names it otherwise: `"max_completion_tokens"` for OpenAI's reasoning models, which refuse `max_tokens`. Their `reasoning_effort` goes in `params`. |
 
-With `context` set, the conversation is condensed before a turn once it passes half the window.
-Tool results before the operator's newest message are cut to a line, and when that is not enough,
-a `summarise` model sums up the older part as goal, done, open and facts. Within a turn, each
-request is cut to fit. A request the model still refuses as too long for its window, as a model
-without `context` may, is condensed once more and asked again, unless the turn already acted. The
-window shows how full it is; `/compact` condenses it at once, and right-clicking a message
-condenses everything up to it.
+A conversation is only added to: the system prompt, the tools and every earlier message go out as
+they were, and what has changed meanwhile, such as what Nav2 is doing, is told with the newest
+message. A provider's cache then holds all but the newest message, and Claude keeps the reasoning
+of its earlier replies, which it loses after anything that changes.
+
+With `context` set, the conversation is condensed before a turn once it passes half the window (or
+200 messages, with or without `context`). Tool results before the operator's newest message are cut
+to a line, and when that leaves more than a quarter of the window, a `summarise` model sums up the
+older part as goal, done, open and facts. Within a turn, each request is cut to fit. A request the
+model still refuses as too long for its window, as a model without `context` may, is condensed once
+more and asked again, unless the turn already acted. The window shows how full it is; `/compact`
+condenses it at once, and right-clicking a message condenses everything up to it.
 
 ```toml
 [pools]
@@ -125,7 +130,7 @@ openrouter_free = { rpd = 50 }
 routine = ["qwen3.5-9b-local"]        # conversation and tool calls
 plan = ["gemini-3.8-flash"]           # advice when the routine model's plans keep failing
 plan_check = ["gemini-3.8-flash"]     # a second opinion on each plan before it is shown
-vision_check = ["qwen3.5-9b-local"]   # what `look` sees: questions about the camera frame
+vision_check = ["qwen3.5-9b-local"]   # questions about a camera frame the chat model cannot see
 summarise = ["qwen3.5-9b-local"]      # condensing the conversation
 segment = ["gemini-3.5-flash-lite"]   # outlines for `segment`, points for `point`
 witness = ["er2-witness"]             # whether frames from before and after a mission show it done
@@ -191,6 +196,8 @@ Pacific time, as the providers count them.
 - A busy model (a 5xx, such as Gemini's 503 under load) is asked once more two seconds later,
   unless part of the turn already came back. The last model of a chain is asked up to three more
   times, after 2, 5 and 10 s, and the chat says so after the first.
+- A request that gets no connection, or whose connection breaks before a reply came, goes out once
+  more at once. That can count twice against the provider's limits.
 - When every model of a turn is held back and the first per-minute limit or 429 lifts within a
   minute, as after a burst of calls on free tiers, the turn says so and waits for it, once. Daily
   limits still end the turn at once.

@@ -1,5 +1,5 @@
-# The action goals an agent's own motions have open on the robot, such as a walk NervROS sends
-# Nav2 itself. Latched, and sent again and again while any is open: a watchdog on the robot
+# The action goals an agent's own motions have open on the robot, such as a place NervROS sends
+# Nav2 to itself. Latched, and sent again and again while any is open: a watchdog on the robot
 # cancels them when these stop arriving.
 
 builtin_interfaces/Time stamp

@@ -1,7 +1,10 @@
 //! One tool-calling turn on each wire NervROS speaks, replayed from a recording of the real
 //! provider: Claude's Messages, Gemini's Interactions and an OpenAI-compatible server (llama.cpp)
 //! streaming. Each turn runs through NervROS's own client and turn loop with no key and no
-//! network, so a rig upgrade that reads a reply differently shows here.
+//! network, so a rig upgrade that reads a reply differently shows here. With
+//! `RIG_CASSETTE_SNAPSHOTS=check`, as in CI, one that sends another request shows too: each
+//! `.requests.json` holds how the requests differ from the recording, and `write` accepts what they
+//! are now.
 //!
 //! `RIG_PROVIDER_TEST_MODE=record` asks the providers instead and writes the recordings again,
 //! credentials scrubbed: Claude's key from `ANTHROPIC_API_KEY`, a free-tier Gemini key from
@@ -64,7 +67,7 @@ async fn ask_for_the_mug(models: &str) -> Turn {
             // An id no recording holds: the check finds it in the conversation only if the
             // tool's answer went into it.
             Box::pin(async {
-                json!({"objects": [{"id": "O4471", "label": "red mug", "room": "kitchen"}]})
+                json!({"objects": [{"id": "O4471", "label": "red mug", "room": "kitchen"}]}).into()
             })
         }),
     }];
@@ -76,6 +79,7 @@ async fn ask_for_the_mug(models: &str) -> Turn {
         max_turns: 4,
         tools: &tools,
         started: Arc::default(),
+        last_calls: Arc::default(),
         window: None,
         on_call: Some(Arc::new(move |cost| {
             charged.lock().expect("not poisoned").push(cost);

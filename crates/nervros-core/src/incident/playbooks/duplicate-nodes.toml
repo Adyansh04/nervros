@@ -7,3 +7,5 @@ fix = "The operator stops every stack on this graph, then starts one; no tool of
 [[check]]
 name = "the graph's nodes"
 node_duplicated = "*"
+# MoveIt starts one in every process that uses it.
+except = ["moveit"]

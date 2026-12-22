@@ -18,54 +18,18 @@ use crate::theme;
 use nervros_core::builtins::inside;
 
 impl WorldEditor {
-    fn to_screen(&self, world: &World, [x, y]: [f64; 2]) -> Pos2 {
-        let (m, v) = (
-            &world.map,
-            self.view.unwrap_or(View {
-                scale: 1.0,
-                offset: Vec2::ZERO,
-            }),
-        );
-        let res = m.resolution.max(1e-6);
-        #[expect(clippy::cast_possible_truncation, reason = "screen coordinates")]
-        let px = [
-            ((x - m.origin[0]) / res) as f32,
-            (f64::from(m.height) - (y - m.origin[1]) / res) as f32,
-        ];
-        Pos2::new(px[0] * v.scale + v.offset.x, px[1] * v.scale + v.offset.y)
+    fn to_screen(&self, at: [f64; 2]) -> Pos2 {
+        self.view.unwrap_or_default().to_screen(at)
     }
 
-    fn to_world(&self, world: &World, p: Pos2) -> [f64; 2] {
-        let (m, v) = (
-            &world.map,
-            self.view.unwrap_or(View {
-                scale: 1.0,
-                offset: Vec2::ZERO,
-            }),
-        );
-        let px = [
-            f64::from((p.x - v.offset.x) / v.scale),
-            f64::from((p.y - v.offset.y) / v.scale),
-        ];
-        [
-            m.origin[0] + px[0] * m.resolution,
-            m.origin[1] + (f64::from(m.height) - px[1]) * m.resolution,
-        ]
+    fn to_world(&self, p: Pos2) -> [f64; 2] {
+        self.view.unwrap_or_default().to_world(p)
     }
 
+    /// Shows the whole map, from then on wherever it is dragged and zoomed to.
     fn fit(&mut self, world: &World, rect: Rect) {
-        #[expect(clippy::cast_precision_loss, reason = "map sizes are far below 2^24")]
-        let (w, h) = (
-            world.map.width.max(1) as f32,
-            world.map.height.max(1) as f32,
-        );
-        let scale = (rect.width() / w).min(rect.height() / h) * 0.95;
-        // A canvas not laid out yet has no size: fitted to it, the view would stay at scale 0.
-        if !(scale.is_finite() && scale > 0.0) {
-            return;
-        }
-        let offset = rect.center().to_vec2() - Vec2::new(w, h) * scale / 2.0;
-        self.view = Some(View { scale, offset });
+        self.view = View::on(&world.map, rect);
+        self.fitted.clone_from(&world.directory);
     }
 
     fn shape_of(&self, o: &Object) -> Shape2 {
@@ -82,9 +46,9 @@ impl WorldEditor {
         }
     }
 
-    fn rotate_knob(&self, world: &World, shape: &Shape2) -> Pos2 {
-        let edge = self.to_screen(world, shape.to_map([0.0, shape.size[1] / 2.0]));
-        let centre = self.to_screen(world, shape.centre);
+    fn rotate_knob(&self, shape: &Shape2) -> Pos2 {
+        let edge = self.to_screen(shape.to_map([0.0, shape.size[1] / 2.0]));
+        let centre = self.to_screen(shape.centre);
         let dir = (edge - centre).normalized();
         edge + dir * ROTATE_PX
     }
@@ -94,16 +58,14 @@ impl WorldEditor {
         let object = self.selected_object(world)?;
         let shape = self.shape_of(object);
         for (i, corner) in shape.corners().iter().enumerate() {
-            if self.to_screen(world, *corner).distance(p) <= HANDLE_PX + 2.0 {
+            if self.to_screen(*corner).distance(p) <= HANDLE_PX + 2.0 {
                 return Some(Grip::Corner(i));
             }
         }
-        if self.rotate_knob(world, &shape).distance(p) <= HANDLE_PX + 2.0 {
+        if self.rotate_knob(&shape).distance(p) <= HANDLE_PX + 2.0 {
             return Some(Grip::Rotate);
         }
-        shape
-            .contains(self.to_world(world, p))
-            .then_some(Grip::Move)
+        shape.contains(self.to_world(p)).then_some(Grip::Move)
     }
 
     fn object_at<'w>(&self, world: &'w World, p: [f64; 2]) -> Option<&'w Object> {
@@ -160,8 +122,8 @@ impl WorldEditor {
         self.form.of = None;
     }
 
-    fn centre_on(&mut self, world: &World, p: [f64; 2]) {
-        let screen = self.to_screen(world, p);
+    fn centre_on(&mut self, p: [f64; 2]) {
+        let screen = self.to_screen(p);
         let centre = self.canvas.center();
         if let Some(v) = &mut self.view
             && self.canvas.is_positive()
@@ -200,22 +162,13 @@ impl WorldEditor {
             self.stop_mode();
             self.selected = Some(select);
         }
-        // A reload can bring another floor plan: it is fetched and fitted again.
-        if self.map_meta.as_ref().is_some_and(|m| *m != world.map) {
-            self.map = None;
-            self.map_meta = None;
-            self.view = None;
+        let plan = lock(&self.shared).plan.take();
+        if let Some((of, image)) = plan {
+            let texture = ctx.load_texture("floor-plan", image, egui::TextureOptions::NEAREST);
+            self.plan = Some((of, texture));
         }
-        let image = if self.map.is_none() {
-            lock(&self.shared).map.take()
-        } else {
-            None
-        };
-        if let Some(image) = image {
-            self.map = Some(ctx.load_texture("floor-plan", image, egui::TextureOptions::NEAREST));
-            self.map_meta = Some(world.map.clone());
-        }
-        if self.view.is_none() && world.map.width > 0 {
+        // The same world's map keeps its place on screen as it grows; another world's is fitted.
+        if (self.view.is_none() || self.fitted != world.directory) && world.map.width > 0 {
             self.fit(&world, rect);
         }
         self.gestures(ui, &response, &world);
@@ -223,7 +176,7 @@ impl WorldEditor {
         let painter = painter.with_clip_rect(rect);
         let hovered = response
             .hover_pos()
-            .and_then(|p| self.object_at(&world, self.to_world(&world, p)))
+            .and_then(|p| self.object_at(&world, self.to_world(p)))
             .map(|o| o.id);
         self.draw(&painter, &world, hovered);
         self.overlay(&painter, rect);
@@ -242,7 +195,7 @@ impl WorldEditor {
         if response.dragged()
             && let (Some(p), Some(drag)) = (pointer, self.drag)
         {
-            self.move_drag(world, p, drag);
+            self.move_drag(p, drag);
         }
         if response.drag_stopped()
             && let Some(drag) = self.drag.take()
@@ -263,7 +216,7 @@ impl WorldEditor {
             && let (Some(p), Some(v)) = (response.hover_pos(), &mut self.view)
             && v.scale > 0.0
         {
-            let scale = (v.scale * (scroll * 0.0025).exp()).clamp(0.2, 40.0);
+            let scale = (v.scale * (scroll * 0.0025).exp()).clamp(4.0, 800.0);
             v.offset = p.to_vec2() - (p.to_vec2() - v.offset) * (scale / v.scale);
             v.scale = scale;
         }
@@ -271,7 +224,7 @@ impl WorldEditor {
 
     /// A drag draws a box in the add and split modes, takes the selected box by a grip, or pans.
     fn start_drag(&mut self, world: &World, p: Pos2) -> Drag {
-        let at = self.to_world(world, p);
+        let at = self.to_world(p);
         if matches!(self.mode, Mode::Add | Mode::Split) {
             let yaw = match (self.mode, self.selected_object(world)) {
                 (Mode::Split, Some(o)) => o.yaw,
@@ -298,8 +251,8 @@ impl WorldEditor {
         }
     }
 
-    fn move_drag(&mut self, world: &World, p: Pos2, drag: Drag) {
-        let at = self.to_world(world, p);
+    fn move_drag(&mut self, p: Pos2, drag: Drag) {
+        let at = self.to_world(p);
         match drag {
             Drag::Pan { from, offset } => {
                 if let Some(v) = &mut self.view {
@@ -358,7 +311,7 @@ impl WorldEditor {
     }
 
     fn click(&mut self, world: &World, p: Pos2) {
-        let at = self.to_world(world, p);
+        let at = self.to_world(p);
         let object = self.object_at(world, at).map(|o| o.id);
         if self.mode == Mode::Merge {
             if let (Some(other), Some(Picked::Object(into))) = (object, &self.selected)
@@ -459,16 +412,15 @@ impl WorldEditor {
         };
         self.selected = Some(picked);
         if let Some(p) = target {
-            self.centre_on(world, p);
+            self.centre_on(p);
         }
     }
 
     fn draw(&self, painter: &egui::Painter, world: &World, hovered: Option<u64>) {
-        if let (Some(texture), Some(v)) = (&self.map, self.view) {
-            #[expect(clippy::cast_precision_loss, reason = "map sizes are far below 2^24")]
-            let size = Vec2::new(world.map.width as f32, world.map.height as f32) * v.scale;
+        if let Some((of, texture)) = &self.plan {
             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            let at = Rect::from_min_size(v.offset.to_pos2(), size);
+            let [top_left, bottom_right] = of.corners().map(|c| self.to_screen(c));
+            let at = Rect::from_min_max(top_left, bottom_right);
             painter.image(texture.id(), at, uv, Color32::WHITE);
         }
         let mut labels = Vec::new();
@@ -484,11 +436,8 @@ impl WorldEditor {
         }
         place(painter, labels);
         if let Some(drawn) = &self.drawn {
-            let mut points: Vec<Pos2> = drawn
-                .corners()
-                .iter()
-                .map(|c| self.to_screen(world, *c))
-                .collect();
+            let mut points: Vec<Pos2> =
+                drawn.corners().iter().map(|c| self.to_screen(*c)).collect();
             points.push(points[0]);
             let stroke = Stroke::new(2.0, SUSPECT);
             painter.extend(Shape::dashed_line(&points, stroke, 6.0, 4.0));
@@ -508,11 +457,7 @@ impl WorldEditor {
         let picked = Picked::Room(room.id.clone());
         let chosen = self.selected.as_ref() == Some(&picked);
         if room.outline.len() > 2 {
-            let points: Vec<Pos2> = room
-                .outline
-                .iter()
-                .map(|p| self.to_screen(world, *p))
-                .collect();
+            let points: Vec<Pos2> = room.outline.iter().map(|p| self.to_screen(*p)).collect();
             let (width, alpha) = if chosen { (3.0, 1.0) } else { (1.2, 0.6) };
             let stroke = Stroke::new(width, colour.gamma_multiply(alpha));
             painter.add(Shape::closed_line(points, stroke));
@@ -527,7 +472,7 @@ impl WorldEditor {
         } else {
             ""
         };
-        let at = self.to_screen(world, room_centre(room));
+        let at = self.to_screen(room_centre(room));
         let text = format!("{} {kind}{doubt}", room.id);
         let galley = painter.layout_no_wrap(text, FontId::proportional(14.0), colour);
         Label {
@@ -557,11 +502,7 @@ impl WorldEditor {
             OBJECT
         };
         let shape = self.shape_of(object);
-        let points: Vec<Pos2> = shape
-            .corners()
-            .iter()
-            .map(|c| self.to_screen(world, *c))
-            .collect();
+        let points: Vec<Pos2> = shape.corners().iter().map(|c| self.to_screen(*c)).collect();
         let line = Stroke::new(if chosen { 2.5 } else { 1.4 }, colour);
         if chosen {
             let fill = Color32::from_rgba_unmultiplied(80, 130, 230, 40);
@@ -585,12 +526,12 @@ impl WorldEditor {
                 let handle = Rect::from_center_size(*p, Vec2::splat(HANDLE_PX));
                 painter.rect_filled(handle, 1.0, colour);
             }
-            let knob = self.rotate_knob(world, &shape);
-            let edge = self.to_screen(world, shape.to_map([0.0, shape.size[1] / 2.0]));
+            let knob = self.rotate_knob(&shape);
+            let edge = self.to_screen(shape.to_map([0.0, shape.size[1] / 2.0]));
             painter.line_segment([edge, knob], line);
             painter.circle_filled(knob, HANDLE_PX / 1.4, colour);
         }
-        let at = self.to_screen(world, shape.centre);
+        let at = self.to_screen(shape.centre);
         let galley =
             painter.layout_no_wrap(object.label.clone(), FontId::proportional(11.5), colour);
         Label {

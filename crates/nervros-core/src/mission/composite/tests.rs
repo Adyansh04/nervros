@@ -64,6 +64,19 @@ fn composite(natives: Vec<Arc<dyn NativeSkill>>) -> Composite {
     )
 }
 
+#[tokio::test]
+async fn it_passes_on_the_clock_and_the_raw_messages_of_the_robot_it_wraps() {
+    use futures::StreamExt as _;
+    let robot = FakeRobot::new()
+        .with_clock_behind(5000.0)
+        .with_raw("/scan", vec![vec![1, 2, 3]]);
+    let c = Composite::new(Arc::new(robot), None, Vec::new());
+    let behind = nervros_ros::now_s() - c.ros_now_s();
+    assert!((behind - 5000.0).abs() < 1.0, "{behind} s behind");
+    let mut raw = c.raw("/scan", "sensor_msgs/msg/LaserScan").await.unwrap();
+    assert_eq!(raw.next().await, Some(vec![1, 2, 3]));
+}
+
 const TREE: &str = r#"<root BTCPP_format="4" main_tree_to_execute="Mission">
   <BehaviorTree ID="Mission">
     <Sequence name="mission">

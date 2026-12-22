@@ -12,21 +12,48 @@ use rig::agent::{
     InvalidToolCallContext, OutcomeAction, OutcomeEvent, RequestPatch,
 };
 use rig::completion::PromptError;
-use rig::message::ToolName;
+use rig::message::{ToolChoice, ToolName, ToolResultContent};
 use rig::tool::{DynamicTool, ToolOutput};
 
 use super::client::{Llm, overflowed, prompt_setback};
 use super::history::{History, RESERVE_TOKENS, cut_old, fit, size, tokens_of};
-use super::{LlmError, Setback};
-use crate::providers::Role;
+use super::{ImageInput, LlmError, Setback};
 use crate::providers::budget::Tokens;
 use crate::providers::router::{Need, Skip};
+use crate::providers::{ProviderKind, Role};
 
-/// Model-facing JSON a tool returns.
-pub type ToolFuture = BoxFuture<'static, serde_json::Value>;
+/// What a tool gives the model: JSON to read, and an image to see where it is one that can.
+#[derive(Debug, Clone, Default)]
+pub struct ToolReply {
+    /// The JSON.
+    pub data: serde_json::Value,
+    /// The image.
+    pub image: Option<ImageInput>,
+}
 
-/// A tool as the agent loop sees it: a spec plus an async call that returns the JSON the model
-/// reads. The session wraps each registry tool this way, guard and events included.
+impl From<serde_json::Value> for ToolReply {
+    fn from(data: serde_json::Value) -> Self {
+        Self { data, image: None }
+    }
+}
+
+impl ToolReply {
+    fn output(self) -> ToolOutput {
+        let Some(image) = self.image else {
+            return ToolOutput::json(self.data);
+        };
+        let (data, media) = image.encoded();
+        let shown = ToolResultContent::image_base64(data, Some(media), None);
+        ToolOutput::content(vec![ToolResultContent::json(self.data.clone()), shown])
+            .unwrap_or_else(|_| ToolOutput::json(self.data))
+    }
+}
+
+/// A tool's reply, on its way.
+pub type ToolFuture = BoxFuture<'static, ToolReply>;
+
+/// A tool as the agent loop sees it: a spec plus an async call that returns what the model
+/// gets. The session wraps each registry tool this way, guard and events included.
 #[derive(Clone)]
 pub struct LoopTool {
     /// The name the model uses.
@@ -117,6 +144,17 @@ pub trait AgentSource: Send + Sync {
         None
     }
 
+    /// Whether the model may be given images and sees one in a tool's result.
+    fn sees_results(&self, _model_id: &str) -> bool {
+        false
+    }
+
+    /// Whether the model checks that the conversation before its reasoning is as it was when it
+    /// reasoned, as Claude's do: what is cut from it takes the reasoning after it along.
+    fn binds_reasoning(&self, _model_id: &str) -> bool {
+        false
+    }
+
     /// Whether the model's replies stream.
     fn streams(&self, _model_id: &str) -> bool {
         false
@@ -124,6 +162,12 @@ pub trait AgentSource: Send + Sync {
 }
 
 impl Llm {
+    fn kind_of(&self, model_id: &str) -> Option<ProviderKind> {
+        let config = self.router.config();
+        let model = config.model(model_id)?;
+        config.provider_of(model).map(|p| p.kind)
+    }
+
     fn model_config(&self, model_id: &str) -> Result<&crate::providers::ModelConfig, LlmError> {
         self.router
             .config()
@@ -209,6 +253,20 @@ impl AgentSource for Llm {
         self.router.config().model(model_id).and_then(|m| m.context)
     }
 
+    fn sees_results(&self, model_id: &str) -> bool {
+        let model = self.router.config().model(model_id);
+        // OpenAI's chat completions take text alone in a tool's result.
+        let takes_them = matches!(
+            self.kind_of(model_id),
+            Some(ProviderKind::Anthropic | ProviderKind::GeminiInteractions)
+        );
+        takes_them && model.is_some_and(|m| self.router.may_see(m))
+    }
+
+    fn binds_reasoning(&self, model_id: &str) -> bool {
+        self.kind_of(model_id) == Some(ProviderKind::Anthropic)
+    }
+
     fn streams(&self, model_id: &str) -> bool {
         self.router
             .config()
@@ -222,8 +280,11 @@ pub(super) struct TurnHook {
     source: Arc<dyn AgentSource>,
     model: String,
     started: Arc<AtomicBool>,
+    last_calls: Arc<AtomicBool>,
     /// The turn's last model call, which must answer: a tool called then ends the turn without one.
     last: usize,
+    /// Whether the turn has tools at all.
+    tools: bool,
     /// Tokens left for the history and the prompt in the model's window, when it is known.
     room: Option<usize>,
     on_call: Option<OnCall>,
@@ -231,8 +292,6 @@ pub(super) struct TurnHook {
     sent: Mutex<Option<(Instant, u64)>>,
     /// The preamble's and the tools' tokens, sent with every call.
     fixed_tokens: usize,
-    /// The system prompt for the last call, which says no tool can be called.
-    last_word: String,
 }
 
 impl TurnHook {
@@ -243,14 +302,15 @@ impl TurnHook {
             source,
             model: model.to_owned(),
             started: Arc::clone(&setup.started),
+            last_calls: Arc::clone(&setup.last_calls),
             last: setup.max_turns,
+            tools: !setup.tools.is_empty(),
             room: setup
                 .window
                 .map(|w| w.saturating_sub(fixed_tokens + RESERVE_TOKENS)),
             on_call: setup.on_call.clone(),
             sent: Mutex::new(None),
             fixed_tokens,
-            last_word: format!("{}\n\n{LAST_CALL}", setup.preamble),
         }
     }
 }
@@ -279,15 +339,27 @@ impl Drop for TurnHook {
     }
 }
 
+/// How many of the thinking blocks sent back Claude could not use because the conversation before
+/// them is not as it was.
+fn unusable_thinking(reply: &serde_json::Value) -> usize {
+    reply["input_transformations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["reason"] == "prefix_binding_mismatch")
+        .count()
+}
+
 fn millis(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 impl AgentHook for TurnHook {
     /// Takes each request from the model's quota before it is sent (a turn is up to `max_turns`
-    /// requests, not one). Once a mission has started, and on the turn's last call, it offers no
-    /// more tools, so the model answers instead of spending the turn on checks the mission's report
-    /// will answer anyway, or being cut off mid-plan.
+    /// requests, not one). Once a mission has started, and on the turn's last call, no tool can be
+    /// called, so the model answers instead of spending the turn on checks the mission's report
+    /// will answer anyway, or being cut off mid-plan. The tools stay listed: without them the
+    /// request would no longer begin as the ones before it, which reasoning and caches build on.
     async fn on_completion_call(
         &self,
         ctx: &HookContext,
@@ -305,16 +377,10 @@ impl AgentHook for TurnHook {
                 patch = Some(RequestPatch::new().history(fit(cut_old(event.history, 2), room)));
             }
         }
-        if self.started.load(Ordering::SeqCst) {
-            patch = Some(patch.unwrap_or_default().active_tools(Vec::<String>::new()));
-        } else if ctx.turn() >= self.last {
-            // Told nothing, a small model writes its next tool call as text.
-            patch = Some(
-                patch
-                    .unwrap_or_default()
-                    .active_tools(Vec::<String>::new())
-                    .preamble(self.last_word.clone()),
-            );
+        self.last_calls
+            .store(ctx.turn() + 1 >= self.last, Ordering::SeqCst);
+        if self.tools && (self.started.load(Ordering::SeqCst) || ctx.turn() >= self.last) {
+            patch = Some(patch.unwrap_or_default().tool_choice(ToolChoice::None));
         }
         if let Ok(mut sent) = self.sent.lock() {
             let prompt =
@@ -336,6 +402,11 @@ impl AgentHook for TurnHook {
         }
         let sent = self.sent.lock().ok().and_then(|mut s| s.take());
         if let Some(response) = event.completion() {
+            let dropped = unusable_thinking(&response.raw);
+            if dropped > 0 {
+                tracing::info!(model = %self.model, dropped, "earlier thinking could not be used: \
+                    what came before it has changed");
+            }
             let mut cost = CallCost {
                 ms: sent.map_or(0, |(t, _)| millis(t)),
                 ..CallCost::of(&response.usage)
@@ -381,6 +452,9 @@ pub struct TurnSetup<'a> {
     /// Set once a tool has started something that reports back, such as a mission; the rest of
     /// the turn is the answer.
     pub started: Arc<AtomicBool>,
+    /// Set here while the tools the model calls next are the turn's last, for their results to say
+    /// that it must answer.
+    pub last_calls: Arc<AtomicBool>,
     /// The model's context window in tokens, when known.
     pub window: Option<usize>,
     /// Given what each model call cost.
@@ -423,10 +497,6 @@ impl CallCost {
 
 /// What is given each model call's cost.
 pub type OnCall = Arc<dyn Fn(CallCost) + Send + Sync>;
-
-/// Added to the system prompt for a turn's last model call.
-const LAST_CALL: &str = "You cannot call a tool now: this request is out of steps. Answer the \
-    operator in plain words with what you found, and what is left to do.";
 
 /// A reply without the tool calls a small model sometimes writes as text: what is before them,
 /// or a plain word that the request ran out of steps.
@@ -499,7 +569,7 @@ pub async fn chat(
                 t.parameters.clone(),
                 move |args| {
                     let fut = invoke(args);
-                    Box::pin(async move { Ok(ToolOutput::json(fut.await)) })
+                    Box::pin(async move { Ok(fut.await.output()) })
                 },
             ))
         })

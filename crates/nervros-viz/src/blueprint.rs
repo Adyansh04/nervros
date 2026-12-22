@@ -35,6 +35,12 @@ const CAMERA_BACKGROUND: [u8; 3] = [0x12, 0x15, 0x1b];
 const PITCH_DEG: f32 = 52.0;
 /// How steeply it looks down on the robot it follows: lower, so the robot reads as a body.
 const FOLLOW_PITCH_DEG: f32 = 35.0;
+/// The 3D view's vertical field of view, which is the viewer's own.
+const FOV_Y_DEG: f32 = 55.0;
+/// The heights the panes share: the world, the cameras, the strip.
+const ROWS: [f32; 3] = [3.0, 1.1, 1.0];
+/// The viewer's width over its height until a window says its own.
+const ASPECT: f32 = 1.0;
 
 /// A pane, or panes side by side, stacked or in tabs.
 enum Pane {
@@ -160,6 +166,8 @@ pub(super) struct Layout {
     bounds: Mutex<Option<[f32; 4]>>,
     /// The extent the 3D view was last framed on.
     framed: Mutex<Option<[f32; 4]>>,
+    /// The width over the height of what the panes are laid out in, once a window said.
+    aspect: Mutex<Option<f32>>,
     /// The 3D view keeps to the robot.
     follow: AtomicBool,
     /// The strip's tab on show: the agent's log at first, as the mission lanes are empty until
@@ -194,6 +202,7 @@ impl Layout {
             cameras,
             bounds: Mutex::new(None),
             framed: Mutex::new(None),
+            aspect: Mutex::new(None),
             follow: AtomicBool::new(false),
             strip: AtomicUsize::new(AGENT_TAB),
             plots_until: Mutex::new(None),
@@ -209,11 +218,26 @@ impl Layout {
         let strip = self.strip.load(Ordering::Relaxed);
         let focus = lock(&self.focus).clone();
         let root = focus.as_ref().map_or_else(
-            || panes(&self.cameras, bounds, self.following(), strip),
+            || {
+                let aspect = lock(&self.aspect).unwrap_or(ASPECT);
+                let world = (bounds, aspect * ROWS.iter().sum::<f32>() / ROWS[0]);
+                panes(&self.cameras, world, self.following(), strip)
+            },
             focus_pane,
         );
         if let Err(e) = send(&self.rec, &root) {
             tracing::debug!(error = %e, "the viewer layout was not sent");
+        }
+    }
+
+    /// The size the panes are laid out in, for the next time the 3D view is framed. A map that
+    /// came before the window first said is framed again.
+    pub(super) fn sized(&self, [width, height]: [f32; 2]) {
+        if width > 0.0 && height > 0.0 {
+            let first = lock(&self.aspect).replace(width / height).is_none();
+            if first && lock(&self.framed).is_some() {
+                self.send();
+            }
         }
     }
 
@@ -280,10 +304,10 @@ fn outgrows([x0, y0, x1, y1]: [f32; 4], [a0, b0, a1, b1]: [f32; 4]) -> bool {
 
 /// The world wide, as a building's plan is; under it the cameras and the agent's last marked
 /// image side by side; below, the mission's steps, the agent's log and the plots, in tabs as wide
-/// as the viewer so their columns read.
+/// as the viewer so their columns read. `aspect` is the world pane's width over its height.
 fn panes(
     cameras: &[(String, String)],
-    bounds: Option<[f32; 4]>,
+    (bounds, aspect): (Option<[f32; 4]>, f32),
     follow: bool,
     strip: usize,
 ) -> Pane {
@@ -320,10 +344,13 @@ fn panes(
     // Following, the viewer moves the eye with the robot and keeps only its direction: the
     // map's, or a default one before a map arrives.
     match (bounds, follow) {
-        (Some(bounds), false) => world = world.with("EyeControls3D", &eye(bounds, PITCH_DEG)),
+        (Some(bounds), false) => {
+            world = world.with("EyeControls3D", &eye(bounds, PITCH_DEG, aspect));
+        }
         (bounds, true) => {
             let bounds = bounds.unwrap_or([-1.0, -1.0, 1.0, 1.0]);
-            let eye = eye(bounds, FOLLOW_PITCH_DEG).with_tracking_entity(format!("/{FOLLOW_PATH}"));
+            let eye = eye(bounds, FOLLOW_PITCH_DEG, aspect)
+                .with_tracking_entity(format!("/{FOLLOW_PATH}"));
             world = world.with("EyeControls3D", &eye);
         }
         (None, false) => {}
@@ -363,11 +390,7 @@ fn panes(
         ],
         strip,
     );
-    Pane::split(
-        ContainerKind::Vertical,
-        vec![world, cameras, strip],
-        &[3.0, 1.1, 1.0],
-    )
+    Pane::split(ContainerKind::Vertical, vec![world, cameras, strip], &ROWS)
 }
 
 /// One object alone: a 3D view rooted at it, a fine grid at its floor, and the eye in front of it,
@@ -405,13 +428,16 @@ fn focus_pane(view: &FocusView) -> Pane {
 
 /// Where the eye stands and what it looks at, over the map's known extent: south of it and
 /// steeply above, so the map reads as a plan with x to the right, and far enough back that all
-/// of it is in view.
-fn framing([x0, y0, x1, y1]: [f32; 4], pitch_deg: f32) -> ([f32; 3], [f32; 3]) {
+/// of it is in view in a pane `aspect` times as wide as high.
+fn framing([x0, y0, x1, y1]: [f32; 4], pitch_deg: f32, aspect: f32) -> ([f32; 3], [f32; 3]) {
     let target = [f32::midpoint(x0, x1), f32::midpoint(y0, y1), 0.0];
-    let reach = 0.5 * (x1 - x0).hypot(y1 - y0);
-    // The pane is wide: the map's width fits at a little over its half-diagonal.
-    let distance = (1.3 * reach).max(4.0);
+    let (half_width, half_depth) = (0.5 * (x1 - x0), 0.5 * (y1 - y0));
     let pitch = pitch_deg.to_radians();
+    // The south edge is the nearest to the eye, so it is the first to leave the pane: at the
+    // bottom on a deep map, at the sides on a wide one.
+    let slope = (0.5 * FOV_Y_DEG).to_radians().tan();
+    let ahead = (half_depth * pitch.sin() / slope).max(half_width / (slope * aspect));
+    let distance = (1.05 * (half_depth * pitch.cos() + ahead)).max(4.0);
     let position = [
         target[0],
         target[1] - distance * pitch.cos(),
@@ -420,8 +446,8 @@ fn framing([x0, y0, x1, y1]: [f32; 4], pitch_deg: f32) -> ([f32; 3], [f32; 3]) {
     (position, target)
 }
 
-fn eye(bounds: [f32; 4], pitch_deg: f32) -> EyeControls3D {
-    let (position, target) = framing(bounds, pitch_deg);
+fn eye(bounds: [f32; 4], pitch_deg: f32, aspect: f32) -> EyeControls3D {
+    let (position, target) = framing(bounds, pitch_deg, aspect);
     EyeControls3D::new()
         .with_kind(Eye3DKind::Orbital)
         .with_position(position)
@@ -479,23 +505,64 @@ mod tests {
 
     #[test]
     fn the_eye_looks_down_on_the_middle_of_the_map_from_the_south() {
-        let ([x, y, z], target) = framing([-2.0, -1.0, 10.0, 7.0], PITCH_DEG);
+        let ([x, y, z], target) = framing([-2.0, -1.0, 10.0, 7.0], PITCH_DEG, 1.6);
         let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
         assert!(near(target[0], 4.0) && near(target[1], 3.0) && near(target[2], 0.0));
         assert!(near(x, 4.0), "straight from the south");
         assert!(y < -1.0, "standing beyond the map's south edge");
         let pitch = z.atan2(target[1] - y).to_degrees();
         assert!((pitch - PITCH_DEG).abs() < 0.01);
-        let reach = 0.5 * 12.0f32.hypot(8.0);
-        assert!(
-            z.hypot(target[1] - y) >= reach,
-            "far enough back to see all of it"
-        );
-        let ([.., z_small], _) = framing([0.0, 0.0, 1.0, 1.0], PITCH_DEG);
+        let ([.., z_small], _) = framing([0.0, 0.0, 1.0, 1.0], PITCH_DEG, 1.6);
         assert!(
             z_small > 3.0,
             "a small map is not seen from a hand's breadth"
         );
+    }
+
+    #[test]
+    fn a_map_framed_before_the_window_said_its_shape_is_framed_again() {
+        let (rec, storage) = rerun::RecordingStreamBuilder::new("test").memory().unwrap();
+        let layout = Layout::new(rec.clone(), Vec::new());
+        let sent = || {
+            rec.flush_blocking().unwrap();
+            !storage.take().is_empty()
+        };
+        sent();
+        layout.map([0.0, 0.0, 20.0, 12.0]);
+        assert!(sent());
+        layout.sized([600.0, 900.0]);
+        assert!(sent(), "the first shape it hears");
+        layout.sized([1600.0, 900.0]);
+        assert!(!sent(), "a later one leaves the operator's view alone");
+
+        let sized_first = Layout::new(rec.clone(), Vec::new());
+        sized_first.sized([600.0, 900.0]);
+        assert!(!sent(), "nothing is framed yet");
+    }
+
+    #[test]
+    fn a_map_of_any_shape_is_in_view_to_its_corners_in_a_pane_of_any_shape() {
+        let (sin, cos) = PITCH_DEG.to_radians().sin_cos();
+        let top = (0.5 * FOV_Y_DEG).to_radians().tan();
+        let maps = [[12.0, 8.0], [10.3, 11.1], [6.0, 20.0], [30.0, 5.0]];
+        for ([width, depth], aspect) in maps
+            .into_iter()
+            .flat_map(|map| [0.6, 1.0, 1.6, 3.0].map(|aspect| (map, aspect)))
+        {
+            let ([_, eye_y, eye_z], target) = framing([0.0, 0.0, width, depth], PITCH_DEG, aspect);
+            let case = format!("{width} x {depth} m, {aspect} wide");
+            let mut closest = f32::INFINITY;
+            for (x, y) in [(0.0, 0.0), (width, 0.0), (0.0, depth), (width, depth)] {
+                let ahead = (y - eye_y) * cos + eye_z * sin;
+                let up = (y - eye_y) * sin - eye_z * cos;
+                assert!(ahead > 0.0, "{case}: a corner behind the eye");
+                let spare =
+                    (top - (up / ahead).abs()).min(top - ((x - target[0]) / ahead).abs() / aspect);
+                assert!(spare >= 0.0, "{case}: ({x}, {y}) is out of view");
+                closest = closest.min(spare);
+            }
+            assert!(closest < 0.1, "{case}: smaller than the pane allows");
+        }
     }
 
     #[test]
@@ -528,16 +595,21 @@ mod tests {
             Some(batches.iter().any(|b| b.descriptor.component == tracking))
         };
         assert_eq!(
-            eye_of(&panes(&[], None, false, MISSION_TAB)),
+            eye_of(&panes(&[], (None, 1.7), false, MISSION_TAB)),
             None,
             "no map: the viewer frames what it has"
         );
         assert_eq!(
-            eye_of(&panes(&[], Some([0.0, 0.0, 4.0, 3.0]), false, MISSION_TAB)),
+            eye_of(&panes(
+                &[],
+                (Some([0.0, 0.0, 4.0, 3.0]), 1.7),
+                false,
+                MISSION_TAB
+            )),
             Some(false)
         );
         assert_eq!(
-            eye_of(&panes(&[], None, true, MISSION_TAB)),
+            eye_of(&panes(&[], (None, 1.7), true, MISSION_TAB)),
             Some(true),
             "following needs no map"
         );
@@ -549,7 +621,7 @@ mod tests {
             ("chest".to_owned(), "/camera".to_owned()),
             ("head".to_owned(), "/cameras/head".to_owned()),
         ];
-        let Pane::Split { panes, .. } = panes(&cameras, None, false, MISSION_TAB) else {
+        let Pane::Split { panes, .. } = panes(&cameras, (None, 1.7), false, MISSION_TAB) else {
             panic!("the root is a split");
         };
         let Pane::Split { panes: row, .. } = &panes[1] else {
@@ -579,7 +651,8 @@ mod tests {
         assert_eq!(tab_name(MISSION_TAB), "Mission");
         assert_eq!(tab_name(AGENT_TAB), "Agent");
         assert_eq!(tab_name(PLOTS_TAB), "Plots");
-        let Pane::Split { panes, .. } = super::panes(&cameras, None, false, PLOTS_TAB) else {
+        let Pane::Split { panes, .. } = super::panes(&cameras, (None, 1.7), false, PLOTS_TAB)
+        else {
             panic!("the root is a split");
         };
         let Pane::Split { active, .. } = &panes[2] else {

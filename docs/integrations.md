@@ -11,7 +11,8 @@ An integration gives the agent four things:
 - **Tools** for reads and for changes to how the stack behaves, called over ROS directly: Nav2's
   `nav_status`, `nav_check`, `collision_monitor` and `nav_admin`, the zones' `geofence`; MoveIt's
   `arm_status`, `arm_check`, `scene` and `arm_settings`.
-- **A status line** in every turn, so the model knows what the stack is doing before it is asked.
+- **A status line** with the operator's message whenever it has changed, so the model knows what the
+  stack is doing before it is asked.
 - **Native steps**: standard motions NervROS runs itself as mission steps (below).
 - **Stop**: the Stop button and `stop` cancel every goal the integration sent; MoveIt is also told
   to stop any trajectory it runs. Hands keep their grip.
@@ -25,7 +26,7 @@ An integration gives the agent four things:
 | Adding a scene obstacle, slowing the arms | Removing an obstacle, attaching or detaching an object, clearing the octomap or the costmaps, raising the arms' speed, another planner | |
 
 Localization, the navigation servers' lifecycle and maps (`nav_admin`) ask, and none runs during a
-mission. No read disturbs a motion: a path check is refused while Nav2 walks, since a
+mission. No read disturbs a motion: a path check is refused while Nav2 is on its way, since a
 `ComputePathToPose` request cuts into the navigator's own, and arm previews use MoveIt's plan
 service, never its move action. NervROS reshapes only the collision polygons the robot hands it,
 beside the robot's own fixed stop polygon.
@@ -55,8 +56,8 @@ they do for executor skills:
   executor, with what earlier steps handed on filled in; each native step runs here with its
   timeout and retries. The operator approves the whole plan once.
 - Stop ends a native step as cancelled and its goal with it, and calls the executor's `StopAll`.
-  Pause stops a walk, a route, a turn or a straight walk and sends what was left once resumed; an
-  arm move finishes first, as a pick does; a wait does not count down while paused.
+  Pause stops the way to a place, a route, a turn or a straight move and sends what was left once
+  resumed; an arm move finishes first, as a pick does; a wait does not count down while paused.
 - The plan check holds native steps to their catalog entries (enums, number ranges, `x;y;yaw`) and
   refuses one whose action server is not running. Routes are checked against keep-out zones.
 

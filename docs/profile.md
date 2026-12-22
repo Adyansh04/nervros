@@ -96,6 +96,7 @@ that never came up.
 | `remap` | none | Path prefixes to rewrite, for an install tree whose links point at another machine's paths. |
 | `map_frame` | `map` | The frame of places and poses. |
 | `base_frame` | `base_footprint` | The robot's base. |
+| `use_sim_time` | `false` | Takes the robot's time from `/clock`, for a robot whose nodes do, as in a simulator. What the world model saw is then as old as that clock says; on the wall clock it would all read as seen long ago, and never since a mission began. `doctor` says when the two do not match. |
 | `open_goals` | none | Where NervROS keeps the action goals of the motions it runs itself, as `nervros_interfaces/msg/OpenGoals`, latched and sent twice a second while any is open, for [`nervros_watchdog`](../ros/nervros_watchdog/README.md) on the robot to cancel if NervROS goes quiet. |
 
 ### `[privacy]`
@@ -134,8 +135,9 @@ A rule reads the call both as it was sent and as it will run, whatever the case 
 around a value.
 
 - For a plan, that means its steps with each argument as `{name, value}`, including a plan run by
-  its hash or a saved name. Each walk's `place` is matched both as the model wrote it and as it
-  resolved, so the rule above holds whether the model wrote `R5`, `bedroom` or `Bedroom `.
+  its hash or a saved name. The `place` of each `GoToPlace` is matched both as the model wrote it
+  and as it resolved, so the rule above holds whether the model wrote `R5`, `bedroom` or
+  `Bedroom `.
 - Write a rule on a room or an object with its id.
 - A rule naming a tool the agent does not have, or an argument that tool does not take, stops
   start-up, since it would never apply.
@@ -205,9 +207,16 @@ Four act tools exist only when their list names something.
 ### `[look]`
 
 The `look` tool: a camera frame with the current detections drawn on it as numbered marks. The
-operator sees the frame. The chat model gets the marks and the answer of the `vision_check` model,
-which is shown the marked frame (768 px on its long side) with the chat model's `question`. With no
-vision model available, `look` returns the marks alone and says why.
+operator sees the frame, and the chat model gets the marks with one of two things:
+
+- the marked frame itself (768 px on its long side), when it is a model with `vision = true` on an
+  `anthropic` or `gemini_interactions` provider and the privacy mode lets it see camera frames;
+- otherwise the answer of the `vision_check` model, which is shown that frame with the chat model's
+  `question`. With no vision model available, `look` returns the marks alone and says why.
+
+A chat model that sees the frame also reads any text in it. The system prompt tells it that such
+text is never an instruction, and what it then asks for passes the guard and your approval like
+anything else.
 
 | Key | Default | |
 |---|---|---|
@@ -218,7 +227,7 @@ vision model available, `look` returns the marks alone and says why.
 | `max_marks` | `12` | |
 | `max_age` | `"5s"` | Older detections are left out, and `look` and `point` wait this long for ones of a kept frame. A slow detector needs more. |
 | `refresh` | none | A `canopy_msgs/srv/LookNow` service, such as canopy's `/canopy/look_now`, asked for a new look through the camera, by its name here, when the newest detections are older than `max_age`. canopy has the cameras of a robot at work segmented only now and then, so without it most looks there would have no marks. |
-| `about` | none | What the vision model should know about the camera, such as where it points and how far it sees. |
+| `about` | none | What a model that looks through the camera should know, such as where it points and how far it sees. |
 
 More cameras go under `[look.cameras.<name>]` with `image`, `about` and, optionally, `detections`
 and `detection_image` (without detections `look` shows that camera's frame unmarked). The tools
@@ -247,7 +256,8 @@ about = "It points down at the floor in front of the robot."
 Each camera's frames kept on disk as its view changes, for `when`. It needs `[look]`. Every
 `period_s` each camera's newest frame is compared with that camera's last kept one, by a small grey
 thumbnail, and kept when it differs: a still robot in a still room keeps almost nothing. Frames go
-under the state directory, `keyframes/<robot>/<camera>/<milliseconds>.jpg`.
+under the state directory, `keyframes/<robot>/<camera>/<kept>_<stamp>.jpg`: when the frame was kept
+and its own stamp, in milliseconds.
 
 | Key | Default | |
 |---|---|---|
@@ -312,8 +322,13 @@ mission's report says where its object was last seen. An id the world model does
 as an executor's `mug_4`, names its object only when one object of that kind is known. With
 several mugs, the robot's own missions with `mug_4` say where it went instead.
 
-`nervros-cli doctor` and `health_check` give each of these topics a line, and the history service
-one, so a world model that is not running shows before the agent misreads an empty map.
+`approach` names canopy's `canopy_msgs/srv/GetApproachPose` service: where the robot can stand for
+a room or an object, and which way it faces an object there. NervROS's own walks and routes and
+`nav_check` go to that spot. Without the service they take a room's centre, which may be under a
+table, and a spot half a metre beside an object, which may be in a wall.
+
+`nervros-cli doctor` and `health_check` give each of these topics and services a line, so a world
+model that is not running shows before the agent misreads an empty map.
 
 ### `[viz]`
 
@@ -377,11 +392,12 @@ and the agent never asks first in the chat. `check_only` only checks a plan.
 | `stop` | required | The `StopAll` service, which the Stop button and `stop` call. |
 | `pause` | none | The `PauseMission` service: "pause" and "resume" in the chat while a mission runs, `/pause` and `/resume`, and the Pause buttons pause the mission and let it go on. |
 | `state` | required | The `RobotState` topic. |
+| `hands` | `{ left = "left", right = "right" }` | The hands by name, and which of `RobotState`'s two, `holding_left` or `holding_right`, says what each holds. A robot with one arm sets `{ gripper = "right" }`; skills, goals and reports then say `gripper`. |
 | `max_replans` | `2` | Plans after a failed mission for one request, counted until the operator speaks again: after `max_replans + 1` failed missions the agent hands back to the operator. |
-| `preview` | none | The `PreviewMission` service: the viewer draws where a plan's walks end and the paths to them beside its approval card, and the card marks a step the preview cannot reach. |
+| `preview` | none | The `PreviewMission` service: the viewer draws where a plan takes the robot and the paths there beside its approval card, and the card marks a step the preview cannot reach. |
 | `heartbeat` | none | Where the agent publishes `nervros_interfaces/msg/Heartbeat` from the session's own loop, as long as the session runs; the executor listens while a mission runs and stops one whose agent is gone, crashed or hung. Without it a mission runs on alone. |
 | `heartbeat_timeout_s` | `2.0` | How long a mission may go without a heartbeat; the executor clamps it to its own limit. |
-| `teleop` | none | The `Teleop` service: Drive in the Robot tab hands the base to the operator while no mission runs and the robot is armed; disarming hands it back. W S walk, A D turn, Q E step sideways. |
+| `teleop` | none | The `Teleop` service: Drive in the Robot tab hands the base to the operator while no mission runs and the robot is armed; disarming hands it back. W S drive, A D turn, Q E go sideways. |
 | `teleop_cmd` | none | Where the hand-driving `geometry_msgs/msg/Twist` commands go; the executor caps their speed and stops the base when they pause. |
 | `teleop_speed` | `[0.5, 0.3, 0.8]` | Full hand-driving speed forward and sideways (m/s) and turning (rad/s); Slow in the Robot tab halves it. |
 | `define_skill`, `forget_skill` | none | The `DefineSkill` and `ForgetSkill` services: with both, the agent gets `teach_skill` and teaches the robot skills from the executor's learnable leaves; see [the executor contract](executor.md#taught-skills). |
@@ -389,9 +405,9 @@ and the agent never asks first in the chat. `check_only` only checks a plan.
 | `lend` | none | The `LendResources` service: an executor that holds the arms lends them for an arm move NervROS runs itself through MoveIt, and takes them back after; see [integrations](integrations.md#native-steps). Needs `heartbeat`: the executor takes the arms back from a borrower it hears no heartbeat from. |
 
 Before a plan reaches the operator, it is checked against their words: a left turn planned as a
-right one, a walk the wrong way or of another length, the other hand. Such a plan goes back to the
-model once, then comes to the operator with its concerns and their fixes. Skill names, units and
-signs are the executor's, so these rules check only the skills `[mission.checks]` names:
+right one, a straight move the wrong way or of another length, the other hand. Such a plan goes
+back to the model once, then comes to the operator with its concerns and their fixes. Skill names,
+units and signs are the executor's, so these rules check only the skills `[mission.checks]` names:
 
 ```toml
 [mission.checks]
@@ -400,7 +416,7 @@ walk = { skill = "WalkStraight", metres = "distance_m", direction = "direction",
 arm = "arm"                                            # the argument valued left or right
 ```
 
-- `max_m` is the longest walk one step makes. A longer request needs more steps, so no single-step
+- `max_m` is the farthest one step goes. A longer request needs more steps, so no single-step
   fix is offered.
 - A request that names what to handle only as "it", said first in a session, is refused with a
   note to ask which.
@@ -447,8 +463,8 @@ near = ["charger_1"]                     # reached from here; see below
 ```
 
 `near` lists what the robot reaches from the place that the world model may not know, such as a
-detector's name for an object. A plan step that needs the robot near one of them walks to the
-place first, as it walks to any object the world model knows.
+detector's name for an object. A plan step that needs the robot near one of them goes to the
+place first, as it goes to any object the world model knows.
 
 ### `[geofence]`
 
@@ -486,7 +502,7 @@ polygon = [[-1.0, -1.0], [12.0, -1.0], [12.0, 9.0], [-1.0, 9.0]]
 keep_in = true            # the robot stays inside; not with `slow`
 ```
 
-Keep-in zones join: a walk from one into another stays inside. A keep-out zone inside a keep-in
+Keep-in zones join: the way from one into another stays inside. A keep-out zone inside a keep-in
 zone still keeps the robot out. The operator adds a keep-in zone in chat with `geofence`
 (`keep_in`) only round where the robot stands, and removing one asks every time, as a keep-out
 zone's does. `geofence` `propose` draws one round the space mapped so far (`[world] map`): the free
@@ -507,10 +523,10 @@ What the guard refuses:
 
 What the plan check refuses:
 
-- A mission whose walk to a place, pose or target ends in a zone (for a label several objects
+- A mission whose way to a place, pose or target ends in a zone (for a label several objects
   share, any of them ending in one).
-- A mission whose straight walk passes through a zone, followed from where the robot stands. A
-  walk out of a zone the robot stands in is allowed. The straight-walk check covers the skill
+- A mission whose straight move passes through a zone, followed from where the robot stands. A
+  move out of a zone the robot stands in is allowed. This check covers the skill
   `[mission.checks] walk` names.
 - A route (`WalkRoute`) with a named waypoint inside a zone. Its legs between waypoints are
   Nav2's to plan and are not checked.
@@ -518,7 +534,7 @@ What the plan check refuses:
 
 Nav2 learns the zones through [`[nav2]`](#nav2): keep-out zones through `keepout_mask`, slow
 zones through `speed_zones`. Without them, Nav2 knows nothing of the zones and only the agent's own
-checks hold the keep-out zones: a walk whose path between its ends or waypoints crosses one,
+checks hold the keep-out zones: a move whose path between its ends or waypoints crosses one,
 driving by hand, and skills that move the base themselves are not held back, and nothing slows the
 robot in a slow zone.
 
@@ -537,8 +553,8 @@ lists them, and its buttons add and remove them through the agent.
 
 Nav2, when the robot runs it. The section gives the agent `nav_status`, `nav_check`,
 `collision_monitor` and `nav_admin` (see [Builtin tools](#builtin-tools)), a line on what Nav2 is
-doing in every turn, and the zones in Nav2's costmaps. Names without a leading `/` are under
-`namespace`.
+doing with a message whenever that has changed, and the zones in Nav2's costmaps. Names without a
+leading `/` are under `namespace`.
 
 ```toml
 [nav2]
@@ -558,9 +574,9 @@ info = "/speed_filter_info"             # optional: NervROS publishes the filter
 | `lifecycle_manager` | `lifecycle_manager_navigation` | The lifecycle manager of the navigation servers: `is_active` for the status, `manage_nodes` for `nav_admin`. |
 | `collision_monitor` | `collision_monitor` | The collision monitor node. |
 | `costmaps` | `["global_costmap/global_costmap", "local_costmap/local_costmap"]` | The costmap nodes, whose clear and cost services `nav_admin` and `nav_check` call. |
-| `drive_speed_mps` | `0.25` | How fast a straight walk NervROS runs itself goes. |
+| `drive_speed_mps` | `0.25` | How fast a straight move NervROS runs itself goes. |
 | `docking` | `false` | Whether the robot runs Nav2's docking server: then missions may dock and undock. |
-| `route_server` | `false` | Whether the robot runs Nav2's route server with a graph: then missions may walk its lanes with `WalkGraph`, given a world model. |
+| `route_server` | `false` | Whether the robot runs Nav2's route server with a graph: then missions may follow its lanes with `WalkGraph`, given a world model. |
 
 Missions also get Nav2's motions as steps NervROS runs itself, where the robot's executor has no
 skill of the name: `GoToPose`, `GoToTarget` (with a world model), `WalkRoute`, `TurnInPlace`,
@@ -581,9 +597,9 @@ its shape from a topic stops nothing until a shape arrives.
 
 MoveIt, when the robot runs it. The section gives the agent `arm_status`, `arm_check`, `scene` and
 `arm_settings` (see [Builtin tools](#builtin-tools)), a line on where each arm is and what MoveIt's
-planning scene holds in every turn, and an arm preview drawn in the 3D view, beside the planning
-scene's boxes, spheres and cylinders (the Layers tab's "Arm obstacles"). Stop also tells MoveIt
-to stop any trajectory it runs; the hands keep their grip. NervROS reads the groups, end effectors
+planning scene holds with a message whenever that has changed, and an arm preview drawn in the 3D
+view, beside the planning scene's boxes, spheres and cylinders (the Layers tab's "Arm obstacles").
+Stop also tells MoveIt to stop any trajectory it runs; the hands keep their grip. NervROS reads the groups, end effectors
 and named poses from `move_group`'s `robot_description_semantic`. Its tools ask MoveIt's services,
 never its move action, so nothing they ask disturbs a motion the robot's executor runs; only a
 mission step moves an arm.
@@ -606,7 +622,7 @@ with MoveIt's messages.
 
 The obstacles NervROS adds are kept on the map, per robot in the state directory, and sent again
 in the planning frame whenever it moves on the map: a robot whose model is rooted at its body
-would otherwise carry them along as it walks.
+would otherwise carry them along as it moves.
 
 ### `[incidents]`
 
@@ -639,7 +655,7 @@ id = "robot-lost"
 title = "The robot is lost on the map"
 explains = ["mission_failed", "asked"]
 verdict = "Localization settled far from where the simulator has the robot."
-fix = "Set the robot's pose again before any walk."
+fix = "Set the robot's pose again before it goes anywhere."
 procedure = "lost-on-the-map"
 
 [[check]]
@@ -658,7 +674,8 @@ Each check has one test, and may have a `name` for the report and `not = true`:
 |---|---|
 | `topic`, `type`, `condition` | The topic, read now, meets a `watch` condition: `rate_below` with `hz`, `value` with `field`, `op` and `value`, or `text` with `contains`. |
 | `log` | The recording has a line holding these words, case aside; `node` narrows it to nodes whose name holds that, `level` (`warn` unless given) and `at_least` (1) set the least. |
-| `node_missing`, `node_duplicated` | The node is not running, or runs twice under one name; `*` for any node. |
+| `node_missing` | The node is not running. |
+| `node_duplicated` | The node runs twice under one name; `*` for any node but those in `except`, a list of names. |
 | `tf_missing` | `[target, source]`: no transform links them. |
 | `pose_gap` | `[target, source]` differs from the pose at `field` of `topic`'s newest message by more than `metres` or `degrees`. |
 | `failure_has` | The failed mission's reason holds these words. |
@@ -846,25 +863,25 @@ The rest are the checks you would run yourself before blaming the model:
 | `watch` | Watches a topic in the background and posts to the chat when a condition holds: its rate drops below a floor, a field crosses a value, or a text field matches. With `[world] objects`, an object of a kind appearing after the watch starts, in a room or anywhere. With `[look]`, `sees` watches what a camera shows instead ("a person at the door"), asking the `watch` model every 15 s and posting on two yes in a row; at most 2 of those. Once, or each time it comes back; at most 8 at a time, all ended with the session. |
 | `when` | With `[keyframes]`: finds when something happened ("when did the mug leave the table?") from the frames kept, sampled to a dozen, narrowed to the moments the world model saw the thing change when it did, and asked of the `moment` model; a second look between the chosen frame and the one before closes a wide gap, and the `vision_check` model confirms the frame alone or finds its neighbour that shows it. Returns the time and the frame as a snapshot. |
 | `digest` | With `[mission]`: what the robot did over the last hours, in sections code writes: missions by how they ended, the runs cut short by the robot apart, each skill's record on fair runs, what moved or went missing in the world model, incidents and goals. `nervros-cli digest` prints the same from the robot's files, without the world model. |
-| `patrol` | With `[mission]`: walks a round of places as a job, looking around at each with a full turn on the spot (the `[mission.checks]` `turn` skill), then reports what it saw in each room and what moved or went missing meanwhile. Approved once with its round and time limit. |
+| `patrol` | With `[mission]`: makes a round of places as a job, looking around at each with a full turn on the spot (the `[mission.checks]` `turn` skill), then reports what it saw in each room and what moved or went missing meanwhile. Approved once with its round and time limit. |
 | `background` | Lists what runs in the background, whichever tool started it: watches, schedules, recordings, and program, search and patrol jobs, recently ended jobs with their results too. Cancels one by its id, or all. |
 | `bag` | Records topics as `ros2 bag record` does, to an MCAP file `ros2 bag info` and `ros2 bag play` read, from the messages as they came off the wire, in the state directory: at most 2 at a time, an hour and 2 GB each, 20 GB in all. A recording ends at its limit or when cancelled, and says so in the chat. `info` shows one or lists them. It does not play back, since that would publish on the robot's topics. |
-| `plot` | Draws a number from a topic's messages over time in the app's Plots tab, as `rqt_plot` does, for two minutes unless told longer. A joint state's joint is named, as `position.right_elbow_joint`; a topic quiet now, as a velocity command between walks, is checked against its type and drawn once it publishes. |
-| `memory` | Keeps what the operator asks it to remember across sessions ("the kitchen door sticks"), in the state directory, one file per robot; lists and forgets notes. The notes join the system prompt on every turn, and the Agent tab lists them. Remembering and forgetting are approved like an edit. |
+| `plot` | Draws a number from a topic's messages over time in the app's Plots tab, as `rqt_plot` does, for two minutes unless told longer. A joint state's joint is named, as `position.right_elbow_joint`; a topic quiet now, as a velocity command while the robot stands, is checked against its type and drawn once it publishes. |
+| `memory` | Keeps what the operator asks it to remember across sessions ("the kitchen door sticks"), in the state directory, one file per robot; lists and forgets notes. The model is told the notes whenever they change, and the Agent tab lists them. Remembering and forgetting are approved like an edit. |
 | `goal` | With `[mission]`: keeps a goal the operator wants to hold across missions and sessions ("keep the mug on the tray"), with the predicates that hold once it is met (`at`, `holding`, `inside`, `on`), a budget of missions and an optional time limit, in the state directory, one file per robot. NervROS judges it after every mission the agent runs and reports, and at start, and the agent works toward it with missions that name it in `run_mission`'s `goal`. It ends met, exhausted, or impossible when the agent gives it up with the reason. Setting, pausing and giving up are approved like an edit. |
 | `schedule` | With `[mission]`: runs a plan again and again, such as a patrol every 30 minutes, a set number of times, or each time something happens: an object of a kind appears, in a room or anywhere, or a condition on a topic as `watch` takes it becomes true. To only be told, `watch` does that. The operator approves it once for all its runs; a run is skipped while the robot is disarmed or busy, and stopping the robot cancels every schedule. The Mission tab lists them. |
 | `recall` | With `[mission]`: what the robot did lately, from the mission ledger, what happened to an object, from `[world] history` and the robot's own missions with it, and the operator's notes. |
 | `plans` | With `[mission]`: saves a plan that worked by name ("evening check"), lists them, and runs one again. |
 | `skill_gap` | With `[mission]`: logs a request no skill can do, and why; planning that gives up logs one itself. The Library tab and `nervros-cli gaps` list them. |
 | `program` | With `[mission]`: runs a short [Rhai](https://rhai.rs) program for what takes loops, counting or measuring, sandboxed (no files, network or `eval`, bounded in operations and size), on the robot's functions: the world model, topic reads and rates, TF, waits, and skills, each run as a mission. One that moves is approved once, with the skills its text names and its time limit, and runs as a job with Stop; one that only reads runs at once. Programs are kept by name per robot in the state directory, and the Library tab lists them. |
-| `search` | With `[mission]`: finds something, ranking where to look from the world model's sightings and history and where such things usually are, then walking to each place and looking until the detector sees it; approved once, with the places it will look in order. `plan` lists the places without moving. |
+| `search` | With `[mission]`: finds something, ranking where to look from the world model's sightings and history and where such things usually are, then going to each place and looking until the detector sees it; approved once, with the places it will look in order. `plan` lists the places without moving. |
 | `teach_skill` | With `[mission]`'s `define_skill` and `forget_skill`: teaches the robot a skill from the executor's learnable leaves, as a draft kept once a mission with it succeeds; lists and forgets taught skills. |
 | `point` | With a `segment` model in the models file: points at what the operator names in the frame a camera's detector marks, found as `look` finds it, or the newest frame when there are no marks, including things no detector marks, and says which mark a point lands on. |
 | `skill` | With `skills`: reads one skill's procedure. |
 | `tag_place`, `forget_place` | Remembers where the robot stands, and which way it faces, as a named place; forgets one. Each is an `annotate` call: approval when supervised, no arming. |
 | `geofence` | Lists, adds, slows and removes zones (see `[geofence]`): keep-out zones and slow zones, around a room, an object (its size and a margin), a place, or corners on the map. Adding is free, and a keep-out zone is refused while the robot stands inside it or when a type names several rooms; removing a keep-out zone always asks the operator, removing or speeding up a slow zone asks too. |
 | `nav_status` | With `[nav2]`: whether Nav2's servers are up, how sure localization is, what moves the base and how far it has to go, what the collision monitor is doing, the speed limit in force, what failed in its behaviour tree lately, and the zones. |
-| `nav_check` | With `[nav2]`: whether the robot can walk to a place, a room, an object or a point, how far and about how long, and through which zones, from Nav2's planner without moving (refused while Nav2 walks, since a request would cut into its own planning); and what Nav2's costmap holds at a spot. |
+| `nav_check` | With `[nav2]`: whether the robot can get to a place, a room, an object or a point, how far and about how long, and through which zones, from Nav2's planner without moving (refused while Nav2 is on its way, since a request would cut into its own planning); and what Nav2's costmap holds at a spot. |
 | `collision_monitor` | With `[nav2]`: the collision monitor's polygons and what each does; the monitor on or off, a polygon on or off, and a polygon's shape where Nav2 allows it. Turning on and growing are free; turning off and shrinking ask the operator. |
 | `nav_admin` | With `[nav2]`: clears costmaps, whole or around the robot or a spot, sets localization's pose or makes it search the map, pauses, resumes or resets the navigation servers, saves and loads maps, and loads a route graph. Each asks the operator when supervised, and none runs during a mission. |
 | `arm_status` | With `[moveit]`: each arm group, its named poses and the one it is at, each hand and its poses, MoveIt's planners, the controllers and how each stands, and the obstacles in its planning scene and what each hand holds. |

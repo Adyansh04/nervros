@@ -191,7 +191,7 @@ impl TagPlace {
         let spec = ToolSpec::new(
             "tag_place",
             "Remembers where the robot stands now, and which way it faces, as a named place, for \
-             plans to walk back to (\"remember this spot as the reading corner\"). It is kept \
+             plans to go back to (\"remember this spot as the reading corner\"). It is kept \
              across sessions; list_places lists it.",
             json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "The place's name, such as reading_corner."},

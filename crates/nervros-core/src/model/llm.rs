@@ -16,7 +16,7 @@ use crate::providers::{Role, free_only};
 use crate::secret::SecretError;
 
 pub use rig::AgentBuilder;
-pub use rig::agent::tool::DynamicTool;
+pub use rig::tool::DynamicTool;
 
 mod client;
 mod history;
@@ -31,7 +31,7 @@ pub(crate) use history::REPORT_MARK;
 pub use history::{History, RESERVE_TOKENS, tokens_of};
 pub use roles::summarise;
 pub use turn::{
-    AgentSource, CallCost, LoopTool, OnCall, OnDelta, ToolFuture, TurnSetup, chat,
+    AgentSource, CallCost, LoopTool, OnCall, OnDelta, ToolFuture, ToolReply, TurnSetup, chat,
     definition_chars, fixed_cost, fixed_tokens,
 };
 
@@ -60,6 +60,16 @@ impl ImageInput {
             bytes: crate::vision::jpeg(&small)?,
             format: ImageFormat::Jpeg,
         })
+    }
+
+    /// As rig sends it: its bytes in base64 and their type.
+    fn encoded(&self) -> (String, ImageMediaType) {
+        let media = match self.format {
+            ImageFormat::Jpeg => ImageMediaType::JPEG,
+            ImageFormat::Png => ImageMediaType::PNG,
+        };
+        let data = base64::engine::general_purpose::STANDARD.encode(&self.bytes);
+        (data, media)
     }
 }
 
@@ -234,11 +244,7 @@ pub fn user_message(text: &str, shots: &[Shot], text_first: bool) -> Message {
         if !shot.label.is_empty() {
             content.push(UserContent::text(&shot.label));
         }
-        let media = match shot.image.format {
-            ImageFormat::Jpeg => ImageMediaType::JPEG,
-            ImageFormat::Png => ImageMediaType::PNG,
-        };
-        let data = base64::engine::general_purpose::STANDARD.encode(&shot.image.bytes);
+        let (data, media) = shot.image.encoded();
         content.push(UserContent::image_base64(data, Some(media), None));
     }
     if text_first {

@@ -232,7 +232,7 @@ impl Catalog {
         let mut out = Vec::new();
         if self.can_travel() {
             let mut text = format!(
-                "- {GO_TO_PLACE}(place): walk to a named place, a room, or up to an object.\n    \
+                "- {GO_TO_PLACE}(place): go to a named place, a room, or up to an object.\n    \
                  place: a place or room from list_places, or an object id from find_objects"
             );
             for o in self.skill(GO_TO_TARGET).iter().flat_map(|s| &s.outputs) {

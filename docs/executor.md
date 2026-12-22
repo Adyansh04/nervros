@@ -40,7 +40,7 @@ it, and turns it away when:
 | `validate` | `ValidateMission` service | The tree checks `execute` makes, without running it and without the hash, busy, hand-driving and health checks: diagnostics written for a model to act on, the tree's hash and its worst-case duration. |
 | `catalog` | `GetCatalog` service | The skill catalog as JSON (below), the TreeNodesModel XML of the leaves and the macros, and the BehaviorTree.CPP version. |
 | `stop` | `StopAll` service | Halts the tree, cancels every goal on every action server the skills use, whoever sent it, and holds posture while the hands keep their grip. The reference executor also cancels the arm trajectory controller's goal, which holds the arm where it is, and leaves the hand controllers alone, and cancels the goals of the servers NervROS's own motions use (`NavigateThroughPoses`, `FollowPath`, `Wait`, MoveIt's `MoveGroup` and `ExecuteTrajectory`). Safe to call at any time, with or without a mission. |
-| `state` | `RobotState` topic | Transient local, on change and at 1 Hz: the running mission and step, whether it is paused, the resources held, what each hand holds, whether a stop is in force, whether the base is driven by hand, and whether the robot can walk (its tilt, and why not when it cannot). |
+| `state` | `RobotState` topic | Transient local, on change and at 1 Hz: the running mission and step, whether it is paused, the resources held, what each hand holds, whether a stop is in force, whether the base is driven by hand, and whether the robot can move (its tilt, and why not when it cannot). |
 | `preview` | `PreviewMission` service | Optional. Where each step of a tree would end the robot and the path Nav2's planner finds there, chained from the robot's pose now, with a note when there is none; only the planner runs. The app draws it beside the plan's approval card. |
 | `pause` | `PauseMission` service | Optional. Pauses the running mission, or resumes it; see below. |
 | `heartbeat` | `Heartbeat` topic | Optional. The agent's heartbeats while a mission runs; see the deadman below. |
@@ -57,7 +57,7 @@ diagnostic when:
 - another mission is running (`BUSY`),
 - the executor is shutting down (`SHUTTING_DOWN`),
 - the base is driven by hand (`TELEOP_ACTIVE`),
-- the robot cannot walk or stand for what the mission needs (`ROBOT_CANNOT_MOVE`).
+- the robot cannot move or stand as the mission needs (`ROBOT_CANNOT_MOVE`).
 
 A tree that fails its checks ends as `REJECTED` too, with the diagnostics in `diagnostics_json`.
 
@@ -92,8 +92,8 @@ keep their grip.
 - `RobotState` and the feedback say `paused` once the robot has stopped. While a pick or a place
   finishes they do not, and `RobotState`'s `message` says what it waits for.
 
-`pause: false` resumes. The halted step starts again from its beginning, so a walk to a place sets
-out again, while the reference executor's straight walk and turn do only what was left of them.
+`pause: false` resumes. The halted step starts again from its beginning, so the way to a place
+starts again, while the reference executor's straight move and turn do only what was left of them.
 The watchdog does not count the pause, and gives back the time the halted step had run, since that
 step runs again. A pause longer than the executor's limit (600 s in the reference executor) ends
 the mission.
@@ -110,9 +110,10 @@ as `StopAll` would, when no `Heartbeat` from that client has arrived for that lo
 - It counts only that client's beats (or every client's when none is named), so another agent
   cannot keep a mission alive.
 - NervROS beats from its session's own loop, the one that serves Stop, so an agent that crashed or
-  hung stops beating too.
+  hung stops beating too. A crash inside a tool the chat model called fails that call alone, and the
+  model is told that what it did is not known; any other crash ends NervROS at once.
 
-The executor refuses to start a mission that moves the base when the robot cannot walk, and stops a
+The executor refuses to start a mission that moves the base when the robot cannot move, and stops a
 running one when that changes. The reference executor reads the body's tilt from the IMU and
 whether the balance controller is active, with some hysteresis, and says why in `RobotState`.
 
@@ -133,6 +134,9 @@ whether the balance controller is active, with some hysteresis, and says why in 
   know what that hand holds: `holding_<arm>` stays empty, `message` says "<arm> hand unknown",
   and the hand counts as full until a place with it succeeds, or until the executor finds the arms
   free of any grip. The planner treats it as full, and a goal's `holding` check as not known.
+- `RobotState` has a field for a left hand and one for a right. A robot with other hands, such as
+  one gripper, uses either field and names the hand in its profile (`[mission] hands`). Its
+  skills' arguments and predicates then use that name.
 
 ## A mission
 
@@ -218,8 +222,8 @@ whether the balance controller is active, with some hysteresis, and says why in 
   - `hand_empty(arm)`;
   - `still()`, an effect: the skill holds the base only to keep it where it is, as a wait does.
 
-  It follows the plan from the robot's current state. It adds a walk before a step that needs
-  the robot near a known object, forgets where the robot is after a skill that takes the base
+  It follows the plan from the robot's current state. It adds the way there before a step that
+  needs the robot near a known object, forgets where the robot is after a skill that takes the base
   unless it is `still()`, and rejects a step whose hand is wrong, with the fix spelled out. Other
   predicates are advisory: the executor stores and lists them but checks none, and only the
   macros' own conditions guard a step.

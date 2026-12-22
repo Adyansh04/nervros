@@ -636,6 +636,12 @@ async fn a_nav2_goal_inside_a_keep_out_zone_is_refused() {
             "FollowPath",
             json!({"path": {"poses": [at("map", json!({"x": 2.2}))]}}),
         ),
+        // Poses in a list of their own type, whose header names the frame for them.
+        send(
+            "/navigate_through_poses",
+            "NavigateThroughPoses",
+            json!({"poses": {"header": {"frame_id": "odom"}, "goals": [at("", json!({"x": 1.5}))]}}),
+        ),
     ];
     for goal in goals {
         let out = tool(&tools, "action_goal").call(goal.clone()).await;

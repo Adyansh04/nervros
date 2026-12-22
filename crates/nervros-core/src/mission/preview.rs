@@ -99,7 +99,7 @@ mod tests {
              "goal": {"header": {"frame_id": "map"}, "pose": {"position": {"x": 1.0, "y": 2.0},
                       "orientation": {"x": 0.0, "y": 0.0, "z": FRAC_1_SQRT_2, "w": FRAC_1_SQRT_2}}},
              "path": {"poses": []}},
-            {"step_id": "s2", "note": "walks there along Nav2's path",
+            {"step_id": "s2", "note": "goes there along Nav2's path",
              "goal": {"header": {"frame_id": "map"}, "pose": {"position": {"x": 9.99, "y": 0.0},
                       "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}}},
              "path": {"poses": poses}},

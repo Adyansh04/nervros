@@ -191,6 +191,16 @@ pub struct ImageArtifact {
     pub stamp_s: f64,
 }
 
+/// An image for whoever reads an outcome to look at.
+#[derive(Debug, Clone)]
+pub struct Sight {
+    /// The image, small enough for a model.
+    pub image: crate::llm::ImageInput,
+    /// What a vision model is asked about it for a reader that sees no images itself; none leaves
+    /// that reader without it.
+    pub ask: Option<String>,
+}
+
 /// What a call returned.
 #[derive(Debug, Clone)]
 pub struct ToolOutcome {
@@ -202,6 +212,8 @@ pub struct ToolOutcome {
     pub message: String,
     /// Images for the GUI.
     pub images: Vec<ImageArtifact>,
+    /// What the model is to look at.
+    pub sight: Option<Sight>,
 }
 
 impl ToolOutcome {
@@ -213,6 +225,7 @@ impl ToolOutcome {
             data,
             message: String::new(),
             images: Vec::new(),
+            sight: None,
         }
     }
 
@@ -224,6 +237,7 @@ impl ToolOutcome {
             data: Value::Null,
             message: message.into(),
             images: Vec::new(),
+            sight: None,
         }
     }
 
@@ -235,6 +249,7 @@ impl ToolOutcome {
             data: Value::Null,
             message: message.into(),
             images: Vec::new(),
+            sight: None,
         }
     }
 

@@ -1,0 +1,14 @@
+{
+  "interactions": [
+    {
+      "index": 1,
+      "changes": [
+        {
+          "path": "/input/3/result/objects/0/id",
+          "recorded": "O12",
+          "sent": "O4471"
+        }
+      ]
+    }
+  ]
+}

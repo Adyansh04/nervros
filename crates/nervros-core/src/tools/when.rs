@@ -97,11 +97,9 @@ impl WhenTool {
         let (from_ms, to_ms) = (millis(now_s - hours * 3600.0), millis(now_s));
         // A day of frames is tens of thousands of files: listed off the async threads.
         let (keyframes, asked) = (Arc::clone(&self.keyframes), camera.clone());
-        let all = tokio::task::spawn_blocking(move || {
-            keyframes.between(asked.as_deref(), from_ms, to_ms)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let all =
+            crate::contain::blocking(move || keyframes.between(asked.as_deref(), from_ms, to_ms))
+                .await?;
         let camera = camera.as_deref();
         if all.is_empty() {
             return Err(format!(
@@ -110,7 +108,7 @@ impl WhenTool {
                 camera.map_or_else(String::new, |c| format!(" from the {c} camera"))
             ));
         }
-        let frames = self.around_events(what, now_s - hours * 3600.0, all).await;
+        let frames = self.around_events(what, all).await;
         let picked = sample(&frames, MOST_FRAMES);
         let Some((mut chosen, mut model)) = self.ask(what, &picked, now_s).await? else {
             let mut out = ToolOutcome::ok(json!({"found": false, "frames": picked.len()}));
@@ -142,26 +140,25 @@ impl WhenTool {
         self.found(&chosen, &model, confirmed, now_s).await
     }
 
-    /// The frames around the moments the world model saw what `what` names change, when it saw
-    /// any since `since_s`; otherwise `all`.
-    async fn around_events(&self, what: &str, since_s: f64, all: Vec<Keyframe>) -> Vec<Keyframe> {
-        let Some(missions) = &self.missions else {
+    /// Those of `all` around the moments the world model saw what `what` names change, when it saw
+    /// any; otherwise `all`. Both carry the robot's stamps, whatever clock those are on.
+    async fn around_events(&self, what: &str, all: Vec<Keyframe>) -> Vec<Keyframe> {
+        let (Some(missions), Some(first)) = (&self.missions, all.iter().map(|k| k.stamp_ms).min())
+        else {
             return all;
         };
+        #[expect(clippy::cast_precision_loss, reason = "milliseconds since 1970")]
+        let since_s = first.saturating_sub(AROUND_MS) as f64 / 1000.0;
         let events: Vec<u64> = missions
             .object_events(what, since_s)
             .await
             .iter()
-            .filter_map(|e| {
-                let sec = e["stamp"]["sec"].as_f64()?;
-                Some(millis(
-                    sec + e["stamp"]["nanosec"].as_f64().unwrap_or(0.0) * 1e-9,
-                ))
-            })
+            .filter(|e| e["stamp"].is_object())
+            .map(|e| millis(crate::stamp_s(&e["stamp"])))
             .collect();
         let near: Vec<Keyframe> = all
             .iter()
-            .filter(|k| events.iter().any(|e| k.at_ms.abs_diff(*e) <= AROUND_MS))
+            .filter(|k| events.iter().any(|e| k.stamp_ms.abs_diff(*e) <= AROUND_MS))
             .cloned()
             .collect();
         if near.is_empty() { all } else { near }
@@ -176,7 +173,7 @@ impl WhenTool {
         now_s: f64,
     ) -> Result<Option<(Keyframe, String)>, String> {
         let owned: Vec<Keyframe> = frames.to_vec();
-        let shots = tokio::task::spawn_blocking(move || {
+        let shots = crate::contain::blocking(move || {
             owned
                 .iter()
                 .enumerate()
@@ -192,8 +189,7 @@ impl WhenTool {
                 })
                 .collect::<Result<Vec<_>, String>>()
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         let prompt = format!("Which frame first shows this: {what}?");
         let (reply, model) = self
             .seer
@@ -211,13 +207,12 @@ impl WhenTool {
         now_s: f64,
     ) -> Result<ToolOutcome, String> {
         let path = frame.path.clone();
-        let (jpeg, size) = tokio::task::spawn_blocking(move || {
+        let (jpeg, size) = crate::contain::blocking(move || {
             let jpeg = std::fs::read(&path).map_err(|e| e.to_string())?;
             let size = image::image_dimensions(&path).map_err(|e| e.to_string())?;
             Ok::<_, String>((jpeg, size))
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         #[expect(clippy::cast_precision_loss, reason = "milliseconds since 1970")]
         let stamp_s = frame.at_ms as f64 / 1000.0;
         let snapshot = self.snapshots.store(jpeg, size, stamp_s, Vec::new());
@@ -303,7 +298,7 @@ async fn confirm(
 /// Whether the vision check says `frame` shows `what`; none when no model answers.
 async fn shows(seer: &dyn Seer, what: &str, frame: &Keyframe) -> Option<bool> {
     let path = frame.path.clone();
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
+    let bytes = crate::contain::blocking(move || std::fs::read(path))
         .await
         .ok()?
         .ok()?;
@@ -358,6 +353,7 @@ mod tests {
             .map(|ms| Keyframe {
                 camera: "head".to_owned(),
                 at_ms: *ms,
+                stamp_ms: *ms,
                 path: format!("/k/{ms}.jpg").into(),
             })
             .collect()
@@ -373,6 +369,7 @@ mod tests {
     }
 
     /// Says yes to a frame whose bytes are `y`.
+    #[derive(Debug)]
     struct ByBytes;
 
     #[async_trait]
@@ -406,6 +403,7 @@ mod tests {
                 Keyframe {
                     camera: "head".to_owned(),
                     at_ms: u64::try_from(i).unwrap(),
+                    stamp_ms: 0,
                     path,
                 }
             })

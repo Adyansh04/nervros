@@ -5,7 +5,7 @@
   <version>0.1.0</version>
   <description>
     Cancels the action goals the NervROS agent's own motions have open on the robot, such as a
-    walk it sent Nav2 itself, when the agent goes quiet.
+    place it sent Nav2 to itself, when the agent goes quiet.
   </description>
   <maintainer email="gupta.adyansh@gmail.com">Adyansh</maintainer>
   <license>BSD-3-Clause</license>

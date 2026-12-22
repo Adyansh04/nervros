@@ -91,6 +91,7 @@ pub(crate) fn config(real: Option<&MissionConfig>) -> MissionConfig {
         define_skill: real.and_then(|r| r.define_skill.clone()),
         forget_skill: real.and_then(|r| r.forget_skill.clone()),
         state: STATE.to_owned(),
+        hands: real.map(|r| r.hands.clone()).unwrap_or_default(),
         max_replans: real.map_or(2, |r| r.max_replans),
         heartbeat: real.and_then(|r| r.heartbeat.clone()),
         heartbeat_timeout_s: real.map_or(2.0, |r| r.heartbeat_timeout_s),
@@ -1339,12 +1340,31 @@ impl RobotPort for Composite {
             .await
     }
 
+    async fn latest_fresh_shared(
+        &self,
+        topic: &str,
+        msg_type: &str,
+        wait: Duration,
+        max_age: Duration,
+    ) -> Result<Arc<Value>, RosError> {
+        if topic == STATE {
+            return self.state(wait, max_age).await.map(Arc::new);
+        }
+        self.inner
+            .latest_fresh_shared(topic, msg_type, wait, max_age)
+            .await
+    }
+
     fn frames(&self, topic: &str) -> Result<watch::Receiver<Option<Arc<Frame>>>, RosError> {
         self.inner.frames(topic)
     }
 
     fn transform(&self, target: &str, source: &str) -> Result<Transform, RosError> {
         self.inner.transform(target, source)
+    }
+
+    fn ros_now_s(&self) -> f64 {
+        self.inner.ros_now_s()
     }
 
     async fn graph(&self) -> Result<Graph, RosError> {
@@ -1380,6 +1400,14 @@ impl RobotPort for Composite {
         msg_type: &str,
     ) -> Result<BoxStream<'static, usize>, RosError> {
         self.inner.arrivals(topic, msg_type).await
+    }
+
+    async fn raw(
+        &self,
+        topic: &str,
+        msg_type: &str,
+    ) -> Result<BoxStream<'static, Vec<u8>>, RosError> {
+        self.inner.raw(topic, msg_type).await
     }
 
     async fn messages(

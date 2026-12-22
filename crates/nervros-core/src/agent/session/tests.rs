@@ -34,6 +34,8 @@ struct Scripted {
     ready_after: Option<Duration>,
     /// How long it was set aside, each time.
     parked: Mutex<Vec<Duration>>,
+    /// Sees images in tool results.
+    sees: bool,
 }
 
 impl Scripted {
@@ -46,6 +48,7 @@ impl Scripted {
             minute_refusals: std::sync::atomic::AtomicUsize::new(0),
             ready_after: None,
             parked: Mutex::default(),
+            sees: false,
         }
     }
 }
@@ -81,6 +84,9 @@ impl AgentSource for Scripted {
     }
     fn ready_in(&self, _role: Role, _need: Need) -> Option<Duration> {
         self.ready_after
+    }
+    fn sees_results(&self, _id: &str) -> bool {
+        self.sees
     }
 }
 
@@ -337,7 +343,7 @@ async fn a_synchronous_act_leaves_the_tools_offered_to_check_its_effect() {
 }
 
 #[tokio::test]
-async fn once_a_mission_has_started_the_model_is_offered_no_tools() {
+async fn once_a_mission_has_started_the_model_can_only_answer() {
     let model = MockCompletionModel::from_turns([
         MockTurn::tool_call("c1", "find_objects", json!({})),
         MockTurn::text("Started."),
@@ -367,12 +373,150 @@ async fn once_a_mission_has_started_the_model_is_offered_no_tools() {
     };
     let events = collect_until_finished(&mut rx, approve, &session).await;
     assert!(events.iter().any(|e| matches!(e, Event::Reply { .. })));
-    let offered: Vec<usize> = model.requests().iter().map(|r| r.tools.len()).collect();
+    let requests = model.requests();
+    assert_eq!(requests[1].tools, requests[0].tools, "listed as before");
     assert_eq!(
-        offered,
-        [1, 0],
-        "the reply after the act is asked for without tools"
+        requests[1].tool_choice,
+        Some(rig::message::ToolChoice::None)
     );
+    let read = format!("{:?}", requests[1].chat_history);
+    assert!(
+        read.contains("tell the operator what you started"),
+        "{read}"
+    );
+}
+
+/// A camera that hands its frame over to look at.
+struct Camera(ToolSpec);
+
+#[async_trait]
+impl Tool for Camera {
+    fn spec(&self) -> Cow<'_, ToolSpec> {
+        Cow::Borrowed(&self.0)
+    }
+    async fn call(&self, _args: Value) -> ToolOutcome {
+        ToolOutcome {
+            sight: Some(crate::tools::Sight {
+                image: crate::llm::ImageInput {
+                    bytes: vec![0xFF, 0xD8],
+                    format: crate::llm::ImageFormat::Jpeg,
+                },
+                ask: Some("What is on the table?".to_owned()),
+            }),
+            ..ToolOutcome::ok(json!({"snapshot": "s1"}))
+        }
+    }
+}
+
+/// A vision model that says what it was asked.
+#[derive(Debug)]
+struct Repeats;
+
+#[async_trait]
+impl crate::look::Eyes for Repeats {
+    async fn see(
+        &self,
+        prompt: &str,
+        _image: crate::llm::ImageInput,
+    ) -> Result<(String, String), String> {
+        Ok((format!("asked: {prompt}"), "eyes".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn a_model_sees_a_frame_itself_or_reads_what_a_vision_model_saw() {
+    for sees in [true, false] {
+        let model = MockCompletionModel::from_turns([
+            MockTurn::tool_call("c1", "look", json!({})),
+            MockTurn::text("A mug."),
+            MockTurn::text("Still a mug."),
+        ]);
+        let spec = ToolSpec::new("look", "Looks.", json!({"type": "object"}), Risk::Observe);
+        let session = Session::start(
+            Arc::new(Scripted {
+                sees,
+                ..Scripted::new(model.clone())
+            }),
+            one_tool(Arc::new(Camera(spec))),
+            Arc::new(Guard::new(Policy::default())),
+            None,
+            SessionConfig {
+                eyes: Some(Arc::new(Repeats)),
+                ..SessionConfig::default()
+            },
+        );
+        let mut rx = session.subscribe();
+        for text in ["look", "and now?"] {
+            session.send(Command::User(text.to_owned()));
+            collect_until_finished(&mut rx, |_| None, &session).await;
+        }
+        for request in &model.requests()[1..] {
+            let read = format!("{:?}", request.chat_history);
+            assert_eq!(read.contains("Image("), sees, "{read}");
+            assert_eq!(read.contains("asked: What is on the table?"), !sees);
+            assert_eq!(read.contains("look at it yourself"), sees);
+        }
+    }
+}
+
+/// A stack whose state is another each time it is asked.
+#[derive(Debug, Default)]
+struct Restless(std::sync::atomic::AtomicUsize);
+
+impl crate::memory::Notes for Restless {
+    fn about(&self) -> &'static str {
+        "stacks"
+    }
+    fn is_operators_wish(&self) -> bool {
+        false
+    }
+    fn text(&self) -> String {
+        format!("Nav2: {} m to go", self.0.load(Ordering::SeqCst))
+    }
+}
+
+#[tokio::test]
+async fn every_request_of_a_conversation_begins_as_the_one_before_it() {
+    // A turn that runs out of steps, one that does not, and one that calls nothing.
+    let find = |n: usize| MockTurn::tool_call(format!("c{n}"), "find_objects", json!({"n": n}));
+    let model = MockCompletionModel::from_turns([
+        find(1),
+        find(2),
+        MockTurn::text("I found some."),
+        find(3),
+        MockTurn::text("I found the rest."),
+        MockTurn::text("You are welcome."),
+    ]);
+    let note = Arc::new(Restless::default());
+    let session = Session::start(
+        Arc::new(Scripted::new(model.clone())),
+        registry(Risk::Observe),
+        Arc::new(Guard::new(Policy::default())),
+        None,
+        SessionConfig {
+            preamble: "You are a robot.".to_owned(),
+            max_model_calls: 3,
+            notes: vec![Arc::clone(&note) as Arc<dyn crate::memory::Notes>],
+            ..SessionConfig::default()
+        },
+    );
+    let mut rx = session.subscribe();
+    for (n, text) in ["find all", "and the rest", "thanks"].iter().enumerate() {
+        note.0.store(n, Ordering::SeqCst);
+        session.send(Command::User((*text).to_owned()));
+        collect_until_finished(&mut rx, |_| None, &session).await;
+    }
+    let requests = model.requests();
+    assert_eq!(requests.len(), 6);
+    for pair in requests.windows(2) {
+        let (before, after) = (&pair[0], &pair[1]);
+        assert!(after.chat_history.starts_with(&before.chat_history));
+        assert_eq!(after.tools, before.tools);
+    }
+    let last = format!("{:?}", requests[5].chat_history);
+    for told in ["0 m to go", "1 m to go", "2 m to go"] {
+        assert_eq!(last.matches(told).count(), 1, "{last}");
+    }
 }
 
 #[tokio::test]
@@ -1393,6 +1537,57 @@ impl Tool for Broken {
     async fn call(&self, _args: Value) -> ToolOutcome {
         ToolOutcome::failed("the camera is not publishing")
     }
+}
+
+/// A tool that crashes.
+struct Crashing(ToolSpec);
+
+#[async_trait]
+impl Tool for Crashing {
+    fn spec(&self) -> Cow<'_, ToolSpec> {
+        Cow::Borrowed(&self.0)
+    }
+    async fn call(&self, _args: Value) -> ToolOutcome {
+        tokio::task::yield_now().await;
+        panic!("index 3 of 2")
+    }
+}
+
+#[tokio::test]
+async fn a_tool_that_crashes_fails_its_call_and_counts_as_having_acted() {
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call("c1", "drive", json!({})),
+        MockTurn::error("the provider went away"),
+    ]);
+    let spec = ToolSpec::new("drive", "Drives.", json!({"type": "object"}), Risk::Motion);
+    let guard = Arc::new(Guard::new(Policy::default()));
+    guard.set_armed(true);
+    let session = Session::start(
+        Arc::new(Scripted::new(model.clone())),
+        one_tool(Arc::new(Crashing(spec))),
+        guard,
+        None,
+        SessionConfig::default(),
+    );
+    let mut rx = session.subscribe();
+    session.send(Command::User("drive".into()));
+    let approve = |e: &Event| match e {
+        Event::ApprovalRequested { id, .. } => Some(Command::Approve(*id)),
+        _ => None,
+    };
+    let events = collect_until_finished(&mut rx, approve, &session).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ToolFinished { status: Status::Failed, message, .. } if message == "it crashed"
+    )));
+    let read = format!("{:?}", model.requests()[1].chat_history);
+    assert!(read.contains("the tool crashed (index 3 of 2)"), "{read}");
+    // The model's reply is lost after it, and no other model is asked to drive again.
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Notice { text } if text.contains("already acted")))
+    );
 }
 
 fn one_tool(tool: Arc<dyn Tool>) -> Arc<Registry> {

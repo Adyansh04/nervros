@@ -11,7 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nervros_core::app::Agent;
 use nervros_core::doctor::Check;
 use nervros_core::job::JobState;
-use nervros_core::mission::{Outcome, held_by};
+use nervros_core::mission::Outcome;
+use nervros_core::mission::hands::in_words;
 use nervros_core::session::{Command, Event};
 use nervros_ros::lock;
 use rerun::external::egui::{self, Color32, Frame, Key, Margin, Modifiers, RichText};
@@ -417,7 +418,10 @@ impl Gui {
             (Some(editor), true, _) => {
                 egui::CentralPanel::no_frame().show(ui, |ui| editor.canvas(ui));
             }
-            _ => eframe::App::ui(&mut self.viewer, ui, frame),
+            _ => {
+                self.bridge.sized(ui.available_size().into());
+                eframe::App::ui(&mut self.viewer, ui, frame);
+            }
         }
         actions
     }
@@ -986,11 +990,10 @@ impl Gui {
             return "Stopping…".to_owned();
         }
         let live = self.live();
-        let held = live.executor.as_ref().and_then(|s| {
-            ["left", "right"].into_iter().find_map(|hand| {
-                let obj = held_by(s, hand);
-                (!obj.is_empty()).then(|| format!("Stop · {hand} hand keeps {obj}"))
-            })
+        let hands = self.agent.profile.hands();
+        let held = live.executor.as_ref().and_then(|state| {
+            let (hand, obj) = hands.all(state).find(|(_, obj)| !obj.is_empty())?;
+            Some(format!("Stop · {} keeps {obj}", in_words(hand)))
         });
         held.unwrap_or_else(|| "Stop mission".to_owned())
     }

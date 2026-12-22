@@ -124,6 +124,12 @@ impl Bridge {
         self.layout.send();
     }
 
+    /// Tells the layout how large the viewer is drawn, in any unit, so that a map is framed whole
+    /// in the pane it has.
+    pub fn sized(&self, size: [f32; 2]) {
+        self.layout.sized(size);
+    }
+
     /// Keeps the 3D view on the robot from the angle it has, or frames the whole map again; the
     /// layout is sent anew, so its panes are put back too.
     pub fn follow(&self, on: bool) {

@@ -346,6 +346,7 @@ mod tests {
     use nervros_ros::fake::FakeRobot;
     use serde_json::json;
 
+    #[derive(Debug)]
     struct Says(&'static str);
 
     #[async_trait]
@@ -401,7 +402,6 @@ mod tests {
                 Arc::clone(&cameras),
                 Arc::clone(&robot),
                 Arc::clone(&snapshots),
-                None,
             )),
             cameras,
             seer: Arc::new(Says("**1:** No. It is still on the table.")),

@@ -153,7 +153,7 @@ fn tools(n: usize, first: &Arc<Mutex<Option<String>>>) -> Vec<LoopTool> {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get_or_insert_with(|| called.clone());
-                    Box::pin(async { json!({"ok": true}) })
+                    Box::pin(async { json!({"ok": true}).into() })
                 }),
             }
         })
@@ -181,6 +181,7 @@ async fn first_calls_as_the_tool_list_grows() {
                 max_turns: 2,
                 tools: &offered,
                 started: Arc::new(AtomicBool::new(false)),
+                last_calls: Arc::default(),
                 window: None,
                 on_call: Some(Arc::new(move |cost: llm::CallCost| {
                     used.fetch_max(cost.input_tokens, Ordering::Relaxed);

@@ -9,7 +9,7 @@ use nervros_core::llm::{Ask, DynamicTool, ImageFormat, ImageInput, Llm, Shot};
 use nervros_core::providers::ledger::Ledger;
 use nervros_core::providers::router::{PrivacyMode, Router};
 use nervros_core::providers::{ModelsConfig, Role};
-use rig::agent::tool::ToolOutput;
+use rig::tool::ToolOutput;
 
 const LOCAL_ONLY: &str = r#"
     [[provider]]

@@ -264,8 +264,8 @@ https://github.com/user-attachments/assets/e031c8b7-4071-4cc1-ad3d-c61edbb67d27
 
 While a mission runs, a plain "pause" (or "wait", "hold on") pauses it without asking a model.
 The robot stops where it is, the arms hold and the hands keep their grip; a pick or a place in
-progress finishes first. "Resume" (or "continue", "carry on", "go on") lets it go on. A walk to a
-place sets out again, and a straight walk or a turn does only what was left of it.
+progress finishes first. "Resume" (or "continue", "carry on", "go on") lets it go on. The way to
+a place starts again, and a straight move or a turn does only what was left of it.
 
 The window's **Pause** button and the plan card's do the same, as in the clip: the card reads
 "Paused · started 12 s ago" and the top bar shows **Mission paused**.
@@ -415,9 +415,10 @@ places in them. Nothing moves.
 
 1. where the world model saw the thing, and how long ago,
 2. where it went since,
-3. the rooms such things are usually in, the least seen first, nearer before farther; a room with
-   named places in it is looked at from each of them, since from a room's middle the cameras see
-   little of what stands on its tables.
+3. the rooms such things are usually in, the least seen first, nearer before farther. A room is
+   looked at from each named place in it and from before each other table and shelf the world model
+   knows there, since from a room's middle the cameras see little of what stands on them. For
+   something that stands on the floor, such as a chair or the dog, the tables are left out.
 
 To look in an order you give ("on the office desk, then the nightstands"), the agent writes a
 program instead: it can pick the thing up and put it away once found, which a search cannot.
@@ -476,15 +477,15 @@ uses it. The Library tab lists the taught skills, each with what it was taught f
 https://github.com/user-attachments/assets/949921e5-2217-4220-b676-4d0a53b9018a
 
 Click a room, an object or a point on the floor in the 3D view. It lights up, and a bar above the
-message box offers what the agent can do with it. **Go there** plans the walk at once, for you to
-approve; the other buttons fill in a message for you to send. In the clip: the office, then
+message box offers what the agent can do with it. **Go there** plans the way there at once, for you
+to approve; the other buttons fill in a message for you to send. In the clip: the office, then
 **Go there**; then the desk, then **What is it?**, which fills in "Tell me about O47 (desk)." to
 send:
 
 > **NervROS:** O47 is a large grey metal desk with multiple drawers on both sides, located in room
 > R4 (the office). It measures 2.0m x 0.9472m x 0.88m …
 
-**Follow robot** in the top bar keeps the 3D view on the robot as it walks. With it off, the view
+**Follow robot** in the top bar keeps the 3D view on the robot as it moves. With it off, the view
 frames the whole map.
 
 ## Commands without the model
@@ -518,10 +519,10 @@ robot. `/look`, `/places` and `/explore` send their request to the agent. In the
 
 https://github.com/user-attachments/assets/8f94bba2-5a13-4a88-90a1-f33921aa434b
 
-The Robot tab shows whether the robot is upright, where it is and in which room, what each hand
+The Robot tab shows whether the robot can move, where it is and in which room, what each hand
 holds, and its motors and battery when the robot reports them.
 
-**Drive** asks the executor for the base: W and S walk, A and D turn, and Q and E step sideways.
+**Drive** asks the executor for the base: W and S drive, A and D turn, and Q and E go sideways.
 The pad lights the key you hold, and **Slow** halves the speed. The executor refuses while a
 mission runs, and it stops the base when the keys stop, so a closed window stops the robot too.
 Driving needs the robot armed.
@@ -742,8 +743,8 @@ https://github.com/user-attachments/assets/0a0b64fc-4169-4892-8e3a-6cca85f90456
 > **NervROS:** I remember two things: 1. The living room window sticks (note 1) 2. The charging
 > spot where the robot is currently located …
 
-A named place works from then on, in this session and the next: "go to the charging spot". Notes
-join what the agent knows on every turn, and the Agent tab lists them with **Forget**. "What have
+A named place works from then on, in this session and the next: "go to the charging spot". The
+agent is told its notes in every conversation, and the Agent tab lists them with **Forget**. "What have
 you done so far?" and "what happened to the mug?" read the mission ledger and the world model's
 history.
 
@@ -841,7 +842,7 @@ runs their standard motions itself where the robot's executor has no skill for t
 
 | Ask about | Tool | What changes, and what asks you first |
 |---|---|---|
-| Navigation's state, a path's length and the zones it crosses, the cost at a spot | `nav_status`, `nav_check` | Nothing. A path check waits while Nav2 walks, since it would cut into Nav2's own planning |
+| Navigation's state, a path's length and the zones it crosses, the cost at a spot | `nav_status`, `nav_check` | Nothing. A path check waits while Nav2 is on its way, since it would cut into Nav2's own planning |
 | The collision monitor: on or off, each polygon, a polygon's shape | `collision_monitor` | Turning on and growing are free; turning off and shrinking ask |
 | Costmaps, localization, the navigation servers, maps and route graphs | `nav_admin` | Each asks, and none runs during a mission |
 | The arms: where each is, its named poses, the planners, the controllers | `arm_status` | Nothing |
@@ -1165,5 +1166,5 @@ $ nervros-cli --profile scenarios/bench/nervros.toml eval scenarios/bench/suite.
 | Ctrl+Shift+S | Stops the mission |
 | Ctrl+K | Opens the command palette |
 | Ctrl+1 to Ctrl+0 | Opens the dock's tabs, in the bar's order |
-| W S, A D, Q E | Drives by hand: walk, turn, step sideways (Robot tab, Drive on) |
+| W S, A D, Q E | Drives by hand: ahead and back, turn, sideways (Robot tab, Drive on) |
 | Ctrl+M, held | Talks: the speech node listens until you let go ([`[voice]`](profile.md#voice)) |

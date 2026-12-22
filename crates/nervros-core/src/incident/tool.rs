@@ -19,7 +19,8 @@ const TIMELINE: usize = 15;
 /// The forms a playbook's check takes, told when one cannot be read.
 const CHECK_FORMS: &str = "each check has one test: {topic, type, condition: rate_below, hz}, \
      {topic, type, condition: value, field, op, value}, {topic, type, condition: text, contains}, \
-     {log: words, node?, level?, at_least?}, {node_missing: /node}, {node_duplicated: /node}, \
+     {log: words, node?, level?, at_least?}, {node_missing: /node}, \
+     {node_duplicated: /node or *, except?: [nodes]}, \
      {tf_missing: [target, source]}, {pose_gap: [target, source], topic, type, field, metres?, \
      degrees?} or {failure_has: words}, and may have `name` and `not: true`";
 

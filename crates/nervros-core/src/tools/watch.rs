@@ -748,7 +748,8 @@ impl Watches {
             .ok_or("`field` is a dotted path to a number, such as twist.twist.linear.x")?
             .to_owned();
         let (topic, ty) = self.topic(args, true).await?;
-        // A topic quiet now, as a velocity command between walks, is plotted once it publishes.
+        // A topic quiet now, as a velocity command while the robot stands, is plotted once it
+        // publishes.
         let now = if let Ok(msg) = self.robot.latest(&topic, &ty, Duration::from_secs(2)).await {
             let v = field(&msg, &path)
                 .ok_or_else(|| format!("{topic} has no `{path}`; topic_sample shows its fields"))?;
@@ -927,12 +928,11 @@ async fn sight(
 ) -> Result<Look, String> {
     let frame = cameras.get(Some(camera))?.newest()?;
     // Tens of milliseconds of pixels: off the threads that serve the stop.
-    let (image, view) = tokio::task::spawn_blocking(move || {
+    let (image, view) = crate::contain::blocking(move || {
         let rgb = frame.to_rgb().map_err(|e| e.to_string())?;
         Ok::<_, String>((ImageInput::jpeg(&rgb)?, crate::vision::thumbnail(&rgb)))
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await??;
     if last
         .as_ref()
         .is_some_and(|a| (!a.yes || fired) && crate::vision::same_view(&a.view, &view))
@@ -1061,6 +1061,7 @@ mod tests {
     use nervros_ros::fake::FakeRobot;
 
     /// Answers every look the same way.
+    #[derive(Debug)]
     struct Says(&'static str);
 
     #[async_trait]
@@ -1083,6 +1084,7 @@ mod tests {
     }
 
     /// Says no to every look, counting them.
+    #[derive(Debug)]
     struct CountsNo(std::sync::atomic::AtomicU32);
 
     #[async_trait]

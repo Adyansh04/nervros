@@ -192,26 +192,22 @@ impl Ctx {
     fn zone_refusal(&self, ty: &str, payload: &Value) -> Option<ToolOutcome> {
         use crate::integrations::nav2::goals::{Destinations, destinations};
         let zones = self.guard.zones()?;
-        let poses = match destinations(ty, payload) {
-            Destinations::Poses(poses) => poses,
+        let (poses, list_frame) = match destinations(ty, payload) {
+            Destinations::Poses(poses, frame) => (poses, frame),
             // A mission step is checked for entering a keep-out zone, which a move with no pose
             // on the map cannot be here; a slow zone refuses no move, there or here.
             Destinations::Unchecked if !zones.fences().is_empty() => {
                 return Some(ToolOutcome::refused(
                     "with keep-out zones set, a move with no pose on the map is checked against \
-                     them only as a mission step: walk with run_mission",
+                     them only as a mission step: go with run_mission",
                 ));
             }
             Destinations::Unchecked | Destinations::Elsewhere => return None,
         };
-        // A path's poses may leave their frame to the path's own header.
-        let path_frame = payload["path"]["header"]["frame_id"]
-            .as_str()
-            .unwrap_or_default();
         let mut points = Vec::with_capacity(poses.len());
         for stamped in poses {
             let frame = match stamped["header"]["frame_id"].as_str().unwrap_or_default() {
-                "" => path_frame,
+                "" => list_frame,
                 own => own,
             };
             let p = &stamped["pose"]["position"];
