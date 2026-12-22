@@ -222,6 +222,10 @@ impl Integration for Nav2 {
         self.watcher.seen().parts()
     }
 
+    fn lasting(&self) -> Vec<String> {
+        self.watcher.seen().lasting()
+    }
+
     fn natives(&self) -> Vec<Arc<dyn NativeSkill>> {
         self.natives.clone()
     }

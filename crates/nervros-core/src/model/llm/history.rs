@@ -9,7 +9,89 @@ use rig::message::{AssistantContent, ToolResultContent, UserContent};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct History(pub(super) Vec<Message>);
 
+/// A standing note as the model reads it, about something it is told of as it changes.
+pub(crate) fn note(note: &dyn crate::memory::Notes) -> String {
+    let tag = if note.is_operators_wish() {
+        OPERATOR_WISHES
+    } else {
+        ROBOT_NOTES
+    };
+    let text = note.text();
+    let text = if text.is_empty() { NO_NOTE } else { &text };
+    format!(
+        "<{tag} about=\"{}\">{}</{tag}>",
+        note.about(),
+        crate::tools::fence_text(text, tag)
+    )
+}
+
+/// What a note says once nothing is left to say of what it is about.
+const NO_NOTE: &str = "Nothing now.";
+const ROBOT_NOTES: &str = "robot-notes";
+const OPERATOR_WISHES: &str = "operator-wishes";
+
+/// The notes in a message's text, each with its fence, in order.
+fn notes_in(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let (at, tag) = [ROBOT_NOTES, OPERATOR_WISHES]
+            .into_iter()
+            .filter_map(|tag| Some((rest.find(&format!("<{tag}"))?, tag)))
+            .min()?;
+        let close = format!("</{tag}>");
+        let end = at + rest[at..].find(&close)? + close.len();
+        let note = &rest[at..end];
+        rest = &rest[end..];
+        Some(note)
+    })
+}
+
+/// A message's text without the notes told with it.
+fn without_notes(text: &str) -> String {
+    notes_in(text)
+        .fold(text.to_owned(), |text, note| text.replacen(note, "", 1))
+        .trim()
+        .to_owned()
+}
+
 impl History {
+    /// `text`, to be said next, with each of `notes` that the conversation has not told as it is
+    /// now. What was said before stays as it was: a model's reasoning and its provider's cache hold
+    /// only while it does.
+    #[must_use]
+    pub(crate) fn with_notes(
+        &self,
+        text: &str,
+        notes: &[std::sync::Arc<dyn crate::memory::Notes>],
+    ) -> String {
+        let mut out = text.to_owned();
+        for n in notes {
+            let now = note(n.as_ref());
+            let told = self.told(n.about());
+            if told != Some(now.as_str()) && (told.is_some() || !n.text().is_empty()) {
+                out.push_str("\n\n");
+                out.push_str(&now);
+            }
+        }
+        out
+    }
+
+    /// The newest note about `about` in the conversation.
+    fn told(&self, about: &str) -> Option<&str> {
+        let marked = format!(" about=\"{about}\">");
+        self.0.iter().rev().find_map(|m| {
+            let Message::User { content } = m else {
+                return None;
+            };
+            content.iter().rev().find_map(|c| match c {
+                UserContent::Text(t) => notes_in(&t.text)
+                    .filter(|note| note.contains(&marked))
+                    .last(),
+                _ => None,
+            })
+        })
+    }
+
     /// Drops the oldest messages beyond `max`, starting at a user message so no tool result is
     /// left without its call.
     pub fn trim(&mut self, max: usize) {
@@ -86,7 +168,8 @@ impl History {
 
     /// Cuts every tool result and image before the operator's newest message to a line. What was
     /// said and called stays word for word, which serves a later turn about as well as a summary
-    /// and costs no model call.
+    /// and costs no model call; the reasoning of a model that checks what came before it does not
+    /// ([`super::AgentSource::binds_reasoning`]).
     pub fn mask(&mut self) {
         let newest = self.0.iter().rposition(is_operator).unwrap_or(0);
         self.0 = cut_old(&self.0, self.0.len() - newest);
@@ -192,7 +275,7 @@ impl History {
                     content
                         .iter()
                         .filter_map(|c| match c {
-                            UserContent::Text(t) => Some(t.text.as_str()),
+                            UserContent::Text(t) => Some(without_notes(&t.text)),
                             _ => None,
                         })
                         .collect::<Vec<_>>()
@@ -334,8 +417,11 @@ pub(super) fn cut_old<M: Borrow<Message>>(messages: &[M], keep: usize) -> Vec<Me
     let cut = |c: &UserContent| match c {
         // One already as short as its cut stays as it is: the cut would only make it longer.
         UserContent::ToolResult(r)
-            if !result_text(&r.content).starts_with(CUT_MARK)
-                && result_text(&r.content).chars().count() > CUT_KEEP + CUT_MARK.len() =>
+            if r.content
+                .iter()
+                .any(|p| matches!(p, ToolResultContent::Image(_)))
+                || (!result_text(&r.content).starts_with(CUT_MARK)
+                    && result_text(&r.content).chars().count() > CUT_KEEP + CUT_MARK.len()) =>
         {
             let mut r = r.clone();
             r.content = vec![ToolResultContent::text(format!(
@@ -404,7 +490,11 @@ pub(super) fn transcript(messages: &[Message]) -> String {
                             } else {
                                 "Operator"
                             };
-                            let _ = writeln!(out, "{who}: {}", t.text);
+                            // What stands is told again after the summary; what was noticed once is not.
+                            let _ = writeln!(out, "{who}: {}", without_notes(&t.text));
+                            for note in notes_in(&t.text).filter(|n| !n.contains(" about=")) {
+                                let _ = writeln!(out, "Robot noticed: {note}");
+                            }
                         }
                         UserContent::ToolResult(r) => {
                             let text = crate::tools::clip(&result_text(&r.content), 300);

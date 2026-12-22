@@ -11,7 +11,8 @@ An integration gives the agent four things:
 - **Tools** for reads and for changes to how the stack behaves, called over ROS directly: Nav2's
   `nav_status`, `nav_check`, `collision_monitor` and `nav_admin`, the zones' `geofence`; MoveIt's
   `arm_status`, `arm_check`, `scene` and `arm_settings`.
-- **A status line** in every turn, so the model knows what the stack is doing before it is asked.
+- **A status line** with the operator's message whenever it has changed, so the model knows what the
+  stack is doing before it is asked.
 - **Native steps**: standard motions NervROS runs itself as mission steps (below).
 - **Stop**: the Stop button and `stop` cancel every goal the integration sent; MoveIt is also told
   to stop any trajectory it runs. Hands keep their grip.

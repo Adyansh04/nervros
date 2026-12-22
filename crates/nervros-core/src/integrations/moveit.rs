@@ -634,6 +634,11 @@ impl Integration for MoveIt {
         self.watcher.parts()
     }
 
+    fn lasting(&self) -> Vec<String> {
+        // The headline alone: the arms move, and take and leave things, with every mission.
+        self.watcher.parts().into_iter().take(1).collect()
+    }
+
     fn attach(&self, session: &crate::session::SessionHandle) {
         let _ = self.arms.session.set(session.clone());
     }

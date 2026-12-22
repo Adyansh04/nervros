@@ -12,7 +12,7 @@ pub struct SessionConfig {
     pub preamble: String,
     /// Model calls per turn.
     pub max_model_calls: usize,
-    /// Messages kept in the history.
+    /// Messages the history may hold before it is condensed, whatever their size.
     pub history_max: usize,
     /// Characters of tool result the model sees.
     pub result_chars: usize,
@@ -24,8 +24,8 @@ pub struct SessionConfig {
     pub history_file: Option<std::path::PathBuf>,
     /// A conversation to carry on.
     pub resume: Option<History>,
-    /// Added to the system prompt on every turn, such as what the operator asked to remember and
-    /// the goals still open.
+    /// What the model is told as it changes, such as what the operator asked to remember, the goals
+    /// still open and how the robot's stacks are.
     pub notes: Vec<Arc<dyn crate::memory::Notes>>,
     /// Called from the session's own loop, the one that serves Stop, every [`PULSE_PERIOD`]:
     /// a heartbeat fed from it stops when that loop does.
@@ -52,7 +52,7 @@ impl Default for SessionConfig {
         Self {
             preamble: String::new(),
             max_model_calls: 6,
-            history_max: 60,
+            history_max: 200,
             result_chars: 6000,
             approval_ttl: Duration::from_mins(1),
             turn_time: Duration::from_secs(90),

@@ -743,8 +743,8 @@ https://github.com/user-attachments/assets/0a0b64fc-4169-4892-8e3a-6cca85f90456
 > **NervROS:** I remember two things: 1. The living room window sticks (note 1) 2. The charging
 > spot where the robot is currently located …
 
-A named place works from then on, in this session and the next: "go to the charging spot". Notes
-join what the agent knows on every turn, and the Agent tab lists them with **Forget**. "What have
+A named place works from then on, in this session and the next: "go to the charging spot". The
+agent is told its notes in every conversation, and the Agent tab lists them with **Forget**. "What have
 you done so far?" and "what happened to the mug?" read the mission ledger and the world model's
 history.
 

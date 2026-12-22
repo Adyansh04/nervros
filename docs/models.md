@@ -99,19 +99,24 @@ privacy = { trains = true }                     # free endpoints may train on wh
 | `privacy.local` | `false` | Runs on this machine; see the profile's `[privacy]`. |
 | `privacy.trains` | `false` | The provider may train on what it is sent. |
 | `params` | none | Request fields passed to the provider as they are, such as Gemini's `{ generation_config = { thinking_level = "low" } }`. |
-| `context` | none | Its context window in tokens; see below. Unset, nothing is cut. |
+| `context` | none | Its context window in tokens; see below. Unset, only a conversation of more than 200 messages is condensed. |
 | `stream` | `false` | Its replies appear word by word in the window. |
 | `price` | none | US dollars per million tokens: `input`, `output`, `cache_read`, `cache_write`; needed on a budgeted provider. |
 | `max_tokens` | none | The longest reply, in tokens; needed on `anthropic`, and the bound on a streamed reply. |
 | `max_tokens_field` | none | The request field `max_tokens` goes out in when the API names it otherwise: `"max_completion_tokens"` for OpenAI's reasoning models, which refuse `max_tokens`. Their `reasoning_effort` goes in `params`. |
 
-With `context` set, the conversation is condensed before a turn once it passes half the window.
-Tool results before the operator's newest message are cut to a line, and when that is not enough,
-a `summarise` model sums up the older part as goal, done, open and facts. Within a turn, each
-request is cut to fit. A request the model still refuses as too long for its window, as a model
-without `context` may, is condensed once more and asked again, unless the turn already acted. The
-window shows how full it is; `/compact` condenses it at once, and right-clicking a message
-condenses everything up to it.
+A conversation is only added to: the system prompt, the tools and every earlier message go out as
+they were, and what has changed meanwhile, such as what Nav2 is doing, is told with the newest
+message. A provider's cache then holds all but the newest message, and Claude keeps the reasoning
+of its earlier replies, which it loses after anything that changes.
+
+With `context` set, the conversation is condensed before a turn once it passes half the window (or
+200 messages, with or without `context`). Tool results before the operator's newest message are cut
+to a line, and when that leaves more than a quarter of the window, a `summarise` model sums up the
+older part as goal, done, open and facts. Within a turn, each request is cut to fit. A request the
+model still refuses as too long for its window, as a model without `context` may, is condensed once
+more and asked again, unless the turn already acted. The window shows how full it is; `/compact`
+condenses it at once, and right-clicking a message condenses everything up to it.
 
 ```toml
 [pools]

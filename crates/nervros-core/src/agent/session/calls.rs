@@ -30,6 +30,13 @@ pub(super) struct Approved {
     pub(super) resources: Vec<Resource>,
 }
 
+/// Told with the result of what started something that reports back.
+const STARTED: &str = "It runs now and reports when it ends. You cannot call another tool in this \
+    reply: tell the operator what you started.";
+/// Told with the results of a turn's last tool calls.
+const OUT_OF_STEPS: &str = "You cannot call another tool: this request is out of steps. Answer the \
+    operator in plain words with what you found, and what is left to do.";
+
 /// The same failure this many times in a row in a turn is stuck, not unlucky.
 const STUCK_AFTER: u32 = 3;
 
@@ -382,7 +389,7 @@ impl Shared {
             message: crate::tools::clip(&outcome.message, 2000),
             ms: millis(calling.started.elapsed()),
         });
-        self.for_model(&spec.name, &outcome, caller)
+        self.for_model(&spec.name, &outcome, caller, flags)
     }
 
     /// Notes what a call did for the turn, and shows its images.
@@ -407,9 +414,16 @@ impl Shared {
         }
     }
 
-    /// What the model reads of an outcome: what the operator said meanwhile, and whether the turn
-    /// is stuck, go in fields of their own, past the cut of the message, so they always reach it.
-    fn for_model(&self, tool: &str, outcome: &ToolOutcome, caller: Caller) -> Value {
+    /// What the model reads of an outcome: what the operator said meanwhile, whether the turn is
+    /// stuck and that it must answer now go in fields of their own, past the cut of the message,
+    /// so they always reach it.
+    fn for_model(
+        &self,
+        tool: &str,
+        outcome: &ToolOutcome,
+        caller: Caller,
+        flags: &TurnFlags,
+    ) -> Value {
         let mut out = outcome.for_model(self.config.result_chars);
         if caller == Caller::Model {
             let said = std::mem::take(&mut *lock(&self.steer));
@@ -426,6 +440,12 @@ impl Shared {
                 "came back the same {n} times in a row: do not try it again; tell the operator \
                  what is stuck"
             ));
+        }
+        // Told nothing, a small model writes its next tool call as text.
+        if flags.started.load(Ordering::SeqCst) {
+            out["next"] = json!(STARTED);
+        } else if flags.last_calls.load(Ordering::SeqCst) {
+            out["next"] = json!(OUT_OF_STEPS);
         }
         out
     }

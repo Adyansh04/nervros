@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::Shared;
 use super::calls::Caller;
 use super::event::Event;
-use super::window::{condense_after_overflow, fit_window, preamble, report_context};
+use super::window::{condense_after_overflow, fit_window, report_context};
 use crate::contain::contained;
 use crate::llm::{AgentSource, History, LoopTool};
 use crate::providers::Role;
@@ -141,8 +141,10 @@ pub(super) struct TurnFlags {
     pub(super) acted: AtomicBool,
     /// What each act did, for the history when the reply after it is lost.
     pub(super) done: Mutex<Vec<String>>,
-    /// Something started that reports back later, so no more tools are offered.
+    /// Something started that reports back later, so no more tools can be called.
     pub(super) started: Arc<AtomicBool>,
+    /// The calls running now are the turn's last: the model must answer after them.
+    pub(super) last_calls: Arc<AtomicBool>,
 }
 
 /// This turn's tools, each call going through the guard and recorded in `flags`.
@@ -223,9 +225,11 @@ async fn ask(
     (turn, text, tools): (u64, &str, &[LoopTool]),
     history: &History,
 ) -> (Result<String, llm::LlmError>, History, u64) {
-    let system = preamble(shared);
-    // The reasoning in the history is the last turn's model's, and only it takes it back.
-    let theirs = lock(&shared.answered_by).as_deref() != Some(model);
+    // The reasoning in the history is the last turn's model's, and only it takes it back, or
+    // another of its provider's that sorts out for itself what it can read.
+    let theirs = lock(&shared.answered_by).as_deref().is_none_or(|last| {
+        last != model && !(source.binds_reasoning(last) && source.binds_reasoning(model))
+    });
     let mut tries = 0;
     let mut updated = history.clone();
     if theirs {
@@ -238,10 +242,11 @@ async fn ask(
         let used = Arc::new(AtomicU64::new(0));
         let answered = Arc::new(AtomicBool::new(false));
         let setup = llm::TurnSetup {
-            preamble: &system,
+            preamble: &shared.config.preamble,
             max_turns: shared.config.max_model_calls,
             tools,
             started: Arc::clone(&flags.started),
+            last_calls: Arc::clone(&flags.last_calls),
             window: source.context(model),
             on_call: Some(costs(shared, turn, model, &used, &answered)),
             delta: Some(deltas(shared, turn, &answered)),
@@ -340,8 +345,6 @@ pub(super) async fn run_turn(
     };
     let mut candidates = source.candidates(Role::Routine, need).into_iter();
     let mut history = history;
-    // A stale look or listing would otherwise go with every call of every later turn.
-    history.mask();
     fit_window(
         &shared,
         &source,
@@ -373,10 +376,11 @@ pub(super) async fn run_turn(
         let window = source.context(&model);
         let last = candidates.as_slice().is_empty();
         lock(&shared.steer_heard).clear();
-        let (result, mut updated, used) = ask(
+        let said = history.with_notes(&text, &shared.config.notes);
+        let (result, updated, used) = ask(
             (&model, last),
             (&shared, &source, &flags),
-            (turn, &text, &tools),
+            (turn, &said, &tools),
             &history,
         )
         .await;
@@ -391,7 +395,6 @@ pub(super) async fn run_turn(
                 if let Some(window) = window {
                     report_context(&shared, &tools, &updated, used, window);
                 }
-                updated.trim(shared.config.history_max);
                 return Some(updated);
             }
             Err(e) => {

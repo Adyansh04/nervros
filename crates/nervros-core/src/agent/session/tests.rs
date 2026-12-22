@@ -337,7 +337,7 @@ async fn a_synchronous_act_leaves_the_tools_offered_to_check_its_effect() {
 }
 
 #[tokio::test]
-async fn once_a_mission_has_started_the_model_is_offered_no_tools() {
+async fn once_a_mission_has_started_the_model_can_only_answer() {
     let model = MockCompletionModel::from_turns([
         MockTurn::tool_call("c1", "find_objects", json!({})),
         MockTurn::text("Started."),
@@ -367,12 +367,77 @@ async fn once_a_mission_has_started_the_model_is_offered_no_tools() {
     };
     let events = collect_until_finished(&mut rx, approve, &session).await;
     assert!(events.iter().any(|e| matches!(e, Event::Reply { .. })));
-    let offered: Vec<usize> = model.requests().iter().map(|r| r.tools.len()).collect();
+    let requests = model.requests();
+    assert_eq!(requests[1].tools, requests[0].tools, "listed as before");
     assert_eq!(
-        offered,
-        [1, 0],
-        "the reply after the act is asked for without tools"
+        requests[1].tool_choice,
+        Some(rig::message::ToolChoice::None)
     );
+    let read = format!("{:?}", requests[1].chat_history);
+    assert!(
+        read.contains("tell the operator what you started"),
+        "{read}"
+    );
+}
+
+/// A stack whose state is another each time it is asked.
+#[derive(Debug, Default)]
+struct Restless(std::sync::atomic::AtomicUsize);
+
+impl crate::memory::Notes for Restless {
+    fn about(&self) -> &'static str {
+        "stacks"
+    }
+    fn is_operators_wish(&self) -> bool {
+        false
+    }
+    fn text(&self) -> String {
+        format!("Nav2: {} m to go", self.0.load(Ordering::SeqCst))
+    }
+}
+
+#[tokio::test]
+async fn every_request_of_a_conversation_begins_as_the_one_before_it() {
+    // A turn that runs out of steps, one that does not, and one that calls nothing.
+    let find = |n: usize| MockTurn::tool_call(format!("c{n}"), "find_objects", json!({"n": n}));
+    let model = MockCompletionModel::from_turns([
+        find(1),
+        find(2),
+        MockTurn::text("I found some."),
+        find(3),
+        MockTurn::text("I found the rest."),
+        MockTurn::text("You are welcome."),
+    ]);
+    let note = Arc::new(Restless::default());
+    let session = Session::start(
+        Arc::new(Scripted::new(model.clone())),
+        registry(Risk::Observe),
+        Arc::new(Guard::new(Policy::default())),
+        None,
+        SessionConfig {
+            preamble: "You are a robot.".to_owned(),
+            max_model_calls: 3,
+            notes: vec![Arc::clone(&note) as Arc<dyn crate::memory::Notes>],
+            ..SessionConfig::default()
+        },
+    );
+    let mut rx = session.subscribe();
+    for (n, text) in ["find all", "and the rest", "thanks"].iter().enumerate() {
+        note.0.store(n, Ordering::SeqCst);
+        session.send(Command::User((*text).to_owned()));
+        collect_until_finished(&mut rx, |_| None, &session).await;
+    }
+    let requests = model.requests();
+    assert_eq!(requests.len(), 6);
+    for pair in requests.windows(2) {
+        let (before, after) = (&pair[0], &pair[1]);
+        assert!(after.chat_history.starts_with(&before.chat_history));
+        assert_eq!(after.tools, before.tools);
+    }
+    let last = format!("{:?}", requests[5].chat_history);
+    for told in ["0 m to go", "1 m to go", "2 m to go"] {
+        assert_eq!(last.matches(told).count(), 1, "{last}");
+    }
 }
 
 #[tokio::test]

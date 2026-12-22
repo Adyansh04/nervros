@@ -28,6 +28,8 @@ const GRAPH_EVERY: u32 = 10;
 const RESUBSCRIBE: Duration = Duration::from_secs(5);
 /// Failures of its behaviour tree kept to say why a walk recovered.
 const KEPT_FAILURES: usize = 8;
+/// Said while the collision monitor's node is not on the graph.
+const NO_MONITOR: &str = "collision monitor not running";
 /// Nav2's actions that move the base, by the name each runs under.
 pub(super) const MOVING: [&str; 13] = [
     "navigate_to_pose",
@@ -76,8 +78,7 @@ pub(super) struct Seen {
     pub(super) limit: Option<String>,
     /// Whether it was ever heard from.
     pub(super) heard: bool,
-    /// What failed in its behaviour tree lately: when, and which node. Left out of the line each
-    /// turn sees: a line that changes costs the prompt cache.
+    /// What failed in its behaviour tree lately: when, and which node. For `nav_status` alone.
     pub(super) failures: Vec<(f64, String)>,
 }
 
@@ -87,17 +88,32 @@ impl Seen {
         !self.running.is_empty()
     }
 
-    /// One line for each turn.
-    pub(super) fn parts(&self) -> Vec<String> {
-        if !self.heard {
-            return vec!["Nav2: not heard from".to_owned()];
+    /// Whether it runs.
+    fn headline(&self) -> &'static str {
+        match self.active {
+            _ if !self.heard => "Nav2: not heard from",
+            Some(true) => "Nav2: up",
+            Some(false) => "Nav2: its nodes are not active",
+            None => "Nav2",
         }
-        let mut parts = Vec::new();
-        parts.push(match self.active {
-            Some(true) => "Nav2: up".to_owned(),
-            Some(false) => "Nav2: its nodes are not active".to_owned(),
-            None => "Nav2".to_owned(),
-        });
+    }
+
+    /// What holds until it changes: whether Nav2 runs, and that nothing watches the base's way.
+    pub(super) fn lasting(&self) -> Vec<String> {
+        let unwatched = self.heard && self.monitor_up == Some(false);
+        [Some(self.headline()), unwatched.then_some(NO_MONITOR)]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// What it does and how it stands, a headline first.
+    pub(super) fn parts(&self) -> Vec<String> {
+        let mut parts = vec![self.headline().to_owned()];
+        if !self.heard {
+            return parts;
+        }
         if let Some(s) = self.spread_m {
             parts.push(if s < 0.01 {
                 "localized to within a centimetre".to_owned()
@@ -122,7 +138,7 @@ impl Seen {
             parts.push(doing);
         }
         if self.monitor_up == Some(false) {
-            parts.push("collision monitor not running".to_owned());
+            parts.push(NO_MONITOR.to_owned());
         } else if let Some((action, polygon)) = &self.monitor {
             parts.push(format!("collision monitor {action} ({polygon})"));
         }
@@ -560,6 +576,17 @@ mod tests {
              limit 30%"
         );
         assert_eq!(Seen::default().parts().join("; "), "Nav2: not heard from");
+        // None of what it does at the moment holds for long enough to be told.
+        assert_eq!(walking.lasting(), ["Nav2: up"]);
+        let unwatched = Seen {
+            monitor_up: Some(false),
+            ..walking
+        };
+        assert_eq!(
+            unwatched.lasting(),
+            ["Nav2: up", "collision monitor not running"]
+        );
+        assert_eq!(Seen::default().lasting(), ["Nav2: not heard from"]);
     }
 
     #[test]

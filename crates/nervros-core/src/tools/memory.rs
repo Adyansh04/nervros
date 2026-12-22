@@ -1,6 +1,6 @@
 //! What the operator asks the agent to remember across sessions ("the kitchen door sticks",
-//! "always use the left arm"): kept beside the quota ledger, one file per robot, and put in front
-//! of the model on every turn, so a compacted conversation does not lose it.
+//! "always use the left arm"): kept beside the quota ledger, one file per robot, and told to the
+//! model whenever its conversation does not hold it, so a condensed one does not lose it.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -74,8 +74,8 @@ impl Memory {
     ///
     /// The note is empty or too long, there are too many, or the file cannot be written.
     pub fn remember(&self, text: &str) -> Result<Note, String> {
-        // One line: a note sits in the system prompt, where a line break could start a section
-        // that reads as the operator's own words.
+        // One line: a note stands in a list the model goes by, where a line break could start an
+        // entry of its own.
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let text = text.as_str();
         if text.is_empty() {
@@ -125,20 +125,37 @@ impl Memory {
     }
 }
 
-/// What the system prompt gains on every turn.
+/// Something the model must know as it stands now: told with the operator's next message whenever
+/// it differs from what the conversation last said of it, and left there.
 pub trait Notes: Send + Sync + std::fmt::Debug {
-    /// Lines to add, or nothing.
+    /// What it is about, in a word: a newer note about the same replaces the older.
+    fn about(&self) -> &'static str;
+
+    /// Whether it is the operator's wish, to go by, rather than what the robot noticed.
+    fn is_operators_wish(&self) -> bool;
+
+    /// How it stands now, or nothing.
     fn text(&self) -> String;
 }
 
 impl Notes for Memory {
+    fn about(&self) -> &'static str {
+        "memory"
+    }
+
+    fn is_operators_wish(&self) -> bool {
+        true
+    }
+
     fn text(&self) -> String {
         let notes = self.lock();
         if notes.is_empty() {
             return String::new();
         }
         let mut out =
-            "\n\nWhat the operator asked you to remember (the `memory` tool keeps it):".to_owned();
+            "What the operator asked you to remember, as the `memory` tool holds it (only a call to \
+             it adds to this):"
+                .to_owned();
         for n in notes.iter() {
             let _ = write!(out, "\n- [{}] {}", n.id, n.text);
         }
@@ -159,10 +176,11 @@ impl MemoryTool {
     pub fn new(memory: Arc<Memory>) -> Self {
         let spec = ToolSpec::new(
             "memory",
-            "Keeps what the operator asks you to remember across sessions, such as \"the kitchen \
-             door sticks\" or \"always use the left arm\", and forgets it when asked. Kept notes \
-             are listed in your instructions on every turn. Save only what the operator asks you \
-             to remember.",
+            "Keeps notes across sessions, such as \"the kitchen door sticks\" or \"always use the \
+             left arm\". Whatever the operator tells you to remember, note or keep in mind goes \
+             here in that same turn, before you answer: a reply alone keeps nothing. What you \
+             noticed yourself does not. Forgets a note when asked. What is kept you are told in \
+             <operator-wishes>.",
             json!({"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["remember", "forget", "list"]},
                 "text": {"type": "string", "description": "For remember: the fact, in one sentence."},

@@ -12,15 +12,15 @@ use rig::agent::{
     InvalidToolCallContext, OutcomeAction, OutcomeEvent, RequestPatch,
 };
 use rig::completion::PromptError;
-use rig::message::ToolName;
+use rig::message::{ToolChoice, ToolName};
 use rig::tool::{DynamicTool, ToolOutput};
 
 use super::client::{Llm, overflowed, prompt_setback};
 use super::history::{History, RESERVE_TOKENS, cut_old, fit, size, tokens_of};
 use super::{LlmError, Setback};
-use crate::providers::Role;
 use crate::providers::budget::Tokens;
 use crate::providers::router::{Need, Skip};
+use crate::providers::{ProviderKind, Role};
 
 /// Model-facing JSON a tool returns.
 pub type ToolFuture = BoxFuture<'static, serde_json::Value>;
@@ -117,6 +117,12 @@ pub trait AgentSource: Send + Sync {
         None
     }
 
+    /// Whether the model checks that the conversation before its reasoning is as it was when it
+    /// reasoned, as Claude's do: what is cut from it takes the reasoning after it along.
+    fn binds_reasoning(&self, _model_id: &str) -> bool {
+        false
+    }
+
     /// Whether the model's replies stream.
     fn streams(&self, _model_id: &str) -> bool {
         false
@@ -209,6 +215,14 @@ impl AgentSource for Llm {
         self.router.config().model(model_id).and_then(|m| m.context)
     }
 
+    fn binds_reasoning(&self, model_id: &str) -> bool {
+        let config = self.router.config();
+        config
+            .model(model_id)
+            .and_then(|m| config.provider_of(m))
+            .is_some_and(|p| p.kind == ProviderKind::Anthropic)
+    }
+
     fn streams(&self, model_id: &str) -> bool {
         self.router
             .config()
@@ -222,8 +236,11 @@ pub(super) struct TurnHook {
     source: Arc<dyn AgentSource>,
     model: String,
     started: Arc<AtomicBool>,
+    last_calls: Arc<AtomicBool>,
     /// The turn's last model call, which must answer: a tool called then ends the turn without one.
     last: usize,
+    /// Whether the turn has tools at all.
+    tools: bool,
     /// Tokens left for the history and the prompt in the model's window, when it is known.
     room: Option<usize>,
     on_call: Option<OnCall>,
@@ -231,8 +248,6 @@ pub(super) struct TurnHook {
     sent: Mutex<Option<(Instant, u64)>>,
     /// The preamble's and the tools' tokens, sent with every call.
     fixed_tokens: usize,
-    /// The system prompt for the last call, which says no tool can be called.
-    last_word: String,
 }
 
 impl TurnHook {
@@ -243,14 +258,15 @@ impl TurnHook {
             source,
             model: model.to_owned(),
             started: Arc::clone(&setup.started),
+            last_calls: Arc::clone(&setup.last_calls),
             last: setup.max_turns,
+            tools: !setup.tools.is_empty(),
             room: setup
                 .window
                 .map(|w| w.saturating_sub(fixed_tokens + RESERVE_TOKENS)),
             on_call: setup.on_call.clone(),
             sent: Mutex::new(None),
             fixed_tokens,
-            last_word: format!("{}\n\n{LAST_CALL}", setup.preamble),
         }
     }
 }
@@ -296,9 +312,10 @@ fn millis(since: Instant) -> u64 {
 
 impl AgentHook for TurnHook {
     /// Takes each request from the model's quota before it is sent (a turn is up to `max_turns`
-    /// requests, not one). Once a mission has started, and on the turn's last call, it offers no
-    /// more tools, so the model answers instead of spending the turn on checks the mission's report
-    /// will answer anyway, or being cut off mid-plan.
+    /// requests, not one). Once a mission has started, and on the turn's last call, no tool can be
+    /// called, so the model answers instead of spending the turn on checks the mission's report
+    /// will answer anyway, or being cut off mid-plan. The tools stay listed: without them the
+    /// request would no longer begin as the ones before it, which reasoning and caches build on.
     async fn on_completion_call(
         &self,
         ctx: &HookContext,
@@ -316,16 +333,10 @@ impl AgentHook for TurnHook {
                 patch = Some(RequestPatch::new().history(fit(cut_old(event.history, 2), room)));
             }
         }
-        if self.started.load(Ordering::SeqCst) {
-            patch = Some(patch.unwrap_or_default().active_tools(Vec::<String>::new()));
-        } else if ctx.turn() >= self.last {
-            // Told nothing, a small model writes its next tool call as text.
-            patch = Some(
-                patch
-                    .unwrap_or_default()
-                    .active_tools(Vec::<String>::new())
-                    .preamble(self.last_word.clone()),
-            );
+        self.last_calls
+            .store(ctx.turn() + 1 >= self.last, Ordering::SeqCst);
+        if self.tools && (self.started.load(Ordering::SeqCst) || ctx.turn() >= self.last) {
+            patch = Some(patch.unwrap_or_default().tool_choice(ToolChoice::None));
         }
         if let Ok(mut sent) = self.sent.lock() {
             let prompt =
@@ -397,6 +408,9 @@ pub struct TurnSetup<'a> {
     /// Set once a tool has started something that reports back, such as a mission; the rest of
     /// the turn is the answer.
     pub started: Arc<AtomicBool>,
+    /// Set here while the tools the model calls next are the turn's last, for their results to say
+    /// that it must answer.
+    pub last_calls: Arc<AtomicBool>,
     /// The model's context window in tokens, when known.
     pub window: Option<usize>,
     /// Given what each model call cost.
@@ -439,10 +453,6 @@ impl CallCost {
 
 /// What is given each model call's cost.
 pub type OnCall = Arc<dyn Fn(CallCost) + Send + Sync>;
-
-/// Added to the system prompt for a turn's last model call.
-const LAST_CALL: &str = "You cannot call a tool now: this request is out of steps. Answer the \
-    operator in plain words with what you found, and what is left to do.";
 
 /// A reply without the tool calls a small model sometimes writes as text: what is before them,
 /// or a plain word that the request ran out of steps.

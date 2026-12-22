@@ -546,8 +546,8 @@ lists them, and its buttons add and remove them through the agent.
 
 Nav2, when the robot runs it. The section gives the agent `nav_status`, `nav_check`,
 `collision_monitor` and `nav_admin` (see [Builtin tools](#builtin-tools)), a line on what Nav2 is
-doing in every turn, and the zones in Nav2's costmaps. Names without a leading `/` are under
-`namespace`.
+doing with a message whenever that has changed, and the zones in Nav2's costmaps. Names without a
+leading `/` are under `namespace`.
 
 ```toml
 [nav2]
@@ -590,9 +590,9 @@ its shape from a topic stops nothing until a shape arrives.
 
 MoveIt, when the robot runs it. The section gives the agent `arm_status`, `arm_check`, `scene` and
 `arm_settings` (see [Builtin tools](#builtin-tools)), a line on where each arm is and what MoveIt's
-planning scene holds in every turn, and an arm preview drawn in the 3D view, beside the planning
-scene's boxes, spheres and cylinders (the Layers tab's "Arm obstacles"). Stop also tells MoveIt
-to stop any trajectory it runs; the hands keep their grip. NervROS reads the groups, end effectors
+planning scene holds with a message whenever that has changed, and an arm preview drawn in the 3D
+view, beside the planning scene's boxes, spheres and cylinders (the Layers tab's "Arm obstacles").
+Stop also tells MoveIt to stop any trajectory it runs; the hands keep their grip. NervROS reads the groups, end effectors
 and named poses from `move_group`'s `robot_description_semantic`. Its tools ask MoveIt's services,
 never its move action, so nothing they ask disturbs a motion the robot's executor runs; only a
 mission step moves an arm.
@@ -860,7 +860,7 @@ The rest are the checks you would run yourself before blaming the model:
 | `background` | Lists what runs in the background, whichever tool started it: watches, schedules, recordings, and program, search and patrol jobs, recently ended jobs with their results too. Cancels one by its id, or all. |
 | `bag` | Records topics as `ros2 bag record` does, to an MCAP file `ros2 bag info` and `ros2 bag play` read, from the messages as they came off the wire, in the state directory: at most 2 at a time, an hour and 2 GB each, 20 GB in all. A recording ends at its limit or when cancelled, and says so in the chat. `info` shows one or lists them. It does not play back, since that would publish on the robot's topics. |
 | `plot` | Draws a number from a topic's messages over time in the app's Plots tab, as `rqt_plot` does, for two minutes unless told longer. A joint state's joint is named, as `position.right_elbow_joint`; a topic quiet now, as a velocity command while the robot stands, is checked against its type and drawn once it publishes. |
-| `memory` | Keeps what the operator asks it to remember across sessions ("the kitchen door sticks"), in the state directory, one file per robot; lists and forgets notes. The notes join the system prompt on every turn, and the Agent tab lists them. Remembering and forgetting are approved like an edit. |
+| `memory` | Keeps what the operator asks it to remember across sessions ("the kitchen door sticks"), in the state directory, one file per robot; lists and forgets notes. The model is told the notes whenever they change, and the Agent tab lists them. Remembering and forgetting are approved like an edit. |
 | `goal` | With `[mission]`: keeps a goal the operator wants to hold across missions and sessions ("keep the mug on the tray"), with the predicates that hold once it is met (`at`, `holding`, `inside`, `on`), a budget of missions and an optional time limit, in the state directory, one file per robot. NervROS judges it after every mission the agent runs and reports, and at start, and the agent works toward it with missions that name it in `run_mission`'s `goal`. It ends met, exhausted, or impossible when the agent gives it up with the reason. Setting, pausing and giving up are approved like an edit. |
 | `schedule` | With `[mission]`: runs a plan again and again, such as a patrol every 30 minutes, a set number of times, or each time something happens: an object of a kind appears, in a room or anywhere, or a condition on a topic as `watch` takes it becomes true. To only be told, `watch` does that. The operator approves it once for all its runs; a run is skipped while the robot is disarmed or busy, and stopping the robot cancels every schedule. The Mission tab lists them. |
 | `recall` | With `[mission]`: what the robot did lately, from the mission ledger, what happened to an object, from `[world] history` and the robot's own missions with it, and the operator's notes. |

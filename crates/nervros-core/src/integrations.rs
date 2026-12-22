@@ -1,7 +1,7 @@
 //! Integrations: what NervROS knows of a ROS stack the robot runs, such as Nav2 or MoveIt.
 //!
 //! Each is switched on by its profile section. It finds its stack on the graph and says what is
-//! missing, adds the tools its stack can serve and a line on its state to each turn, and cancels
+//! missing, adds the tools its stack can serve, tells the model its state as it changes, and cancels
 //! what it sent when the robot is stopped. Nothing outside this module names a stack.
 
 pub mod moveit;
@@ -36,9 +36,15 @@ pub trait Integration: Send + Sync + std::fmt::Debug {
     /// The tools it adds.
     fn tools(&self) -> Vec<Arc<dyn Tool>>;
 
-    /// What it last saw of its stack, for each turn and the window: a headline such as
-    /// "Nav2: up", then details; empty when it has nothing to say.
+    /// What it last saw of its stack, for the window: a headline such as "Nav2: up", then details;
+    /// empty when it has nothing to say.
     fn status(&self) -> Vec<String>;
+
+    /// What of its status holds until it changes. The conversation keeps what it is told, where
+    /// what moves this moment would soon be wrong: a tool reads that when it matters.
+    fn lasting(&self) -> Vec<String> {
+        self.status()
+    }
 
     /// Cancels every goal it sent that still runs.
     ///
@@ -562,17 +568,25 @@ impl crate::mission::ArmPoses for Integrations {
 }
 
 impl crate::memory::Notes for Integrations {
+    fn about(&self) -> &'static str {
+        "stacks"
+    }
+
+    fn is_operators_wish(&self) -> bool {
+        false
+    }
+
     fn text(&self) -> String {
         let lines: Vec<String> = self
             .all
             .iter()
-            .map(|i| i.status().join("; "))
+            .map(|i| i.lasting().join("; "))
             .filter(|s| !s.is_empty())
             .collect();
         if lines.is_empty() {
             return String::new();
         }
-        format!("\n\nThe robot's stacks now:\n- {}", lines.join("\n- "))
+        format!("The robot's stacks now:\n- {}", lines.join("\n- "))
     }
 }
 
@@ -995,6 +1009,6 @@ mod tests {
             all: vec![Arc::new(Says("Nav2: idle")), Arc::new(Says(""))],
             ..Integrations::default()
         };
-        assert_eq!(some.text(), "\n\nThe robot's stacks now:\n- Nav2: idle");
+        assert_eq!(some.text(), "The robot's stacks now:\n- Nav2: idle");
     }
 }

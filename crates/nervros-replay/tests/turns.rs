@@ -79,6 +79,7 @@ async fn ask_for_the_mug(models: &str) -> Turn {
         max_turns: 4,
         tools: &tools,
         started: Arc::default(),
+        last_calls: Arc::default(),
         window: None,
         on_call: Some(Arc::new(move |cost| {
             charged.lock().expect("not poisoned").push(cost);

@@ -499,6 +499,14 @@ pub fn report_lines(goals: &[Goal], ask_next: bool) -> String {
 }
 
 impl crate::memory::Notes for Goals {
+    fn about(&self) -> &'static str {
+        "goals"
+    }
+
+    fn is_operators_wish(&self) -> bool {
+        true
+    }
+
     fn text(&self) -> String {
         let goals = self.lock();
         let open: Vec<String> = goals
@@ -510,7 +518,7 @@ impl crate::memory::Notes for Goals {
             return String::new();
         }
         format!(
-            "\n\nThe operator's open goals (the `goal` tool keeps them; a mission for one names \
+            "The operator's open goals (the `goal` tool keeps them; a mission for one names \
              it in run_mission's `goal`):{}",
             open.concat()
         )
