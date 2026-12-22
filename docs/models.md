@@ -191,6 +191,8 @@ Pacific time, as the providers count them.
 - A busy model (a 5xx, such as Gemini's 503 under load) is asked once more two seconds later,
   unless part of the turn already came back. The last model of a chain is asked up to three more
   times, after 2, 5 and 10 s, and the chat says so after the first.
+- A request that gets no connection, or whose connection breaks before a reply came, goes out once
+  more at once. That can count twice against the provider's limits.
 - When every model of a turn is held back and the first per-minute limit or 429 lifts within a
   minute, as after a burst of calls on free tiers, the turn says so and waits for it, once. Daily
   limits still end the turn at once.

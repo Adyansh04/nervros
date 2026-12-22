@@ -1,10 +1,11 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rig::completion::Message;
 use rig::message::{AssistantContent, CallId, ToolName, UserContent};
 
 use super::client::Llm;
-use super::history::{CUT_MARK, History, fit, is_user_text, result_text};
+use super::history::{CUT_MARK, History, fit, is_user_text, result_text, size};
 use super::turn::{failure, plain, streamed, without_provider_body};
 use super::*;
 use crate::providers::Role;
@@ -552,6 +553,20 @@ fn earlier_reasoning_is_dropped_and_turns_left_empty_go_with_it() {
 struct Billed {
     model: rig::test_utils::MockCompletionModel,
     costs: std::sync::Mutex<Vec<CallCost>>,
+    /// How many more requests its quota grants.
+    left: AtomicUsize,
+}
+
+fn setup(tools: &[LoopTool]) -> TurnSetup<'_> {
+    TurnSetup {
+        preamble: "Be brief.",
+        max_turns: 4,
+        tools,
+        started: Arc::default(),
+        window: None,
+        on_call: None,
+        delta: None,
+    }
 }
 
 impl Billed {
@@ -559,22 +574,22 @@ impl Billed {
         Arc::new(Self {
             model: rig::test_utils::MockCompletionModel::from_turns(turns),
             costs: std::sync::Mutex::default(),
+            left: AtomicUsize::new(usize::MAX),
         })
     }
 
-    /// One turn on the model.
-    async fn turn(self: &Arc<Self>) -> Result<String, LlmError> {
-        let setup = TurnSetup {
-            preamble: "",
-            max_turns: 4,
-            tools: &[],
-            started: Arc::default(),
-            window: None,
-            on_call: None,
-            delta: None,
-        };
+    async fn run(
+        self: &Arc<Self>,
+        setup: TurnSetup<'_>,
+        history: &mut History,
+    ) -> Result<String, LlmError> {
         let source: Arc<dyn AgentSource> = Arc::clone(self) as Arc<dyn AgentSource>;
-        chat("m", source, setup, &mut History::default(), "go").await
+        chat("m", source, setup, history, "go").await
+    }
+
+    /// One turn on the model, without tools.
+    async fn turn(self: &Arc<Self>) -> Result<String, LlmError> {
+        self.run(setup(&[]), &mut History::default()).await
     }
 
     /// Input and output tokens of each call charged, in order.
@@ -594,7 +609,10 @@ impl AgentSource for Billed {
         Ok(AgentBuilder::new(self.model.clone()))
     }
     fn take_request(&self, _: &str) -> Result<(), String> {
-        Ok(())
+        self.left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .map(drop)
+            .map_err(|_| "its daily limit is used up".to_owned())
     }
     fn park(&self, _: &str, _: Duration) {}
     fn spent(&self, _: &str, cost: CallCost) {
@@ -635,95 +653,115 @@ async fn a_recovered_call_is_charged_though_the_run_then_fails() {
 }
 
 #[tokio::test]
-async fn the_turn_hook_counts_each_call_cuts_the_history_and_closes_the_tools() {
-    use super::history::size;
-    use super::turn::TurnHook;
-    use rig::agent::{AgentHook as _, CompletionCallAction, CompletionCallEvent};
-    use rig::test_utils::HookTestHarness;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    /// A source whose quota grants `left` more requests.
-    struct Metered(AtomicUsize);
-    impl AgentSource for Metered {
-        fn candidates(&self, _: Role, _: crate::providers::router::Need) -> Vec<String> {
-            Vec::new()
-        }
-        fn builder(&self, _: &str) -> Result<AgentBuilder, LlmError> {
-            Err(LlmError::Client {
-                provider: String::new(),
-                message: "unused".to_owned(),
-            })
-        }
-        fn take_request(&self, _: &str) -> Result<(), String> {
-            self.0
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .map(drop)
-                .map_err(|_| "its daily limit is used up".to_owned())
-        }
-        fn park(&self, _: &str, _: Duration) {}
-    }
-    let started = Arc::new(AtomicBool::new(false));
-    let setup = TurnSetup {
-        preamble: "Be brief.",
-        max_turns: 3,
-        tools: &[],
-        started: Arc::clone(&started),
-        window: Some(6000),
-        on_call: None,
-        delta: None,
-    };
-    let source: Arc<dyn AgentSource> = Arc::new(Metered(AtomicUsize::new(3)));
-    let harness = HookTestHarness::new().with_hook(TurnHook::new(source, "m", &setup));
-    let prompt = Message::user("and now?");
-    let long: Vec<Arc<Message>> = History::sample(20, 900)
-        .0
-        .into_iter()
-        .map(Arc::new)
-        .collect();
-    let call = |turn| {
-        harness.set_turn(turn);
-        harness.hooks().on_completion_call(
-            harness.context(),
-            CompletionCallEvent {
-                prompt: &prompt,
-                history: &long,
-                turn,
-            },
+async fn a_reply_that_misses_its_schema_is_charged_and_left_to_the_caller() {
+    use super::client::first_answer;
+    use rig::test_utils::MockTurn;
+    let schema: schemars::Schema = serde_json::from_value(serde_json::json!({
+        "type": "object", "properties": {"verdict": {"type": "string"}}, "required": ["verdict"]
+    }))
+    .unwrap();
+    for reply in [r#"{"items":[1]}"#, r#"{"verdict":"ok"}"#] {
+        let billed = Billed::new([MockTurn::text(reply).with_usage(used(100, 10))]);
+        let models = vec!["m".to_owned()];
+        let message = Message::user("judge it");
+        let answered = first_answer(
+            billed.as_ref(),
+            models,
+            "Answer as JSON.",
+            Some(&schema),
+            &message,
+            |_| true,
         )
-    };
+        .await;
+        assert_eq!(answered.unwrap().1.output(), reply);
+        assert_eq!(billed.charged(), [(100, 10)], "{reply}");
+    }
+}
 
-    let CompletionCallAction::Patch(first) = call(1).await else {
-        panic!("a long history is cut");
-    };
-    let kept = first.history.expect("the history is replaced");
-    assert!(
-        kept.len() < long.len() && size(&kept) < size(&long),
-        "{}",
-        kept.len()
-    );
-    assert!(first.active_tools.is_none() && first.preamble.is_none());
+/// A tool that answers and, given a flag, has started something that reports back.
+fn tool(starts: Option<Arc<AtomicBool>>) -> LoopTool {
+    LoopTool {
+        name: "find_objects".to_owned(),
+        description: "Finds objects.".to_owned(),
+        parameters: serde_json::json!({"type": "object"}),
+        invoke: Arc::new(move |_| {
+            if let Some(started) = &starts {
+                started.store(true, Ordering::SeqCst);
+            }
+            Box::pin(async { serde_json::json!({"status": "succeeded"}) })
+        }),
+    }
+}
 
-    let CompletionCallAction::Patch(last) = call(3).await else {
-        panic!("the last call is patched");
+/// The system prompt of a request as sent.
+fn system_of(request: &rig::completion::CompletionRequest) -> String {
+    let Some(Message::System { content }) = request.chat_history.first().map(AsRef::as_ref) else {
+        panic!("no system prompt: {request:?}");
+    };
+    content.clone()
+}
+
+#[tokio::test]
+async fn a_turn_counts_each_call_cuts_a_long_history_and_ends_without_tools() {
+    use rig::test_utils::MockTurn;
+    let call = |id: &str| MockTurn::tool_call(id, "find_objects", serde_json::json!({}));
+    let billed = Billed::new([call("c1"), call("c2"), MockTurn::text("In the kitchen.")]);
+    let long = History::sample(20, 900);
+    let mut history = long.clone();
+    let tools = [tool(None)];
+    let setup = TurnSetup {
+        max_turns: 3,
+        window: Some(6000),
+        ..setup(&tools)
     };
     assert_eq!(
-        last.active_tools,
-        Some(Vec::new()),
-        "no tool on the last call"
+        billed.run(setup, &mut history).await.unwrap(),
+        "In the kitchen."
     );
+    assert_eq!(history.len(), long.len() + 6, "the session keeps it whole");
+
+    let requests = billed.model.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(size(&requests[0].chat_history) < size(&long.0));
+    assert_eq!(requests[0].tools.len(), 1);
+    assert_eq!(system_of(&requests[0]), "Be brief.");
+    assert!(requests[2].tools.is_empty(), "no tool on the last call");
+    assert!(system_of(&requests[2]).contains("You cannot call a tool now"));
+}
+
+#[tokio::test]
+async fn once_something_that_reports_back_has_started_no_tool_is_offered() {
+    use rig::test_utils::MockTurn;
+    let billed = Billed::new([
+        MockTurn::tool_call("c1", "find_objects", serde_json::json!({})),
+        MockTurn::text("It started."),
+    ]);
+    let started = Arc::new(AtomicBool::new(false));
+    let tools = [tool(Some(Arc::clone(&started)))];
+    let setup = TurnSetup {
+        started,
+        ..setup(&tools)
+    };
+    billed.run(setup, &mut History::default()).await.unwrap();
+    let requests = billed.model.requests();
+    assert!(requests[1].tools.is_empty());
+    assert_eq!(system_of(&requests[1]), "Be brief.", "nor told why");
+}
+
+#[tokio::test]
+async fn a_spent_quota_ends_the_turn_with_its_reason() {
+    use rig::test_utils::MockTurn;
+    let call = |id: &str| MockTurn::tool_call(id, "find_objects", serde_json::json!({}));
+    let billed = Billed::new([call("c1"), call("c2")]);
+    billed.left.store(1, Ordering::SeqCst);
+    let tools = [tool(None)];
+    let error = billed
+        .run(setup(&tools), &mut History::default())
+        .await
+        .unwrap_err();
+    assert_eq!(billed.model.requests().len(), 1);
     assert!(
-        last.preamble
-            .is_some_and(|p| p.contains("You cannot call a tool now"))
+        error.to_string().ends_with("its daily limit is used up"),
+        "{error}"
     );
-
-    started.store(true, Ordering::SeqCst);
-    let CompletionCallAction::Patch(after) = call(2).await else {
-        panic!("a started mission closes the tools");
-    };
-    assert_eq!(after.active_tools, Some(Vec::new()));
-    assert!(after.preamble.is_none(), "only the last call is told why");
-
-    let CompletionCallAction::Stop(why) = call(2).await else {
-        panic!("a spent quota stops the run");
-    };
-    assert_eq!(why, "m: its daily limit is used up");
 }

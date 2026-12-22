@@ -279,6 +279,17 @@ impl Drop for TurnHook {
     }
 }
 
+/// How many of the thinking blocks sent back Claude could not use because the conversation before
+/// them is not as it was.
+fn unusable_thinking(reply: &serde_json::Value) -> usize {
+    reply["input_transformations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["reason"] == "prefix_binding_mismatch")
+        .count()
+}
+
 fn millis(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -336,6 +347,11 @@ impl AgentHook for TurnHook {
         }
         let sent = self.sent.lock().ok().and_then(|mut s| s.take());
         if let Some(response) = event.completion() {
+            let dropped = unusable_thinking(&response.raw);
+            if dropped > 0 {
+                tracing::info!(model = %self.model, dropped, "earlier thinking could not be used: \
+                    what came before it has changed");
+            }
             let mut cost = CallCost {
                 ms: sent.map_or(0, |(t, _)| millis(t)),
                 ..CallCost::of(&response.usage)

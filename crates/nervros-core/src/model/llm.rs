@@ -16,7 +16,7 @@ use crate::providers::{Role, free_only};
 use crate::secret::SecretError;
 
 pub use rig::AgentBuilder;
-pub use rig::agent::tool::DynamicTool;
+pub use rig::tool::DynamicTool;
 
 mod client;
 mod history;

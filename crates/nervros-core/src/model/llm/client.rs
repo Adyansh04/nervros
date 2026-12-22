@@ -2,9 +2,12 @@
 //! gives, a 429 or a silent server parking the model and a busy one asked once more.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use rig::completion::{CacheRetention, Message, PromptError};
+use rig::agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent};
+use rig::catalog::ModelFacts;
+use rig::completion::{CacheRetention, Message, PromptError, Usage};
 use rig::error::ErrorReport;
 use rig::http_client::ReqwestClient;
 use rig::providers::anthropic::AnthropicConfig;
@@ -273,9 +276,19 @@ impl Llm {
                 let client = config.connect(ReqwestClient::from(http));
                 let mut messages = client.completion(&model.model).with_idle_timeout(idle);
                 // Read back from the cache, a prompt costs a tenth of sending it again. The tools
-                // and the system prompt are cached on their own and the conversation at its end,
-                // so a system prompt whose stacks' status changed still finds the tools cached.
+                // and the system prompt are cached on their own and the conversation at its end.
                 messages.wire = messages.wire.with_prompt_caching();
+                // Haiku 5.5 checks that the conversation before its thinking is as it was, which
+                // rig's catalog leaves out. Told so, rig asks for thinking that fails the check to
+                // be dropped, where the API may otherwise refuse the request.
+                let facts = &messages.wire.facts;
+                let haiku = facts
+                    .for_model("anthropic", &model.model)
+                    .filter(|spec| spec.id == "claude-haiku-5-5");
+                if let Some(mut spec) = haiku.cloned() {
+                    spec.compat.binds_context = true;
+                    messages.wire = messages.wire.with_facts(ModelFacts::new(spec));
+                }
                 Ok(AgentBuilder::new(messages).cache(CacheRetention::Short))
             }
         }
@@ -421,11 +434,25 @@ impl Llm {
     }
 }
 
+/// What each model call of an ask used: a run that fails after a call reports none of it, though
+/// the provider bills the call.
+#[derive(Clone, Default)]
+struct Used(Arc<Mutex<Vec<Usage>>>);
+
+impl AgentHook for Used {
+    async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        if let Some(response) = event.completion() {
+            crate::lock(&self.0).push(response.usage);
+        }
+        OutcomeAction::proceed()
+    }
+}
+
 /// The first answer to `message` that `accept` takes, from `models` in turn, each built with
-/// `preamble` (and `schema`, the reply's JSON schema, where given). Each call is checked and
-/// counted before it is made, as a turn's are: a call cut short by a timeout was still made, and
-/// the next model's limits are read anew. A failed model is set back; each failure comes back as
-/// the model and why.
+/// `preamble` (and `schema`, the reply's JSON schema, where given; the caller checks the reply).
+/// Each call is checked and counted before it is made, as a turn's are: a call cut short by a
+/// timeout was still made, and the next model's limits are read anew. A failed model is set back;
+/// each failure comes back as the model and why.
 pub(super) async fn first_answer(
     source: &dyn AgentSource,
     models: Vec<String>,
@@ -440,8 +467,9 @@ pub(super) async fn first_answer(
             Some(schema) => source.schema_builder(&model, schema),
             None => source.builder(&model),
         };
+        let used = Used::default();
         let agent = match built {
-            Ok(builder) => builder.preamble(preamble).build(),
+            Ok(builder) => builder.preamble(preamble).add_hook(used.clone()).build(),
             Err(e) => {
                 failed.push((model, e.to_string()));
                 continue;
@@ -452,9 +480,21 @@ pub(super) async fn first_answer(
             continue;
         }
         let again = || source.take_request(&model).is_ok();
-        match prompt_once_more(&agent, message.clone(), again).await {
+        let answered = prompt_once_more(&agent, message.clone(), again).await;
+        let calls = std::mem::take(&mut *crate::lock(&used.0));
+        for usage in &calls {
+            source.spent(&model, CallCost::of(usage));
+        }
+        let answered = match answered {
+            // A reply that misses its schema may still hold what the caller can use.
+            Err(PromptError::OutputSchemaMismatch { output, .. }) => {
+                let usage = calls.into_iter().next_back().unwrap_or_default();
+                Ok(PromptResponse::new(output, usage))
+            }
+            answered => answered,
+        };
+        match answered {
             Ok(response) => {
-                source.spent(&model, CallCost::of(&response.usage));
                 if accept(&response) {
                     return Ok((model, response));
                 }
@@ -506,6 +546,10 @@ fn http_client(provider: &ProviderConfig, streamed: bool) -> Result<reqwest::Cli
     let timeout = Duration::from_secs(provider.timeout_s);
     let builder = reqwest::Client::builder()
         .default_headers(headers)
+        // On a redirect to another host reqwest takes off `Authorization`, but not the key a
+        // provider reads from a header of its own.
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(once_more_when_dropped())
         .connect_timeout(timeout);
     if streamed {
         builder.read_timeout(timeout)
@@ -514,6 +558,33 @@ fn http_client(provider: &ProviderConfig, streamed: bool) -> Result<reqwest::Cli
     }
     .build()
     .map_err(|e| client_error(provider, &e))
+}
+
+/// Sends a request once more when it got no connection or its connection broke before a reply
+/// came: a provider closes connections that idled, now and then just as a request goes out on one.
+fn once_more_when_dropped() -> reqwest::retry::Builder {
+    /// A provider's client asks no other host.
+    struct AnyHost;
+    impl PartialEq<&str> for AnyHost {
+        fn eq(&self, _: &&str) -> bool {
+            true
+        }
+    }
+    reqwest::retry::for_host(AnyHost)
+        .max_retries_per_request(1)
+        .classify_fn(|tried| {
+            let error = tried
+                .error()
+                .and_then(|e| e.downcast_ref::<reqwest::Error>());
+            // A server that stays silent has had its time.
+            let Some(e) = error.filter(|e| e.is_request() && !e.is_timeout()) else {
+                return tried.success();
+            };
+            let causes = std::iter::successors(std::error::Error::source(e), |&e| e.source());
+            let why = causes.last().map(ToString::to_string).unwrap_or_default();
+            tracing::info!(host = tried.uri().host(), why, "no connection, or it broke");
+            tried.retryable()
+        })
 }
 
 fn client_error(provider: &ProviderConfig, e: &dyn std::fmt::Display) -> LlmError {
@@ -597,7 +668,54 @@ pub(super) async fn prompt_once_more(
 
 #[cfg(test)]
 mod tests {
-    use super::secure_or_local;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_redirect_is_an_error_and_the_key_goes_no_further() {
+        let listen = async || {
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", socket.local_addr().unwrap());
+            (socket, url)
+        };
+        let (first, url) = listen().await;
+        let (elsewhere, other_url) = listen().await;
+        tokio::spawn(async move {
+            let (mut socket, _) = first.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            let reply = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {other_url}\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let provider: ProviderConfig = toml::from_str("id = \"p\"\nkind = \"anthropic\"").unwrap();
+        let client = http_client(&provider, false).unwrap();
+        let sent = client.post(url).header("x-api-key", "k").send().await;
+        assert_eq!(sent.unwrap().status(), 307);
+        let asked = tokio::time::timeout(Duration::from_millis(50), elsewhere.accept()).await;
+        assert!(asked.is_err(), "the other host was asked");
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_connection_broke_goes_out_once_more() {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", socket.local_addr().unwrap());
+        tokio::spawn(async move {
+            // The first connection ends without a word.
+            for reply in ["", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"] {
+                let (mut stream, _) = socket.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 4096]).await;
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let provider: ProviderConfig = toml::from_str("id = \"p\"\nkind = \"anthropic\"").unwrap();
+        let client = http_client(&provider, false).unwrap();
+        let reply = client.post(url).body("{}").send().await.unwrap();
+        assert_eq!(reply.text().await.unwrap(), "ok");
+        let nobody = client.post("http://127.0.0.1:1/").send().await;
+        assert!(nobody.unwrap_err().is_connect());
+    }
 
     #[test]
     fn a_key_goes_over_https_or_to_this_machine_only() {
