@@ -12,9 +12,8 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 
 use crate::llm::{ImageFormat, ImageInput};
-use crate::look::Eyes;
 use crate::profile::EditorConfig;
-use crate::tools::{Assessment, Risk, Tool, ToolOutcome, ToolSpec};
+use crate::tools::{Assessment, Risk, Sight, Tool, ToolOutcome, ToolSpec};
 use crate::vision::SnapshotStore;
 
 /// The ops `edit_world` passes on, as the editor names them.
@@ -484,23 +483,19 @@ pub struct InspectObject {
     spec: ToolSpec,
     editor: Arc<EditorClient>,
     snapshots: Arc<SnapshotStore>,
-    eyes: Option<Arc<dyn Eyes>>,
 }
 
 impl InspectObject {
-    /// The tool over an editor; with eyes it can answer questions about the object's view.
+    /// The tool over an editor.
     #[must_use]
-    pub fn new(
-        editor: Arc<EditorClient>,
-        snapshots: Arc<SnapshotStore>,
-        eyes: Option<Arc<dyn Eyes>>,
-    ) -> Self {
+    pub fn new(editor: Arc<EditorClient>, snapshots: Arc<SnapshotStore>) -> Self {
         let spec = ToolSpec::new(
             "inspect_object",
             "One object of the saved world: its label, name, the detector's votes, sightings, \
              size, height, state and why it is up for review, and the camera's best view of it, \
-             which the operator sees. Ask `question` about the view, such as \"is this a chair or \
-             a stool?\", and a vision model answers.",
+             which the operator sees. The view comes with the result for you to judge, or, where \
+             you cannot see it, a vision model's `answer` to a `question` about it, such as \"is \
+             this a chair or a stool?\".",
             json!({"type": "object", "properties": {
                 "id": {"type": "string", "description": "The object, such as \"O12\"."},
                 "question": {"type": "string", "description": "What to ask about the camera's view of it."}
@@ -511,7 +506,6 @@ impl InspectObject {
             spec,
             editor,
             snapshots,
-            eyes,
         }
     }
 
@@ -547,7 +541,7 @@ impl InspectObject {
             "removed_by": object["removed_by"], "checked": object["checked"],
             "box_set_by_hand": object["box_pinned"], "review": reasons,
         });
-        let mut images = Vec::new();
+        let (mut images, mut sight) = (Vec::new(), None);
         match self.editor.crop(id).await.map_err(|e| e.to_string())? {
             Some(jpeg) => {
                 let size = image::ImageReader::new(std::io::Cursor::new(&jpeg))
@@ -558,24 +552,19 @@ impl InspectObject {
                 // A view canopy kept from some earlier moment: no frame stamp to give it.
                 let snapshot = self.snapshots.store(jpeg.clone(), size, 0.0, Vec::new());
                 data["snapshot"] = json!(snapshot.id);
-                if let (Some(eyes), Some(q)) = (&self.eyes, args["question"].as_str()) {
-                    let prompt = format!(
-                        "{q}\n\nThis is the camera's best view of O{id}, which the world model \
-                         calls a {}. The grey around it is masked out.",
-                        object["label"].as_str().unwrap_or("thing")
-                    );
-                    let image = ImageInput {
+                sight = Some(Sight {
+                    image: ImageInput {
                         bytes: jpeg,
                         format: ImageFormat::Jpeg,
-                    };
-                    match eyes.see(&prompt, image).await {
-                        Ok((answer, model)) => {
-                            data["answer"] = json!(crate::tools::from_world(&answer));
-                            data["seen_by"] = json!(model);
-                        }
-                        Err(why) => data["not_seen"] = json!(why),
-                    }
-                }
+                    },
+                    ask: args["question"].as_str().map(|q| {
+                        format!(
+                            "{q}\n\nThis is the camera's best view of O{id}, which the world model \
+                             calls a {}. The grey around it is masked out.",
+                            object["label"].as_str().unwrap_or("thing")
+                        )
+                    }),
+                });
                 images.push(snapshot.image.clone());
             }
             None => data["view"] = json!("canopy kept no view of it"),
@@ -587,6 +576,7 @@ impl InspectObject {
             format!("O{id}; the user sees the camera's view of it")
         };
         out.images = images;
+        out.sight = sight;
         Ok(out)
     }
 }
@@ -806,14 +796,12 @@ pub fn tools(
     editor: &Arc<EditorClient>,
     robot: &Arc<dyn RobotPort>,
     snapshots: &Arc<SnapshotStore>,
-    eyes: Option<Arc<dyn Eyes>>,
 ) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ReviewWorld::new(Arc::clone(editor))),
         Arc::new(InspectObject::new(
             Arc::clone(editor),
             Arc::clone(snapshots),
-            eyes,
         )),
         Arc::new(EditWorld::new(Arc::clone(editor))),
         Arc::new(WorldEdits::new(Arc::clone(editor), Arc::clone(robot))),

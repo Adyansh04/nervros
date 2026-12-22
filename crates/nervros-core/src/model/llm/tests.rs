@@ -195,6 +195,12 @@ fn an_old_image_is_cut_however_short_its_result() {
         Message::user("and now?"),
     ]);
     let before = history.size();
+    let mut unseen = history.clone();
+    unseen.drop_images();
+    assert!(
+        unseen.size() + 700 < before,
+        "nor sent to a model that may not have it"
+    );
     history.mask();
     assert!(history.size() + 700 < before, "{} {before}", history.size());
 }
@@ -775,7 +781,7 @@ fn tool(starts: Option<Arc<AtomicBool>>) -> LoopTool {
             if let Some(started) = &starts {
                 started.store(true, Ordering::SeqCst);
             }
-            Box::pin(async { serde_json::json!({"status": "succeeded"}) })
+            Box::pin(async { serde_json::json!({"status": "succeeded"}).into() })
         }),
     }
 }

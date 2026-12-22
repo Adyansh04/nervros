@@ -597,6 +597,7 @@ impl Missions {
             data,
             message,
             images: Vec::new(),
+            sight: None,
         }
     }
 

@@ -153,7 +153,7 @@ fn tools(n: usize, first: &Arc<Mutex<Option<String>>>) -> Vec<LoopTool> {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get_or_insert_with(|| called.clone());
-                    Box::pin(async { json!({"ok": true}) })
+                    Box::pin(async { json!({"ok": true}).into() })
                 }),
             }
         })

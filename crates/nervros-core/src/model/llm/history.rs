@@ -175,6 +175,28 @@ impl History {
         self.0 = cut_old(&self.0, self.0.len() - newest);
     }
 
+    /// Leaves a word in place of each image, for a model that takes none or may not have them.
+    pub fn drop_images(&mut self) {
+        for message in &mut self.0 {
+            let Message::User { content } = message else {
+                continue;
+            };
+            for part in content {
+                match part {
+                    UserContent::Image(_) => *part = UserContent::text(EARLIER_IMAGE),
+                    UserContent::ToolResult(r) => {
+                        for shown in &mut r.content {
+                            if matches!(shown, ToolResultContent::Image(_)) {
+                                *shown = ToolResultContent::text(EARLIER_IMAGE);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// Drops the reasoning in it, for a model that did not give it: Gemma answers 400 to Gemini's
     /// thoughts, while Gemini fails more often without its own.
     pub fn drop_reasoning(&mut self) {
@@ -329,6 +351,8 @@ const SUMMARY_MARK: &str = "[The earlier conversation, summarised]";
 
 /// How a tool result cut to save room starts.
 pub(super) const CUT_MARK: &str = "[an earlier result, cut to save room]";
+/// What stands in an image's place once it is cut.
+const EARLIER_IMAGE: &str = "[an earlier image]";
 /// Characters of an earlier result its cut keeps.
 const CUT_KEEP: usize = 160;
 
@@ -430,7 +454,7 @@ pub(super) fn cut_old<M: Borrow<Message>>(messages: &[M], keep: usize) -> Vec<Me
             ))];
             UserContent::ToolResult(r)
         }
-        UserContent::Image(_) => UserContent::text("[an earlier image]"),
+        UserContent::Image(_) => UserContent::text(EARLIER_IMAGE),
         other => other.clone(),
     };
     messages

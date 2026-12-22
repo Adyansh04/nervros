@@ -27,6 +27,8 @@ pub struct SessionConfig {
     /// What the model is told as it changes, such as what the operator asked to remember, the goals
     /// still open and how the robot's stacks are.
     pub notes: Vec<Arc<dyn crate::memory::Notes>>,
+    /// Asked what an image shows for a model that sees none in a tool's result.
+    pub eyes: Option<Arc<dyn crate::look::Eyes>>,
     /// Called from the session's own loop, the one that serves Stop, every [`PULSE_PERIOD`]:
     /// a heartbeat fed from it stops when that loop does.
     pub pulse: Option<Arc<dyn Pulse>>,
@@ -59,6 +61,7 @@ impl Default for SessionConfig {
             history_file: None,
             resume: None,
             notes: Vec::new(),
+            eyes: None,
             pulse: None,
             pending_file: None,
         }

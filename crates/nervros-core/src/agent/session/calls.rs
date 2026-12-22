@@ -12,6 +12,7 @@ use super::event::{Event, NotApproved};
 use super::turn::TurnFlags;
 use super::{Shared, millis};
 use crate::guard::{Decision, Refusal, RuleAction};
+use crate::llm::{ImageInput, ToolReply};
 use crate::lock;
 use crate::tools::{Assessment, Lane, Resource, Risk, Status, Tool, ToolOutcome, ToolSpec};
 
@@ -290,7 +291,7 @@ impl Shared {
         args: Value,
         flags: &TurnFlags,
         caller: Caller,
-    ) -> Value {
+    ) -> ToolReply {
         let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
         // The stop is never held up: no budget, loop breaker, rule or argument check applies.
         let stopping = self.stop.as_ref().is_some_and(|s| Arc::ptr_eq(s, tool));
@@ -349,7 +350,7 @@ impl Shared {
             acting: AtomicBool::new(false),
             done: false,
         };
-        let outcome = match early {
+        let mut outcome = match early {
             Some(out) => out,
             None if stopping => {
                 self.guard.note_stop();
@@ -379,6 +380,7 @@ impl Shared {
                 }
             },
         };
+        let image = self.show(&mut outcome, caller, flags).await;
         self.took_effect(&spec, &outcome, flags);
         calling.done = true;
         self.emit(Event::ToolFinished {
@@ -389,7 +391,41 @@ impl Shared {
             message: crate::tools::clip(&outcome.message, 2000),
             ms: millis(calling.started.elapsed()),
         });
-        self.for_model(&spec.name, &outcome, caller, flags)
+        ToolReply {
+            data: self.for_model(&spec.name, &outcome, caller, flags),
+            image,
+        }
+    }
+
+    /// Has the model see what a tool saw: the image itself where it sees images in results, and
+    /// else in the words of a vision model, asked about it.
+    async fn show(
+        &self,
+        outcome: &mut ToolOutcome,
+        caller: Caller,
+        flags: &TurnFlags,
+    ) -> Option<ImageInput> {
+        let sight = outcome
+            .sight
+            .take()
+            .filter(|_| caller == Caller::Model && outcome.status.ok())?;
+        if flags.sees.load(Ordering::SeqCst) {
+            outcome.data["frame"] = json!("in this result: look at it yourself");
+            return Some(sight.image);
+        }
+        let ask = sight.ask?;
+        let seen = match &self.config.eyes {
+            Some(eyes) => eyes.see(&ask, sight.image).await,
+            None => Err("no vision model is set up to look at images".to_owned()),
+        };
+        match seen {
+            Ok((answer, model)) => {
+                outcome.data["answer"] = json!(crate::tools::from_world(&answer));
+                outcome.data["seen_by"] = json!(model);
+            }
+            Err(why) => outcome.data["not_seen"] = json!(why),
+        }
+        None
     }
 
     /// Notes what a call did for the turn, and shows its images.

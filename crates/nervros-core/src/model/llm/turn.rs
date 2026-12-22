@@ -12,21 +12,48 @@ use rig::agent::{
     InvalidToolCallContext, OutcomeAction, OutcomeEvent, RequestPatch,
 };
 use rig::completion::PromptError;
-use rig::message::{ToolChoice, ToolName};
+use rig::message::{ToolChoice, ToolName, ToolResultContent};
 use rig::tool::{DynamicTool, ToolOutput};
 
 use super::client::{Llm, overflowed, prompt_setback};
 use super::history::{History, RESERVE_TOKENS, cut_old, fit, size, tokens_of};
-use super::{LlmError, Setback};
+use super::{ImageInput, LlmError, Setback};
 use crate::providers::budget::Tokens;
 use crate::providers::router::{Need, Skip};
 use crate::providers::{ProviderKind, Role};
 
-/// Model-facing JSON a tool returns.
-pub type ToolFuture = BoxFuture<'static, serde_json::Value>;
+/// What a tool gives the model: JSON to read, and an image to see where it is one that can.
+#[derive(Debug, Clone, Default)]
+pub struct ToolReply {
+    /// The JSON.
+    pub data: serde_json::Value,
+    /// The image.
+    pub image: Option<ImageInput>,
+}
 
-/// A tool as the agent loop sees it: a spec plus an async call that returns the JSON the model
-/// reads. The session wraps each registry tool this way, guard and events included.
+impl From<serde_json::Value> for ToolReply {
+    fn from(data: serde_json::Value) -> Self {
+        Self { data, image: None }
+    }
+}
+
+impl ToolReply {
+    fn output(self) -> ToolOutput {
+        let Some(image) = self.image else {
+            return ToolOutput::json(self.data);
+        };
+        let (data, media) = image.encoded();
+        let shown = ToolResultContent::image_base64(data, Some(media), None);
+        ToolOutput::content(vec![ToolResultContent::json(self.data.clone()), shown])
+            .unwrap_or_else(|_| ToolOutput::json(self.data))
+    }
+}
+
+/// A tool's reply, on its way.
+pub type ToolFuture = BoxFuture<'static, ToolReply>;
+
+/// A tool as the agent loop sees it: a spec plus an async call that returns what the model
+/// gets. The session wraps each registry tool this way, guard and events included.
 #[derive(Clone)]
 pub struct LoopTool {
     /// The name the model uses.
@@ -117,6 +144,11 @@ pub trait AgentSource: Send + Sync {
         None
     }
 
+    /// Whether the model may be given images and sees one in a tool's result.
+    fn sees_results(&self, _model_id: &str) -> bool {
+        false
+    }
+
     /// Whether the model checks that the conversation before its reasoning is as it was when it
     /// reasoned, as Claude's do: what is cut from it takes the reasoning after it along.
     fn binds_reasoning(&self, _model_id: &str) -> bool {
@@ -130,6 +162,12 @@ pub trait AgentSource: Send + Sync {
 }
 
 impl Llm {
+    fn kind_of(&self, model_id: &str) -> Option<ProviderKind> {
+        let config = self.router.config();
+        let model = config.model(model_id)?;
+        config.provider_of(model).map(|p| p.kind)
+    }
+
     fn model_config(&self, model_id: &str) -> Result<&crate::providers::ModelConfig, LlmError> {
         self.router
             .config()
@@ -215,12 +253,18 @@ impl AgentSource for Llm {
         self.router.config().model(model_id).and_then(|m| m.context)
     }
 
+    fn sees_results(&self, model_id: &str) -> bool {
+        let model = self.router.config().model(model_id);
+        // OpenAI's chat completions take text alone in a tool's result.
+        let takes_them = matches!(
+            self.kind_of(model_id),
+            Some(ProviderKind::Anthropic | ProviderKind::GeminiInteractions)
+        );
+        takes_them && model.is_some_and(|m| self.router.may_see(m))
+    }
+
     fn binds_reasoning(&self, model_id: &str) -> bool {
-        let config = self.router.config();
-        config
-            .model(model_id)
-            .and_then(|m| config.provider_of(m))
-            .is_some_and(|p| p.kind == ProviderKind::Anthropic)
+        self.kind_of(model_id) == Some(ProviderKind::Anthropic)
     }
 
     fn streams(&self, model_id: &str) -> bool {
@@ -525,7 +569,7 @@ pub async fn chat(
                 t.parameters.clone(),
                 move |args| {
                     let fut = invoke(args);
-                    Box::pin(async move { Ok(ToolOutput::json(fut.await)) })
+                    Box::pin(async move { Ok(fut.await.output()) })
                 },
             ))
         })

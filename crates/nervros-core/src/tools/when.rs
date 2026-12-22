@@ -369,6 +369,7 @@ mod tests {
     }
 
     /// Says yes to a frame whose bytes are `y`.
+    #[derive(Debug)]
     struct ByBytes;
 
     #[async_trait]

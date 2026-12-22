@@ -34,6 +34,8 @@ struct Scripted {
     ready_after: Option<Duration>,
     /// How long it was set aside, each time.
     parked: Mutex<Vec<Duration>>,
+    /// Sees images in tool results.
+    sees: bool,
 }
 
 impl Scripted {
@@ -46,6 +48,7 @@ impl Scripted {
             minute_refusals: std::sync::atomic::AtomicUsize::new(0),
             ready_after: None,
             parked: Mutex::default(),
+            sees: false,
         }
     }
 }
@@ -81,6 +84,9 @@ impl AgentSource for Scripted {
     }
     fn ready_in(&self, _role: Role, _need: Need) -> Option<Duration> {
         self.ready_after
+    }
+    fn sees_results(&self, _id: &str) -> bool {
+        self.sees
     }
 }
 
@@ -378,6 +384,79 @@ async fn once_a_mission_has_started_the_model_can_only_answer() {
         read.contains("tell the operator what you started"),
         "{read}"
     );
+}
+
+/// A camera that hands its frame over to look at.
+struct Camera(ToolSpec);
+
+#[async_trait]
+impl Tool for Camera {
+    fn spec(&self) -> Cow<'_, ToolSpec> {
+        Cow::Borrowed(&self.0)
+    }
+    async fn call(&self, _args: Value) -> ToolOutcome {
+        ToolOutcome {
+            sight: Some(crate::tools::Sight {
+                image: crate::llm::ImageInput {
+                    bytes: vec![0xFF, 0xD8],
+                    format: crate::llm::ImageFormat::Jpeg,
+                },
+                ask: Some("What is on the table?".to_owned()),
+            }),
+            ..ToolOutcome::ok(json!({"snapshot": "s1"}))
+        }
+    }
+}
+
+/// A vision model that says what it was asked.
+#[derive(Debug)]
+struct Repeats;
+
+#[async_trait]
+impl crate::look::Eyes for Repeats {
+    async fn see(
+        &self,
+        prompt: &str,
+        _image: crate::llm::ImageInput,
+    ) -> Result<(String, String), String> {
+        Ok((format!("asked: {prompt}"), "eyes".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn a_model_sees_a_frame_itself_or_reads_what_a_vision_model_saw() {
+    for sees in [true, false] {
+        let model = MockCompletionModel::from_turns([
+            MockTurn::tool_call("c1", "look", json!({})),
+            MockTurn::text("A mug."),
+            MockTurn::text("Still a mug."),
+        ]);
+        let spec = ToolSpec::new("look", "Looks.", json!({"type": "object"}), Risk::Observe);
+        let session = Session::start(
+            Arc::new(Scripted {
+                sees,
+                ..Scripted::new(model.clone())
+            }),
+            one_tool(Arc::new(Camera(spec))),
+            Arc::new(Guard::new(Policy::default())),
+            None,
+            SessionConfig {
+                eyes: Some(Arc::new(Repeats)),
+                ..SessionConfig::default()
+            },
+        );
+        let mut rx = session.subscribe();
+        for text in ["look", "and now?"] {
+            session.send(Command::User(text.to_owned()));
+            collect_until_finished(&mut rx, |_| None, &session).await;
+        }
+        for request in &model.requests()[1..] {
+            let read = format!("{:?}", request.chat_history);
+            assert_eq!(read.contains("Image("), sees, "{read}");
+            assert_eq!(read.contains("asked: What is on the table?"), !sees);
+            assert_eq!(read.contains("look at it yourself"), sees);
+        }
+    }
 }
 
 /// A stack whose state is another each time it is asked.

@@ -269,5 +269,6 @@ pub(super) fn questioned(concerns: &[Concern]) -> ToolOutcome {
         ),
         data: json!({"ok": false, "concerns": lines}),
         images: Vec::new(),
+        sight: None,
     }
 }

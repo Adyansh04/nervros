@@ -86,6 +86,7 @@ impl Missions {
                 data: json!({"mission_id": id}),
                 message,
                 images: Vec::new(),
+                sight: None,
             },
             Err(e) => ToolOutcome::failed(e),
         }

@@ -67,7 +67,7 @@ async fn ask_for_the_mug(models: &str) -> Turn {
             // An id no recording holds: the check finds it in the conversation only if the
             // tool's answer went into it.
             Box::pin(async {
-                json!({"objects": [{"id": "O4471", "label": "red mug", "room": "kitchen"}]})
+                json!({"objects": [{"id": "O4471", "label": "red mug", "room": "kitchen"}]}).into()
             })
         }),
     }];

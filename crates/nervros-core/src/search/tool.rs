@@ -176,6 +176,7 @@ impl SearchTool {
                 ),
                 data: json!({"job": job}),
                 images: Vec::new(),
+                sight: None,
             },
             Err(e) => ToolOutcome::refused(e),
         }
@@ -392,6 +393,7 @@ impl Tool for SearchTool {
                     },
                     data: json!({"what": plan.what, "look_at": fenced(plan.lookouts)}),
                     images: Vec::new(),
+                    sight: None,
                 },
                 Err(e) => ToolOutcome::failed(e),
             },

@@ -228,12 +228,10 @@ fn seeing_tools(
     if let Some(look) = profile.look.clone() {
         let cameras = Cameras::start(&look, &robot).map_err(StartError::Look)?;
         seen_by = Some(Arc::clone(&cameras));
-        let eyes: Arc<dyn crate::look::Eyes> = Arc::clone(&llm) as Arc<dyn crate::look::Eyes>;
         let look_tool = Arc::new(LookTool::new(
             Arc::clone(&cameras),
             Arc::clone(&robot),
             Arc::clone(&snapshots),
-            Some(eyes),
         ));
         looked_by = Some(Arc::clone(&look_tool));
         registry.add(look_tool)?;
@@ -265,8 +263,7 @@ fn seeing_tools(
         None => None,
     };
     if let Some(editor) = &editor {
-        let eyes: Arc<dyn crate::look::Eyes> = Arc::clone(&llm) as Arc<dyn crate::look::Eyes>;
-        for tool in crate::editor::tools(editor, &robot, &snapshots, Some(eyes)) {
+        for tool in crate::editor::tools(editor, &robot, &snapshots) {
             registry.add(tool)?;
         }
     }
@@ -976,6 +973,7 @@ pub fn start_with(
         pending_file,
         history_file: options.history,
         resume: options.resume,
+        eyes: Some(Arc::clone(&llm) as Arc<dyn crate::look::Eyes>),
         ..session_config(
             &profile,
             &skills,

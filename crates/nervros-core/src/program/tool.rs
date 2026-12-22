@@ -171,6 +171,7 @@ impl ProgramTool {
                     ),
                     data: json!({"job": job}),
                     images: Vec::new(),
+                    sight: None,
                 }
             }
             Err(e) => ToolOutcome::refused(e),

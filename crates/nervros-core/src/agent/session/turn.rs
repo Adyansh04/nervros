@@ -4,14 +4,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::Shared;
 use super::calls::Caller;
 use super::event::Event;
 use super::window::{condense_after_overflow, fit_window, report_context};
 use crate::contain::contained;
-use crate::llm::{AgentSource, History, LoopTool};
+use crate::llm::{AgentSource, History, LoopTool, ToolReply};
 use crate::providers::Role;
 use crate::providers::router::Need;
 use crate::tools::{Registry, Status};
@@ -143,6 +143,8 @@ pub(super) struct TurnFlags {
     pub(super) done: Mutex<Vec<String>>,
     /// Something started that reports back later, so no more tools can be called.
     pub(super) started: Arc<AtomicBool>,
+    /// The model under way sees an image in a tool's result.
+    pub(super) sees: AtomicBool,
     /// The calls running now are the turn's last: the model must answer after them.
     pub(super) last_calls: Arc<AtomicBool>,
 }
@@ -177,7 +179,7 @@ fn loop_tools(
 }
 
 /// What the model reads of a call that crashed.
-fn crashed(why: &str) -> Value {
+fn crashed(why: &str) -> ToolReply {
     tracing::error!(why, "a tool crashed");
     json!({
         "status": Status::Failed.as_str(),
@@ -185,6 +187,7 @@ fn crashed(why: &str) -> Value {
             "the tool crashed ({why}), so what it did is not known: check before trying it again"
         ),
     })
+    .into()
 }
 
 /// Logs the turn's start and what started it, and gives the text the model gets.
@@ -234,6 +237,11 @@ async fn ask(
     let mut updated = history.clone();
     if theirs {
         updated.drop_reasoning();
+    }
+    let sees = source.sees_results(model);
+    flags.sees.store(sees, Ordering::SeqCst);
+    if !sees {
+        updated.drop_images();
     }
     // A try only appends: the next one starts from the same messages without copying them again.
     let start = updated.len();

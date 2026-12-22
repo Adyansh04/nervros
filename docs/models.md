@@ -130,7 +130,7 @@ openrouter_free = { rpd = 50 }
 routine = ["qwen3.5-9b-local"]        # conversation and tool calls
 plan = ["gemini-3.8-flash"]           # advice when the routine model's plans keep failing
 plan_check = ["gemini-3.8-flash"]     # a second opinion on each plan before it is shown
-vision_check = ["qwen3.5-9b-local"]   # what `look` sees: questions about the camera frame
+vision_check = ["qwen3.5-9b-local"]   # questions about a camera frame the chat model cannot see
 summarise = ["qwen3.5-9b-local"]      # condensing the conversation
 segment = ["gemini-3.5-flash-lite"]   # outlines for `segment`, points for `point`
 witness = ["er2-witness"]             # whether frames from before and after a mission show it done

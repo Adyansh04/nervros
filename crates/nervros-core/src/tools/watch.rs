@@ -1061,6 +1061,7 @@ mod tests {
     use nervros_ros::fake::FakeRobot;
 
     /// Answers every look the same way.
+    #[derive(Debug)]
     struct Says(&'static str);
 
     #[async_trait]
@@ -1083,6 +1084,7 @@ mod tests {
     }
 
     /// Says no to every look, counting them.
+    #[derive(Debug)]
     struct CountsNo(std::sync::atomic::AtomicU32);
 
     #[async_trait]

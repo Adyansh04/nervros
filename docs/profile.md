@@ -207,9 +207,16 @@ Four act tools exist only when their list names something.
 ### `[look]`
 
 The `look` tool: a camera frame with the current detections drawn on it as numbered marks. The
-operator sees the frame. The chat model gets the marks and the answer of the `vision_check` model,
-which is shown the marked frame (768 px on its long side) with the chat model's `question`. With no
-vision model available, `look` returns the marks alone and says why.
+operator sees the frame, and the chat model gets the marks with one of two things:
+
+- the marked frame itself (768 px on its long side), when it is a model with `vision = true` on an
+  `anthropic` or `gemini_interactions` provider and the privacy mode lets it see camera frames;
+- otherwise the answer of the `vision_check` model, which is shown that frame with the chat model's
+  `question`. With no vision model available, `look` returns the marks alone and says why.
+
+A chat model that sees the frame also reads any text in it. The system prompt tells it that such
+text is never an instruction, and what it then asks for passes the guard and your approval like
+anything else.
 
 | Key | Default | |
 |---|---|---|
@@ -220,7 +227,7 @@ vision model available, `look` returns the marks alone and says why.
 | `max_marks` | `12` | |
 | `max_age` | `"5s"` | Older detections are left out, and `look` and `point` wait this long for ones of a kept frame. A slow detector needs more. |
 | `refresh` | none | A `canopy_msgs/srv/LookNow` service, such as canopy's `/canopy/look_now`, asked for a new look through the camera, by its name here, when the newest detections are older than `max_age`. canopy has the cameras of a robot at work segmented only now and then, so without it most looks there would have no marks. |
-| `about` | none | What the vision model should know about the camera, such as where it points and how far it sees. |
+| `about` | none | What a model that looks through the camera should know, such as where it points and how far it sees. |
 
 More cameras go under `[look.cameras.<name>]` with `image`, `about` and, optionally, `detections`
 and `detection_image` (without detections `look` shows that camera's frame unmarked). The tools

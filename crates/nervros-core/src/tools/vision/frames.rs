@@ -200,33 +200,40 @@ impl Camera {
         let Some(topic) = &self.config.detections else {
             return unmarked(newest, None);
         };
+        // Ages count from what the camera shows now, which the waits below move on.
+        let shown = || self.newest().unwrap_or_else(|_| Arc::clone(&newest));
+        let mut refused = String::new();
+        if let Some(service) = &self.refresh {
+            // What is there already decides whether to ask. Then the first new detections do: the
+            // look goes on past them, for as long as canopy's map leaves something in doubt.
+            let mut look = std::pin::pin!(self.ask_to_look(robot, service));
+            loop {
+                let there = self.matched(robot, topic, &shown(), Duration::ZERO).await;
+                if let Ok((dets, frame, age)) = there {
+                    return (dets, frame, age, None);
+                }
+                tokio::select! {
+                    looked = &mut look => {
+                        if let Err(why) = looked {
+                            refused = format!("; {service} gave no new look: {why}");
+                        }
+                        break;
+                    }
+                    () = tokio::time::sleep(DETECTION_POLL) => {}
+                }
+            }
+        }
         // Just after start-up the newest masks can be of a frame taken before any was kept, and
         // the detector's next ones match: wait for those while masks may still be that old.
-        let mut deadline = tokio::time::Instant::now() + self.max_age;
-        let mut ask = self.refresh.as_deref();
-        let mut refused = String::new();
+        let deadline = tokio::time::Instant::now() + self.max_age;
         loop {
-            // Ages count from what the camera shows now, which the wait below moves on.
-            let newest = self.newest().unwrap_or_else(|_| Arc::clone(&newest));
-            // With a service to ask, what is there already decides whether to ask it. Without one,
-            // a detector may publish less often than any fixed wait; detections older than
+            let newest = shown();
+            // A detector may publish less often than any fixed wait; detections older than
             // max_age are refused anyway.
-            let wait = if ask.is_some() {
-                Duration::ZERO
-            } else {
-                self.max_age
-            };
-            let missed = match self.matched(robot, topic, &newest, wait).await {
+            let missed = match self.matched(robot, topic, &newest, self.max_age).await {
                 Ok((dets, frame, age)) => return (dets, frame, age, None),
                 Err(missed) => missed,
             };
-            if let Some(service) = ask.take() {
-                if let Err(why) = self.ask_to_look(robot, service).await {
-                    refused = format!("; {service} gave no new look: {why}");
-                }
-                deadline = tokio::time::Instant::now() + self.max_age;
-                continue;
-            }
             if !missed.may_pass || tokio::time::Instant::now() >= deadline {
                 return unmarked(newest, Some(missed.why + refused.as_str()));
             }
@@ -274,7 +281,8 @@ impl Camera {
         Ok((dets, frame, age))
     }
 
-    /// Has canopy look through this camera now; its detector's answer is out once this returns.
+    /// Has canopy look through this camera now, until its map has what it needs of the view; the
+    /// detector's answers to the frames it takes are out before this returns.
     async fn ask_to_look(&self, robot: &dyn RobotPort, service: &str) -> Result<(), String> {
         let request = json!({
             "robot": "",
