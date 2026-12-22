@@ -92,9 +92,9 @@ pub(crate) async fn run(test: &Test, probe: &Probe<'_>) -> Result<Seen, String> 
                 seen(true, format!("{name} is not running"))
             })
         }
-        Test::NodeDuplicated(name) => {
+        Test::NodeDuplicated { name, except } => {
             let graph = probe.graph.ok_or("the graph could not be read")?;
-            Ok(duplicated(&graph.nodes, name))
+            Ok(duplicated(&graph.nodes, name, except))
         }
         Test::TfMissing { target, source } => {
             // Nothing heard yet rules nothing in: just after connecting the buffer is empty.
@@ -171,9 +171,11 @@ fn logs(recording: &Recording, pattern: &str, node: &str, level: u8, at_least: u
     )
 }
 
-fn duplicated(nodes: &[String], name: &str) -> Seen {
+fn duplicated(nodes: &[String], name: &str, except: &[String]) -> Seen {
     let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-    for n in nodes.iter().filter(|n| name == "*" || names_node(n, name)) {
+    let asked = |n: &&String| name == "*" || names_node(n, name);
+    let left_out = |n: &str| except.iter().any(|e| names_node(n, e));
+    for n in nodes.iter().filter(asked).filter(|n| !left_out(n)) {
         *counts.entry(n.as_str()).or_default() += 1;
     }
     match counts.into_iter().find(|(_, c)| *c > 1) {
@@ -265,7 +267,7 @@ fn label(check: &Check, test: &Test) -> String {
         Test::Topic { topic, .. } | Test::PoseGap { topic, .. } => topic.clone(),
         Test::Log { node, .. } if !node.is_empty() => format!("{node}'s log"),
         Test::Log { .. } => "the log".to_owned(),
-        Test::NodeMissing(n) | Test::NodeDuplicated(n) => n.clone(),
+        Test::NodeMissing(name) | Test::NodeDuplicated { name, .. } => name.clone(),
         Test::TfMissing { target, source } => format!("{target} to {source}"),
         Test::Failure(_) => "the failure".to_owned(),
     }
@@ -400,6 +402,18 @@ mod tests {
                 "*: /nav runs 2 times",
             ]
         );
+    }
+
+    #[test]
+    fn a_node_every_process_may_run_is_no_second_stack() {
+        let nodes = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let except = nodes(&["moveit"]);
+        let processes = nodes(&["/moveit", "/arm/moveit", "/arm/moveit", "/moveit", "/nav"]);
+        let seen = duplicated(&processes, "*", &except);
+        assert!(!seen.held, "{seen:?}");
+        let stacks = nodes(&["/moveit", "/moveit", "/nav", "/nav"]);
+        let seen = duplicated(&stacks, "*", &except);
+        assert_eq!((seen.held, seen.saw.as_str()), (true, "/nav runs 2 times"));
     }
 
     #[tokio::test]

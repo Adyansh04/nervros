@@ -76,7 +76,7 @@ impl Spawner {
         if let Some(topic) = topic {
             let (rec, robot) = (self.rec.clone(), Arc::clone(&self.robot));
             self.tasks
-                .spawn(sample(rec, robot, topic, period, layer, draw));
+                .spawn(sample(rec, robot, topic, period, (layer, None), draw));
         }
     }
 
@@ -123,17 +123,19 @@ impl Spawner {
                 if i == 0 { lens.clone() } else { None },
             ));
             // A layer only where there is a topic to draw, or its toggle does nothing.
-            if config.detections.is_some() {
+            if let Some(topic) = config.detections {
                 let boxes = self.layer("Detections", &format!("{path}/detections"), true);
-                self.watch(
-                    config.detections,
+                self.tasks.spawn(sample(
+                    self.rec.clone(),
+                    Arc::clone(&self.robot),
+                    topic,
                     CAMERA_PERIOD,
-                    boxes,
+                    (boxes, Some(profile.ros.map_frame.clone())),
                     Box::new(|rec, path, msg| {
                         draw_detections(rec, path, msg);
                         true
                     }),
-                );
+                ));
             }
             views.push((name, path));
         }

@@ -110,7 +110,7 @@ impl WhenTool {
                 camera.map_or_else(String::new, |c| format!(" from the {c} camera"))
             ));
         }
-        let frames = self.around_events(what, now_s - hours * 3600.0, all).await;
+        let frames = self.around_events(what, all).await;
         let picked = sample(&frames, MOST_FRAMES);
         let Some((mut chosen, mut model)) = self.ask(what, &picked, now_s).await? else {
             let mut out = ToolOutcome::ok(json!({"found": false, "frames": picked.len()}));
@@ -142,26 +142,25 @@ impl WhenTool {
         self.found(&chosen, &model, confirmed, now_s).await
     }
 
-    /// The frames around the moments the world model saw what `what` names change, when it saw
-    /// any since `since_s`; otherwise `all`.
-    async fn around_events(&self, what: &str, since_s: f64, all: Vec<Keyframe>) -> Vec<Keyframe> {
-        let Some(missions) = &self.missions else {
+    /// Those of `all` around the moments the world model saw what `what` names change, when it saw
+    /// any; otherwise `all`. Both carry the robot's stamps, whatever clock those are on.
+    async fn around_events(&self, what: &str, all: Vec<Keyframe>) -> Vec<Keyframe> {
+        let (Some(missions), Some(first)) = (&self.missions, all.iter().map(|k| k.stamp_ms).min())
+        else {
             return all;
         };
+        #[expect(clippy::cast_precision_loss, reason = "milliseconds since 1970")]
+        let since_s = first.saturating_sub(AROUND_MS) as f64 / 1000.0;
         let events: Vec<u64> = missions
             .object_events(what, since_s)
             .await
             .iter()
-            .filter_map(|e| {
-                let sec = e["stamp"]["sec"].as_f64()?;
-                Some(millis(
-                    sec + e["stamp"]["nanosec"].as_f64().unwrap_or(0.0) * 1e-9,
-                ))
-            })
+            .filter(|e| e["stamp"].is_object())
+            .map(|e| millis(crate::stamp_s(&e["stamp"])))
             .collect();
         let near: Vec<Keyframe> = all
             .iter()
-            .filter(|k| events.iter().any(|e| k.at_ms.abs_diff(*e) <= AROUND_MS))
+            .filter(|k| events.iter().any(|e| k.stamp_ms.abs_diff(*e) <= AROUND_MS))
             .cloned()
             .collect();
         if near.is_empty() { all } else { near }
@@ -358,6 +357,7 @@ mod tests {
             .map(|ms| Keyframe {
                 camera: "head".to_owned(),
                 at_ms: *ms,
+                stamp_ms: *ms,
                 path: format!("/k/{ms}.jpg").into(),
             })
             .collect()
@@ -406,6 +406,7 @@ mod tests {
                 Keyframe {
                     camera: "head".to_owned(),
                     at_ms: u64::try_from(i).unwrap(),
+                    stamp_ms: 0,
                     path,
                 }
             })

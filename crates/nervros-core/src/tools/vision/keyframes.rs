@@ -26,8 +26,10 @@ const PRUNE_EVERY: u32 = 30;
 pub struct Keyframe {
     /// The camera's name.
     pub camera: String,
-    /// The frame's stamp, milliseconds since 1970.
+    /// When it was kept, milliseconds since 1970.
     pub at_ms: u64,
+    /// The frame's own stamp, milliseconds on the robot's clock, as the world model's are.
+    pub stamp_ms: u64,
     /// The JPEG.
     pub path: PathBuf,
 }
@@ -101,9 +103,10 @@ async fn keep(config: KeyframesConfig, cameras: Arc<Cameras>, dir: PathBuf) {
                 if before.is_some_and(|b| same_view(&b, &thumb)) {
                     return Ok(None);
                 }
-                // Named by the wall clock, as prune and `when` read it: a camera's stamps may be
-                // sim time or a replay's.
-                save(&folder, &rgb, crate::now_s(), edge).map_err(|e| e.to_string())?;
+                // Its age is the wall clock's: a camera's stamps may be a simulator's or a
+                // recording's.
+                let times = (crate::now_s(), frame.stamp_s);
+                save(&folder, &rgb, times, edge).map_err(|e| e.to_string())?;
                 Ok::<_, String>(Some((frame.stamp_s, thumb)))
             })
             .await
@@ -163,14 +166,19 @@ fn difference(a: &GrayImage, b: &GrayImage) -> f64 {
     mean
 }
 
-/// Writes `rgb` as `<folder>/<ms>.jpg`, `ms` the wall-clock time `saved_s`, its longest side cut
-/// to `edge` px: whole when it shows up, by a rename, but not synced to disk, as a frame lost to
-/// a crash costs nothing.
-fn save(folder: &Path, rgb: &image::RgbImage, saved_s: f64, edge: u32) -> std::io::Result<()> {
+/// Writes `rgb` as `<folder>/<kept>_<stamp>.jpg`, the wall clock's time and the frame's own stamp
+/// in ms, its longest side cut to `edge` px: whole when it shows up, by a rename, but not synced
+/// to disk, as a frame lost to a crash costs nothing.
+fn save(
+    folder: &Path,
+    rgb: &image::RgbImage,
+    (kept_s, stamp_s): (f64, f64),
+    edge: u32,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(folder)?;
     let small = nervros_ros::image::capped(rgb, edge);
     let jpeg = crate::vision::jpeg(&small).map_err(std::io::Error::other)?;
-    let name = millis(saved_s);
+    let name = format!("{}_{}", millis(kept_s), millis(stamp_s));
     let partial = folder.join(format!("{name}.part"));
     let written = std::fs::write(&partial, &jpeg)
         .and_then(|()| std::fs::rename(&partial, folder.join(format!("{name}.jpg"))));
@@ -239,7 +247,8 @@ fn partials_of(dir: &Path, camera: &str) -> Vec<Keyframe> {
     files_of(dir, camera, "part")
 }
 
-/// A camera's `<ms>.<extension>` files, in no order.
+/// A camera's `<kept>_<stamp>.<extension>` files, in no order; one named by a single time has it
+/// for both.
 fn files_of(dir: &Path, camera: &str, extension: &str) -> Vec<Keyframe> {
     std::fs::read_dir(dir.join(camera))
         .map(|entries| {
@@ -247,10 +256,13 @@ fn files_of(dir: &Path, camera: &str, extension: &str) -> Vec<Keyframe> {
                 .filter_map(Result::ok)
                 .filter_map(|e| {
                     let path = e.path();
-                    let at_ms = path.file_stem()?.to_str()?.parse().ok()?;
+                    let name = path.file_stem()?.to_str()?;
+                    let (kept, stamp) = name.split_once('_').unwrap_or((name, name));
+                    let (at_ms, stamp_ms) = (kept.parse().ok()?, stamp.parse().ok()?);
                     (path.extension()? == extension).then(|| Keyframe {
                         camera: camera.to_owned(),
                         at_ms,
+                        stamp_ms,
                         path,
                     })
                 })
@@ -328,11 +340,8 @@ mod tests {
         fake.set_frame("/camera", frame(12.0, 200));
         assert!(count(2).await, "a changed view is");
         let later = keyframes.between(Some("main"), before_ms, u64::MAX);
-        assert_eq!(
-            later.len(),
-            1,
-            "named by when it was kept, not by its stamp"
-        );
+        assert_eq!(later.len(), 1, "found by when it was kept");
+        assert_eq!(later[0].stamp_ms, 12_000, "with the stamp the camera gave");
         assert!(keyframes.between(Some("other"), 0, u64::MAX).is_empty());
     }
 
@@ -341,9 +350,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("main");
         std::fs::create_dir_all(&folder).unwrap();
-        for ms in [1_000, 3_600_000, 7_000_000, 7_100_000] {
-            std::fs::write(folder.join(format!("{ms}.jpg")), vec![0u8; 600_000]).unwrap();
+        for name in ["1000_9", "3600000_9", "7000000", "7100000_9"] {
+            std::fs::write(folder.join(format!("{name}.jpg")), vec![0u8; 600_000]).unwrap();
         }
+        let old = frames_of(dir.path(), "main")
+            .into_iter()
+            .find(|k| k.at_ms == 7_000_000);
+        assert_eq!(old.map(|k| k.stamp_ms), Some(7_000_000), "one time is both");
         prune(dir.path(), 7_200_000, 1.0, 1);
         let left: Vec<u64> = frames_of(dir.path(), "main")
             .into_iter()

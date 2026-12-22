@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::Nav2Config;
 use super::check::costmap_service;
-use crate::integrations::{locate, stamped};
+use crate::integrations::{Spot, locate, stamped, stand_at};
 use crate::places::Places;
 use crate::profile::Profile;
 use crate::tools::{Assessment, Resource, Risk, Tool, ToolOutcome, ToolSpec};
@@ -63,7 +63,7 @@ impl NavAdmin {
                 "properties": {
                     "action": {"type": "string", "enum": ["clear_costmaps", "set_pose", "relocalize", "navigation", "save_map", "load_map", "load_route_graph"]},
                     "costmap": {"type": "string", "enum": ["global", "local", "both"]},
-                    "around_m": {"type": "number", "description": "For clear_costmaps: only within this distance of the robot"},
+                    "around_m": {"type": "number", "description": "For clear_costmaps: only within this distance of the robot, or of what is named"},
                     "place": {"type": "string"},
                     "room": {"type": "string"},
                     "object": {"type": "string"},
@@ -111,32 +111,40 @@ impl NavAdmin {
             .collect()
     }
 
-    async fn clear(&self, args: &Value) -> ToolOutcome {
-        let around = args["around_m"]
+    /// How far a clearing reaches and round what, the robot when `args` name nothing; none for the
+    /// whole costmap.
+    async fn around(&self, args: &Value) -> Result<Option<(f64, Option<Spot>)>, String> {
+        let reach = args["around_m"]
             .as_f64()
             .filter(|d| d.is_finite() && *d > 0.0);
         let names_a_spot = ["place", "room", "object", "x"]
             .iter()
             .any(|k| !args[k].is_null());
-        let spot = match around.filter(|_| names_a_spot) {
-            Some(_) => {
-                let ctx = (&self.profile, &*self.places, self.robot.as_ref());
-                match locate(args, ctx, None, 0.5).await {
-                    Ok(s) => Some(stamped(&self.profile.ros.map_frame, s.x, s.y, 0.0)),
-                    Err(why) => return ToolOutcome::failed(why),
-                }
-            }
-            None => None,
+        if !names_a_spot {
+            return Ok(reach.map(|d| (d, None)));
+        }
+        let d = reach.ok_or("say how far around it to clear, as `around_m` in metres")?;
+        let known = (&self.profile, &*self.places, self.robot.as_ref());
+        Ok(Some((d, Some(locate(args, known).await?))))
+    }
+
+    async fn clear(&self, args: &Value) -> ToolOutcome {
+        let around = match self.around(args).await {
+            Ok(around) => around,
+            Err(why) => return ToolOutcome::failed(why),
         };
         let mut cleared = Vec::new();
         for costmap in self.costmaps(args) {
-            let (service, ty, request) = match around {
-                Some(d) if spot.is_some() => (
+            let (service, ty, request) = match &around {
+                Some((d, Some(spot))) => (
                     costmap_service(costmap, "clear_around_pose"),
                     "nav2_msgs/srv/ClearCostmapAroundPose",
-                    json!({"pose": spot, "reset_distance": d}),
+                    json!({
+                        "pose": stamped(&self.profile.ros.map_frame, spot.x, spot.y, 0.0),
+                        "reset_distance": d,
+                    }),
                 ),
-                Some(d) => (
+                Some((d, None)) => (
                     costmap_service(costmap, "clear_around"),
                     "nav2_msgs/srv/ClearCostmapAroundRobot",
                     json!({"reset_distance": d}),
@@ -156,18 +164,12 @@ impl NavAdmin {
         if cleared.is_empty() {
             return ToolOutcome::failed("the profile names no such costmap");
         }
-        ToolOutcome::ok(json!({"cleared": cleared, "around_m": around}))
+        ToolOutcome::ok(json!({"cleared": cleared, "around_m": around.map(|(d, _)| d)}))
     }
 
     async fn set_pose(&self, args: &Value) -> ToolOutcome {
-        let spot = match locate(
-            args,
-            (&self.profile, &self.places, self.robot.as_ref()),
-            None,
-            0.5,
-        )
-        .await
-        {
+        let known = (&self.profile, &*self.places, self.robot.as_ref());
+        let spot = match stand_at(args, known, None).await {
             Ok(s) => s,
             Err(why) => return ToolOutcome::failed(why),
         };
@@ -233,7 +235,7 @@ impl NavAdmin {
             .await
         {
             Ok(_) => ToolOutcome {
-                message: "localization is searching the whole map: walk or turn the robot a \
+                message: "localization is searching the whole map: move or turn the robot a \
                           little so it settles"
                     .to_owned(),
                 ..ToolOutcome::ok(json!({"relocalizing": true}))
@@ -447,9 +449,14 @@ impl Tool for NavAdmin {
                     .iter()
                     .map(|c| c.rsplit('/').next().unwrap_or(c).replace('_', " "))
                     .collect();
-                let around = args["around_m"]
-                    .as_f64()
-                    .map_or(String::new(), |d| format!(" within {d:.1} m of the robot"));
+                let around = match self.around(args).await {
+                    Ok(None) => String::new(),
+                    Ok(Some((d, spot))) => {
+                        let of = spot.map_or("the robot".to_owned(), |s| s.what);
+                        format!(" within {d:.1} m of {of}")
+                    }
+                    Err(why) => return Some(Err(ToolOutcome::failed(why))),
+                };
                 (
                     Risk::WorldEdit,
                     // A walking mission holds the base: its navigation plans with these costmaps.
@@ -464,7 +471,7 @@ impl Tool for NavAdmin {
             "set_pose" => (
                 Risk::WorldEdit,
                 base,
-                "tells localization where the robot stands: a wrong pose sends every walk astray"
+                "tells localization where the robot stands: a wrong pose sends it astray"
                     .to_owned(),
             ),
             "relocalize" => (
@@ -583,6 +590,42 @@ mod tests {
             near.message
         );
         assert_eq!(robot.calls()[1].1, json!({"reset_distance": 1.5}));
+    }
+
+    #[tokio::test]
+    async fn a_clearing_is_approved_for_what_it_goes_round() {
+        let around_dock = "/local_costmap/clear_around_pose_local_costmap";
+        let tool = admin(FakeRobot::new().with_service(around_dock, |req| {
+            assert_eq!(req["pose"]["pose"]["position"]["x"], 1.0);
+            Ok(json!({}))
+        }));
+        let clear = |more: Value| {
+            let mut args = json!({"action": "clear_costmaps", "costmap": "local"});
+            let more = more.as_object().cloned().unwrap();
+            args.as_object_mut().unwrap().extend(more);
+            args
+        };
+        let dock = clear(json!({"around_m": 1.5, "place": "dock"}));
+        let why = tool.assess(&dock).await.unwrap().unwrap().reason;
+        assert!(why.contains("local costmap within 1.5 m of dock"), "{why}");
+        let out = tool.call(dock).await;
+        assert_eq!(
+            out.data["cleared"],
+            json!(["local_costmap"]),
+            "{}",
+            out.message
+        );
+        let robot = clear(json!({"around_m": 2.0}));
+        let why = tool.assess(&robot).await.unwrap().unwrap().reason;
+        assert!(why.contains("within 2.0 m of the robot"), "{why}");
+        // The operator is asked for nothing that cannot be done, or that was not meant.
+        for wrong in [
+            json!({"around_m": 1.0, "place": "attic"}),
+            json!({"place": "dock"}),
+        ] {
+            let asked = tool.assess(&clear(wrong.clone())).await.unwrap();
+            assert!(asked.is_err(), "{wrong}");
+        }
     }
 
     #[tokio::test]

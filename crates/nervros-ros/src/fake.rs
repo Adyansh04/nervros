@@ -103,6 +103,8 @@ pub struct FakeRobot {
     /// Header stamps set anew at each read, on the cameras' grid: see
     /// [`FakeRobot::with_live_stamps`].
     live_stamps: Option<Duration>,
+    /// How far its clock is behind the wall's, seconds.
+    clock_behind_s: f64,
 }
 
 /// `now` on a grid of `period`: cameras of one period stamp their frames alike, and a message
@@ -243,10 +245,18 @@ impl FakeRobot {
 
     /// Header stamps of the topics' messages set at each read to the newest time on the grid of
     /// `period`, the one cameras of that period stamp their frames on: a scripted message reads
-    /// as one a live publisher keeps sending, and detections as of the frame on screen.
+    /// as one a live publisher keeps sending, fresh until it goes quiet, and detections as of the
+    /// frame on screen.
     #[must_use]
     pub fn with_live_stamps(mut self, period: Duration) -> Self {
         self.live_stamps = Some(period);
+        self
+    }
+
+    /// Sets its clock `seconds` behind the wall's, as under simulated time.
+    #[must_use]
+    pub fn with_clock_behind(mut self, seconds: f64) -> Self {
+        self.clock_behind_s = seconds;
         self
     }
 
@@ -433,19 +443,18 @@ impl RobotPort for FakeRobot {
         if let Some(period) = self.live_stamps
             && msg["header"]["stamp"].is_object()
         {
-            let at = on_grid(crate::now_s(), period);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "seconds since 1970 and their fraction, both far in range"
-            )]
-            let (sec, nanosec) = (
-                at.floor() as i64,
-                ((at - at.floor()) * 1e9).round().min(999_999_999.0) as u32,
-            );
-            msg["header"]["stamp"] = serde_json::json!({"sec": sec, "nanosec": nanosec});
+            msg["header"]["stamp"] = crate::stamp(on_grid(self.ros_now_s(), period));
         }
         Ok(msg)
+    }
+
+    async fn latest_shared(
+        &self,
+        topic: &str,
+        ty: &str,
+        wait: Duration,
+    ) -> Result<Arc<Value>, RosError> {
+        self.latest(topic, ty, wait).await.map(Arc::new)
     }
 
     async fn latest_fresh(
@@ -456,13 +465,26 @@ impl RobotPort for FakeRobot {
         max_age: Duration,
     ) -> Result<Value, RosError> {
         // Answered at once, as `latest` is: what a script set is all there is to wait for.
-        let stale = lock(&self.arrived)
-            .get(topic)
-            .is_some_and(|at| at.elapsed() > max_age);
+        let stale = self.live_stamps.is_none()
+            && lock(&self.arrived)
+                .get(topic)
+                .is_some_and(|at| at.elapsed() > max_age);
         if stale || lock(&self.quiet).contains(topic) {
             return Err(RosError::NoData(topic.to_owned()));
         }
         self.latest(topic, ty, wait).await
+    }
+
+    async fn latest_fresh_shared(
+        &self,
+        topic: &str,
+        ty: &str,
+        wait: Duration,
+        max_age: Duration,
+    ) -> Result<Arc<Value>, RosError> {
+        self.latest_fresh(topic, ty, wait, max_age)
+            .await
+            .map(Arc::new)
     }
 
     fn frames(&self, topic: &str) -> Result<watch::Receiver<Option<Arc<Frame>>>, RosError> {
@@ -477,6 +499,10 @@ impl RobotPort for FakeRobot {
 
     fn transform(&self, target: &str, source: &str) -> Result<Transform, RosError> {
         lock(&self.tf).lookup(target, source)
+    }
+
+    fn ros_now_s(&self) -> f64 {
+        crate::now_s() - self.clock_behind_s
     }
 
     async fn graph(&self) -> Result<Graph, RosError> {
@@ -627,6 +653,27 @@ impl RobotPort for FakeRobot {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_live_robots_message_stays_fresh_until_it_goes_quiet() {
+        let once = FakeRobot::new().with_topic("/state", json!({}));
+        let live = FakeRobot::new()
+            .with_live_stamps(Duration::from_millis(100))
+            .with_topic("/state", json!({}));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let (wait, max_age) = (Duration::ZERO, Duration::from_millis(1));
+        for (robot, fresh) in [(once, false), (live, true)] {
+            let read = robot.latest_fresh("/state", "", wait, max_age).await;
+            assert_eq!(read.is_ok(), fresh);
+            robot.go_quiet("/state");
+            assert!(
+                robot
+                    .latest_fresh("/state", "", wait, max_age)
+                    .await
+                    .is_err()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn a_kept_publisher_sends_each_message_once_and_ends_with_its_handle() {

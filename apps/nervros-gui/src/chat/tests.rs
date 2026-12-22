@@ -265,7 +265,7 @@ fn doubtful_plan() -> Chat {
             ),
             concern(
                 "s2",
-                "the operator asked for 0.5 m, but the walks add up to 1 m",
+                "the operator asked for 0.5 m, but the moves add up to 1 m",
                 Some(("distance_m", "0.5")),
             ),
             concern("", "the walk may end close to the table", None),
@@ -856,7 +856,7 @@ fn snapshot_plan_with_records_and_a_preview_warning() {
     chat.apply(&Event::MissionPreview {
         hash: "7c01d2aa9e3b".to_owned(),
         steps: vec![
-            preview("s1", "walks there along Nav2's path"),
+            preview("s1", "goes there along Nav2's path"),
             preview("s2", "closes in on what it sees; ends within reach of it"),
             preview("s3", "no path: the goal is inside an obstacle"),
         ],

@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::hands::{self, Hands};
 use super::plan::{PlannedStep, predicate as predicate_of};
 use crate::builtins::holds;
 use crate::profile::PlaceConfig;
@@ -37,6 +38,8 @@ pub struct Verdict {
 /// What the checks read, gathered once after the mission.
 #[derive(Debug, Clone, Default)]
 pub struct Observed {
+    /// When it was gathered, seconds on the robot's clock: the one the world model stamps with.
+    pub now_s: f64,
     /// The robot on the map, `(x, y)`.
     pub pose: Option<(f64, f64)>,
     /// The profile's places.
@@ -47,6 +50,8 @@ pub struct Observed {
     pub objects: Value,
     /// The executor's `RobotState`, or null.
     pub state: Value,
+    /// The robot's hands, for what the state says each holds.
+    pub hands: Hands,
     /// The named pose each arm is at, from the robot's arm stack; empty when it has none.
     pub arms: std::collections::BTreeMap<String, String>,
 }
@@ -86,10 +91,10 @@ fn xy(v: &Value) -> (f64, f64) {
     )
 }
 
-/// Whether [`check`] can judge `predicate`: `at` of one thing, or `holding`, `inside` or `on` of
-/// two.
+/// Whether [`check`] can judge `predicate` for a robot with `hands`: `at` of one thing, or
+/// `holding`, `inside` or `on` of two.
 #[must_use]
-pub fn checkable(predicate: &str) -> bool {
+pub fn checkable(predicate: &str, hands: &Hands) -> bool {
     let Some((name, args)) = predicate_of(predicate) else {
         return false;
     };
@@ -98,17 +103,16 @@ pub fn checkable(predicate: &str) -> bool {
         "holding" | "inside" | "on" | "arm_at" => 2,
         _ => return false,
     };
-    // `holding` is judged by the executor's hands, which are left and right.
     args.len() == arity
         && args.iter().all(|a| !a.is_empty())
-        && (name != "holding" || matches!(args[0], "left" | "right"))
+        && (name != "holding" || hands.names().any(|hand| hand == args[0]))
 }
 
 /// Checks each predicate. The world model gives an object it saw moved another id, a new one or
 /// that of an old entry where it now stands, so an `inside` or `on` whose object is not there also
 /// holds when an object of its label is, seen there after the object itself was last seen: once
-/// the object is gone from where it was, or when the one there was seen at `since_s` or later, as
-/// after the mission or the goal that put it there.
+/// the object is gone from where it was, or when the one there was seen at `since_s` or later on
+/// the robot's clock, as after the mission or the goal that put it there.
 #[must_use]
 pub fn check(goal: &[String], seen: &Observed, since_s: f64) -> Vec<Verdict> {
     goal.iter().map(|p| verdict(p, seen, since_s)).collect()
@@ -123,25 +127,18 @@ fn verdict(predicate: &str, seen: &Observed, since_s: f64) -> Verdict {
     match predicate_of(predicate) {
         Some(("at", args)) if args.len() == 1 => at(args[0], seen, out),
         Some(("holding", args)) if args.len() == 2 => {
-            if seen.state[format!("holding_{}", args[0])]
-                .as_str()
-                .is_none()
-            {
+            let Some(held) = seen.hands.held(&seen.state, args[0]) else {
                 return out(None, "the executor's state is not available".to_owned());
-            }
-            // As the report reads a hand: one the executor cannot account for is no empty hand.
-            let held = crate::mission::held_by(&seen.state, args[0]);
-            if held == crate::mission::UNKNOWN_HELD {
-                return out(
-                    None,
-                    format!("what the {} hand holds is not known", args[0]),
-                );
+            };
+            let hand = hands::in_words(args[0]);
+            // A hand the executor cannot account for is no empty hand.
+            if held == hands::UNKNOWN_HELD {
+                return out(None, format!("what the {hand} holds is not known"));
             }
             out(
                 Some(held == args[1]),
                 format!(
-                    "the {} hand holds {}",
-                    args[0],
+                    "the {hand} holds {}",
                     if held.is_empty() {
                         "nothing"
                     } else {
@@ -321,7 +318,7 @@ pub fn renamed(predicate: &str, names: &[(&str, String)]) -> String {
 /// Only the one live object whose label holds every word of the name: with two mugs in view,
 /// `mug_4` is not whichever was seen last, and a red mug is not `red_block`.
 #[must_use]
-pub fn likeliest(seen: &Observed, id: &str, now_s: f64) -> Option<(String, String)> {
+pub fn likeliest(seen: &Observed, id: &str) -> Option<(String, String)> {
     let words: Vec<String> = words_of(id)
         .split_whitespace()
         .filter(|w| w.len() > 2)
@@ -339,7 +336,7 @@ pub fn likeliest(seen: &Observed, id: &str, now_s: f64) -> Option<(String, Strin
     if matching.next().is_some() {
         return None;
     }
-    let described = describe_seen(best, seen, now_s);
+    let described = describe_seen(best, seen);
     let (what, when) = described
         .split_once(": last seen")
         .unwrap_or((&described, ""));
@@ -387,8 +384,8 @@ fn at(target: &str, seen: &Observed, out: impl Fn(Option<bool>, String) -> Verdi
 /// mug O244: last seen 3 min ago in the office, on wooden tray O31". The model reads it before
 /// it replans: a pick that found nothing is often a pick of something already moved.
 #[must_use]
-pub fn last_seen(step: &PlannedStep, seen: &Observed, now_s: f64) -> Option<String> {
-    Some(describe_seen(step_object(step, seen)?, seen, now_s))
+pub fn last_seen(step: &PlannedStep, seen: &Observed) -> Option<String> {
+    Some(describe_seen(step_object(step, seen)?, seen))
 }
 
 /// The world model's object a step is about, by its id, name or phrase arguments.
@@ -403,7 +400,8 @@ pub fn step_object<'a>(step: &PlannedStep, seen: &'a Observed) -> Option<&'a Val
 }
 
 /// canopy's object history (`ObjectEvent`s, oldest first) as a line per object: "O12 mug:
-/// appeared 2 h ago in R2; went missing 1 h ago; removed 58 min ago".
+/// appeared 2 h ago in R2; went missing 1 h ago; removed 58 min ago". `now_s` is on the robot's
+/// clock, as the events' stamps are.
 #[must_use]
 pub fn story(events: &[Value], now_s: f64) -> Vec<String> {
     let mut lines: Vec<(String, String)> = Vec::new();
@@ -484,7 +482,7 @@ pub fn find_object<'a>(
 /// Where and when the world model last saw `found`: "small white mug O244: last seen 3 min ago
 /// in the office, on wooden tray O31".
 #[must_use]
-pub fn describe_seen(found: &Value, seen: &Observed, now_s: f64) -> String {
+pub fn describe_seen(found: &Value, seen: &Observed) -> String {
     let label = [text(found, "name"), text(found, "label")]
         .into_iter()
         .find(|n| !n.is_empty())
@@ -495,7 +493,7 @@ pub fn describe_seen(found: &Value, seen: &Observed, now_s: f64) -> String {
         text(found, "id"),
         if held { "in a robot's hand, " } else { "" }
     );
-    let age = now_s - seen_at(found);
+    let age = seen.now_s - seen_at(found);
     if seen_at(found) > 0.0 && (0.0..86_400.0).contains(&age) {
         let _ = write!(line, " {} ago", how_long(age));
     }
@@ -650,6 +648,7 @@ mod tests {
 
     fn seen() -> Observed {
         Observed {
+            now_s: 1000.0,
             pose: Some((1.0, 1.0)),
             places: vec![PlaceConfig {
                 near: Vec::new(),
@@ -668,6 +667,7 @@ mod tests {
                 {"id": "O17", "support_id": "", "pose": {"position": {"x": 3.15, "y": 3.02}}, "size": {"x": 0.1, "y": 0.1}},
                 {"id": "O31", "support_id": "", "pose": {"position": {"x": 3.0, "y": 3.0}}, "size": {"x": 0.4, "y": 0.3}}]}),
             state: json!({"holding_left": "", "holding_right": "O17"}),
+            hands: Hands::default(),
             arms: [("right_arm".to_owned(), "ready".to_owned())].into(),
         }
     }
@@ -713,7 +713,7 @@ mod tests {
         .to_vec();
         let oks: Vec<Option<bool>> = check(&goal, &seen(), 0.0).iter().map(|v| v.ok).collect();
         assert_eq!(oks, [Some(true), Some(true), Some(false), Some(false)]);
-        assert!(checkable("arm_at(right_arm, ready)"));
+        assert!(checkable("arm_at(right_arm, ready)", &Hands::default()));
         let unknown = Observed {
             arms: std::collections::BTreeMap::new(),
             ..seen()
@@ -750,6 +750,18 @@ mod tests {
                 None
             ]
         );
+    }
+
+    #[test]
+    fn a_hand_is_checked_by_the_name_the_robot_gives_it() {
+        let hands: Hands = serde_json::from_value(json!({"gripper": "right"})).unwrap();
+        assert!(checkable("holding(gripper, O17)", &hands));
+        assert!(!checkable("holding(right, O17)", &hands));
+        let seen = Observed { hands, ..seen() };
+        let goal = ["holding(gripper, O17)", "holding(gripper, O31)"].map(str::to_owned);
+        let verdicts = check(&goal, &seen, 0.0);
+        assert_eq!((verdicts[0].ok, verdicts[1].ok), (Some(true), Some(false)));
+        assert_eq!(verdicts[1].detail, "the gripper holds O17");
     }
 
     #[test]
@@ -874,23 +886,19 @@ mod tests {
             {"id": "O6", "label": "cupboard", "state": 0},
             {"id": "O9", "label": "dining table"}]});
         assert_eq!(
-            likeliest(&seen, "mug_4", 1000.0),
+            likeliest(&seen, "mug_4"),
             Some((
                 "O818".to_owned(),
                 "O818 (mug, last seen 2 min ago)".to_owned()
             )),
             "not O46, seen later but looked for there since and not found"
         );
-        assert_eq!(likeliest(&seen, "kettle_2", 1000.0), None);
-        assert_eq!(
-            likeliest(&seen, "red_block", 1000.0),
-            None,
-            "one word is not all"
-        );
-        assert_eq!(likeliest(&seen, "cup_2", 1000.0), None, "whole words only");
+        assert_eq!(likeliest(&seen, "kettle_2"), None);
+        assert_eq!(likeliest(&seen, "red_block"), None, "one word is not all");
+        assert_eq!(likeliest(&seen, "cup_2"), None, "whole words only");
         seen.objects["objects"][0]["state"] = json!(0);
         assert_eq!(
-            likeliest(&seen, "mug_4", 1000.0),
+            likeliest(&seen, "mug_4"),
             None,
             "two live mugs: which is not guessed"
         );
@@ -926,11 +934,11 @@ mod tests {
             ..PlannedStep::default()
         };
         assert_eq!(
-            last_seen(&step, &seen, 1000.0).as_deref(),
+            last_seen(&step, &seen).as_deref(),
             Some("small white mug O244: last seen 2 min ago in the office, on wooden tray O31")
         );
         seen.rooms = json!({"rooms": [{"id": "R3", "name": "room A", "type": "living_room"}]});
-        let typed = last_seen(&step, &seen, 1000.0).unwrap_or_default();
+        let typed = last_seen(&step, &seen).unwrap_or_default();
         assert!(typed.contains(" in the living room (R3),"), "{typed}");
 
         let by_id = PlannedStep {
@@ -941,7 +949,7 @@ mod tests {
             ..step.clone()
         };
         assert!(
-            last_seen(&by_id, &seen, 1000.0)
+            last_seen(&by_id, &seen)
                 .unwrap()
                 .starts_with("wooden tray O31")
         );
@@ -953,15 +961,15 @@ mod tests {
             }],
             ..step.clone()
         };
-        assert_eq!(last_seen(&unknown, &seen, 1000.0), None);
+        assert_eq!(last_seen(&unknown, &seen), None);
 
         // A phrase no label holds leaves the id's kind: naming one of two mugs would be a guess.
         let mut red = step;
         red.args[1].value = "red mug".to_owned();
-        assert_eq!(last_seen(&red, &seen, 1000.0), None);
+        assert_eq!(last_seen(&red, &seen), None);
         seen.objects["objects"].as_array_mut().unwrap().truncate(2);
         assert!(
-            last_seen(&red, &seen, 1000.0)
+            last_seen(&red, &seen)
                 .unwrap()
                 .starts_with("small white mug O244")
         );

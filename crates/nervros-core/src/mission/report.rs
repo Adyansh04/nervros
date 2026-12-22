@@ -9,7 +9,8 @@ use super::check::Observed;
 use super::execution::Ended;
 use super::plan::Compiled;
 use super::plan::PlannedStep;
-use super::{Missions, Outcome, SERVICE_TIMEOUT, check, held_by};
+use super::{Missions, Outcome, SERVICE_TIMEOUT, check, hands};
+use crate::profile::WorldConfig;
 
 /// What was found out about a mission once it ended, for its report.
 #[derive(Clone, Copy)]
@@ -26,8 +27,8 @@ pub(super) struct Evidence<'a> {
     pub(super) passed_over: &'a [String],
     /// Objects the plan did not name that moved or went missing.
     pub(super) changes: &'a [String],
-    /// When the mission started, seconds since 1970.
-    pub(super) started_s: f64,
+    /// When the mission began, seconds on the robot's clock.
+    pub(super) began_s: f64,
 }
 
 /// The history's newest events a world diff reads: room for the moves among what was only seen.
@@ -38,8 +39,8 @@ const MOST_CHANGES: usize = 5;
 
 /// The goal checks as one line, each unmet one with the step that should have met it; none when
 /// the plan names no end state.
-fn goal_checks(compiled: &Compiled, seen: &Observed, started_s: f64) -> Option<String> {
-    let verdicts = check::check(&compiled.goal, seen, started_s);
+fn goal_checks(compiled: &Compiled, seen: &Observed, began_s: f64) -> Option<String> {
+    let verdicts = check::check(&compiled.goal, seen, began_s);
     if verdicts.is_empty() {
         return None;
     }
@@ -70,14 +71,13 @@ fn hands_now(seen: &Observed) -> Option<String> {
     if seen.state.is_null() {
         return None;
     }
-    let hands: Vec<String> = ["left", "right"]
-        .iter()
-        .filter_map(|h| {
-            let held = held_by(&seen.state, h);
-            (!held.is_empty()).then(|| format!("the {h} hand holds {held}"))
-        })
+    let full: Vec<String> = seen
+        .hands
+        .all(&seen.state)
+        .filter(|(_, held)| !held.is_empty())
+        .map(|(hand, held)| format!("the {} holds {held}", hands::in_words(hand)))
         .collect();
-    (!hands.is_empty()).then(|| hands.join(" and "))
+    (!full.is_empty()).then(|| full.join(" and "))
 }
 
 /// The last step that should have left `predicate` holding.
@@ -134,7 +134,7 @@ impl Missions {
             let _ = write!(report, " It was stopped{at}{why}.");
             next = "Do not run it again unless the operator asks. Tell them where things stand.";
         } else if ended.outcome == Outcome::Success {
-            if let Some(checks) = goal_checks(compiled, evidence.seen, evidence.started_s) {
+            if let Some(checks) = goal_checks(compiled, evidence.seen, evidence.began_s) {
                 let _ = write!(report, " Goal checks: {checks}.");
             }
             if !evidence.camera.is_empty() {
@@ -157,9 +157,7 @@ impl Missions {
             } else {
                 let _ = write!(report, " Failed at {step}{what}: {reason}.");
             }
-            if let Some(line) =
-                failed.and_then(|s| check::last_seen(s, evidence.seen, self.robot().ros_now_s()))
-            {
+            if let Some(line) = failed.and_then(|s| check::last_seen(s, evidence.seen)) {
                 let _ = write!(report, " The world model: {line}.");
             }
             if !evidence.story.is_empty() {
@@ -206,11 +204,13 @@ impl Missions {
     /// What happened to the objects `query` names, a line each, from the world model's history;
     /// none when the profile names no history service or it does not answer.
     pub(crate) async fn object_story(&self, query: &str) -> Vec<String> {
-        check::story(&self.object_events(query, 0.0).await, crate::now_s())
+        let events = self.object_events(query, 0.0).await;
+        check::story(&events, self.robot().ros_now_s())
     }
 
-    /// Objects the plan did not name that moved or went missing since `since_s`, a line each and
-    /// at most [`MOST_CHANGES`]: what a mission disturbs is in no goal check.
+    /// Objects the plan did not name that moved or went missing since `since_s` on the robot's
+    /// clock, a line each and at most [`MOST_CHANGES`]: what a mission disturbs is in no goal
+    /// check.
     pub(super) async fn world_changes(&self, compiled: &Compiled, since_s: f64) -> Vec<String> {
         let named: Vec<&str> = compiled
             .steps
@@ -221,7 +221,7 @@ impl Missions {
         self.changes(since_s, &named).await.unwrap_or_default()
     }
 
-    /// Every object that moved or went missing since `since_s`, a line each.
+    /// Every object that moved or went missing since `since_s` on the robot's clock, a line each.
     ///
     /// # Errors
     ///
@@ -241,7 +241,7 @@ impl Missions {
             .filter(|e| matches!(e["kind"].as_str(), Some("moved" | "missing")))
             .filter(|e| !leave_out.contains(&e["id"].as_str().unwrap_or_default()))
             .collect();
-        let mut lines = check::story(&events, crate::now_s());
+        let mut lines = check::story(&events, self.robot().ros_now_s());
         if lines.len() > MOST_CHANGES {
             let more = lines.len() - MOST_CHANGES;
             lines.truncate(MOST_CHANGES);
@@ -253,9 +253,9 @@ impl Missions {
         Ok(lines)
     }
 
-    /// What happened to the objects `query` names since `since_s` (zero for all that is kept),
-    /// oldest first, as the world model's `ObjectEvent`s; none when it keeps no history or does
-    /// not answer.
+    /// What happened to the objects `query` names since `since_s` on the robot's clock (zero for
+    /// all that is kept), oldest first, as the world model's `ObjectEvent`s; none when it keeps no
+    /// history or does not answer.
     pub(crate) async fn object_events(&self, query: &str, since_s: f64) -> Vec<Value> {
         self.try_object_events(query, since_s, 30)
             .await
@@ -291,12 +291,7 @@ impl Missions {
         });
         let reply = self
             .robot
-            .call(
-                service,
-                "canopy_msgs/srv/ObjectHistory",
-                request,
-                SERVICE_TIMEOUT,
-            )
+            .call(service, WorldConfig::HISTORY_TYPE, request, SERVICE_TIMEOUT)
             .await
             .map_err(|e| e.to_string())?;
         Ok(reply["events"].as_array().cloned().unwrap_or_default())

@@ -172,7 +172,7 @@ impl Tool for Recall {
                 }
                 let mut out = json!({});
                 if let Some(found) = found {
-                    out["seen"] = json!(describe_seen(found, &seen, now_s));
+                    out["seen"] = json!(describe_seen(found, &seen));
                 }
                 if !story.is_empty() {
                     out["history"] = json!(story);

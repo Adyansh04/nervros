@@ -748,7 +748,8 @@ impl Watches {
             .ok_or("`field` is a dotted path to a number, such as twist.twist.linear.x")?
             .to_owned();
         let (topic, ty) = self.topic(args, true).await?;
-        // A topic quiet now, as a velocity command between walks, is plotted once it publishes.
+        // A topic quiet now, as a velocity command while the robot stands, is plotted once it
+        // publishes.
         let now = if let Ok(msg) = self.robot.latest(&topic, &ty, Duration::from_secs(2)).await {
             let v = field(&msg, &path)
                 .ok_or_else(|| format!("{topic} has no `{path}`; topic_sample shows its fields"))?;

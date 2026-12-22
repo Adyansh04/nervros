@@ -163,7 +163,7 @@ impl Missions {
             .find(|s| !ctx.envelope().allows(&s.skill))
         {
             let added = if step.added {
-                " (a walk the planner adds before the next step: approve GoToPlace too)"
+                " (the planner adds it to get to the next step: approve GoToPlace too)"
             } else {
                 ""
             };

@@ -101,6 +101,33 @@ async fn eventually(mut ready: impl FnMut() -> bool) {
         .expect("it never happened");
 }
 
+/// The world model stamps with the robot's clock, which a simulator starts at zero.
+#[tokio::test]
+async fn under_simulated_time_what_changed_is_as_old_as_the_simulator_says() {
+    let simulated_s = 500.0;
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let since = Arc::clone(&asked);
+    let robot = robot(ScriptedRun::default())
+        .with_clock_behind(crate::now_s() - simulated_s)
+        .with_service("/x/history", move |request| {
+            lock(&since).push(request["since"]["sec"].as_f64().unwrap_or(-1.0));
+            Ok(
+                json!({"events": [{"id": "O18", "label": "blue cup", "kind": "moved",
+                "stamp": {"sec": 380, "nanosec": 0}, "room_id": "", "other_id": "", "detail": ""}]}),
+            )
+        });
+    let missions =
+        Missions::new(&profile(), Places::new(&profile(), None), Arc::new(robot)).unwrap();
+    let told = missions.object_story("blue cup").await;
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains("2 min ago"), "{told:?}");
+    let now_s = missions.observe().await.now_s;
+    assert!((now_s - simulated_s).abs() < 5.0, "{now_s}");
+    let changed = missions.changes_since(simulated_s - 300.0).await.unwrap();
+    assert!(changed[0].contains("2 min ago"), "{changed:?}");
+    assert_eq!(*lock(&asked), [0.0, 200.0]);
+}
+
 #[tokio::test]
 async fn a_mission_is_kept_recalled_saved_by_name_and_run_again_and_gaps_are_logged() {
     let run = || ScriptedRun {
@@ -1408,8 +1435,6 @@ async fn a_plan_checked_before_a_zone_was_added_is_refused_when_it_runs() {
 async fn a_hand_the_executor_cannot_vouch_for_is_full() {
     let state = json!({"holding_left": "", "holding_right": "",
                        "message": "idle; left hand unknown (it may hold something)"});
-    assert_eq!(held_by(&state, "left"), UNKNOWN_HELD);
-    assert_eq!(held_by(&state, "right"), "");
     let robot: Arc<dyn RobotPort> =
         Arc::new(robot(ScriptedRun::default()).with_topic("/x/state", state));
     let missions = Missions::new(&profile(), Places::new(&profile(), None), robot).unwrap();

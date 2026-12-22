@@ -121,6 +121,7 @@ impl SearchTool {
                         .cloned()
                         .unwrap_or_else(|| Lookout {
                             target: target.to_owned(),
+                            label: String::new(),
                             why: "approved".to_owned(),
                             room: String::new(),
                             score: 0.0,
@@ -187,7 +188,7 @@ fn phrase_for(catalog: &Catalog, what: &str) -> Result<String, String> {
         .skill(FIND_IN_VIEW)
         .ok_or("this robot has no FindInView skill to look with")?;
     if !catalog.can_travel() {
-        return Err("this robot cannot walk anywhere to look".to_owned());
+        return Err("this robot cannot go anywhere to look".to_owned());
     }
     let choices = skill
         .args
@@ -215,18 +216,19 @@ fn phrase_for(catalog: &Catalog, what: &str) -> Result<String, String> {
 async fn search(missions: &Arc<Missions>, ctx: &Context, plan: Plan) -> Result<String, String> {
     let mut looked = Vec::new();
     for (n, l) in plan.lookouts.iter().enumerate() {
-        ctx.log(format!("{}. {}: {}", n + 1, l.target, l.why));
+        let at = l.at();
+        ctx.log(format!("{}. {at}: {}", n + 1, l.why));
         let steps = json!([
             {"skill": GO_TO_PLACE, "args": {"place": l.target}},
             {"skill": FIND_IN_VIEW, "args": {"phrase": plan.phrase.as_deref().unwrap_or_default()}}
         ]);
-        let intent = format!("look for {} at {}", plan.what, l.target);
+        let intent = format!("look for {} at {at}", plan.what);
         let end = match missions.run_for_job(ctx, &intent, steps).await {
             Ok(end) => end,
             // This place only: one a zone covers now, say. The next may still be looked at.
             Err(NotRun::Refused(why)) => {
-                ctx.log(format!("may not go to {}: {why}", l.target));
-                looked.push(format!("{} (not allowed)", l.target));
+                ctx.log(format!("may not go to {at}: {why}"));
+                looked.push(format!("{at} (not allowed)"));
                 continue;
             }
             // The robot cannot run missions now: looking further would fail the same way.
@@ -235,8 +237,7 @@ async fn search(missions: &Arc<Missions>, ctx: &Context, plan: Plan) -> Result<S
         // Walking on to the next place would run into the same fault.
         if let Some(fault) = end.fault {
             return Err(format!(
-                "the search stopped at {}, cut short by the robot ({}): {}",
-                l.target,
+                "the search stopped at {at}, cut short by the robot ({}): {}",
                 fault.as_str(),
                 end.reason
             ));
@@ -250,15 +251,15 @@ async fn search(missions: &Arc<Missions>, ctx: &Context, plan: Plan) -> Result<S
                     .and_then(|(_, v)| v.as_str())
                     .map(|id| format!("; the detector calls it {id}"))
                     .unwrap_or_default();
-                return Ok(format!("found {} at {}{id}", plan.what, l.target));
+                return Ok(format!("found {} at {at}{id}", plan.what));
             }
             (Outcome::Failure | Outcome::Timeout, "s1") => {
-                ctx.log(format!("could not get to {}: {}", l.target, end.reason));
-                looked.push(format!("{} (not reached)", l.target));
+                ctx.log(format!("could not get to {at}: {}", end.reason));
+                looked.push(format!("{at} (not reached)"));
             }
             (Outcome::Failure | Outcome::Timeout, "s2") => {
-                ctx.log(format!("not seen at {}", l.target));
-                looked.push(l.target.clone());
+                ctx.log(format!("not seen at {at}"));
+                looked.push(at);
             }
             // A cancel names the step it stopped too: wherever it came, it ends the search.
             (Outcome::Canceled, _) => return Err("the search was stopped".to_owned()),
@@ -279,12 +280,15 @@ async fn search(missions: &Arc<Missions>, ctx: &Context, plan: Plan) -> Result<S
     Err(text)
 }
 
-/// Lookouts as the model reads them: why look there names what the world model calls things,
-/// which is world text.
+/// Lookouts as the model reads them: what is there and why look are in the world model's words,
+/// which are world text.
 fn fenced(lookouts: Vec<Lookout>) -> Vec<Lookout> {
     lookouts
         .into_iter()
         .map(|l| Lookout {
+            label: Some(l.label)
+                .filter(|label| !label.is_empty())
+                .map_or_else(String::new, |label| crate::tools::world_label(&label)),
             why: crate::tools::from_world(&l.why),
             ..l
         })
@@ -297,7 +301,7 @@ fn describe(plan: &Plan) -> String {
         .lookouts
         .iter()
         .take(NAMED)
-        .map(|l| format!("{} ({})", l.target, l.why))
+        .map(|l| format!("{} ({})", l.at(), l.why))
         .collect::<Vec<_>>()
         .join(", then ");
     if plan.lookouts.len() > NAMED {
@@ -311,11 +315,12 @@ fn spec() -> ToolSpec {
         "search",
         &format!(
             "Finds something the operator lost or wants: \"find my keys\", \"look for the \
-             tray\", \"go and find the white mug\" are action=go, which walks to each likely place \
+             tray\", \"go and find the white mug\" are action=go, which goes to each likely place \
              and looks with the detector, up to max_places ({DEFAULT_PLACES} by default) within \
              max_minutes ({DEFAULT_MINUTES}), until it sees it, and reports where. Places come best \
              first: where the world model saw it, where it went since, then the rooms such things \
-             are usually in, the least seen first, each from the named places in it. To look in \
+             are usually in, the least seen first, each from the named places, tables and shelves \
+             in it. To look in \
              an order the operator gives, write a program. The operator approves a search once. \
              Only when the operator asks where it could be without moving is it action=plan, \
              which lists the places and moves nothing. For where something was last seen, recall \
@@ -353,7 +358,7 @@ impl Tool for SearchTool {
                     resources: Vec::new(),
                     reason: format!(
                         "searches for \"{}\" on its own, for at most {} min, looking at each \
-                         place it walks to: {}",
+                         place it goes to: {}",
                         plan.what,
                         plan.minutes.clamp(1, MAX_MINUTES),
                         describe(&plan)
@@ -443,6 +448,8 @@ mod tests {
                     {"id": "R1", "type": "kitchen", "centroid": {"x": 1.0, "y": 0.0}, "floor_coverage": 0.9},
                     {"id": "R2", "type": "office", "centroid": {"x": 6.0, "y": 0.0}, "floor_coverage": 0.3}]}))
                 .with_topic("/objects", json!({"objects": [
+                    {"id": "O3", "label": "desk", "room_id": "R2", "state": 0,
+                     "pose": {"position": {"x": 6.5, "y": 1.0}}, "last_seen": {"sec": now - 120.0}},
                     {"id": "O7", "label": "mug", "room_id": "R2", "state": 0,
                      "pose": {"position": {"x": 6.5, "y": 0.5}}, "last_seen": {"sec": now - 120.0}}]})),
         );
@@ -466,7 +473,7 @@ mod tests {
         assert_eq!(assessed.risk, Risk::Motion);
         assert!(
             assessed.reason.starts_with(
-                "searches for \"the red mug\" on its own, for at most 10 min, looking at each place it walks to: O7 (a mug was seen there 2 min ago), then R2"
+                "searches for \"the red mug\" on its own, for at most 10 min, looking at each place it goes to: O7 (a mug was seen there 2 min ago), then desk O3 ("
             ),
             "{}",
             assessed.reason
@@ -480,7 +487,8 @@ mod tests {
             .filter_map(|l| l["target"].as_str())
             .collect();
         // The office, little of it seen, before the kitchen, nearly all of it seen.
-        assert_eq!(targets, ["O7", "R2", "R1"]);
+        assert_eq!(targets, ["O7", "O3", "R1"]);
+        assert_eq!(planned.data["look_at"][1]["label"], "<world>desk</world>");
         let refused = tool
             .assess(&json!({"action": "go", "what": "keys"}))
             .await

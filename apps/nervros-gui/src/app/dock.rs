@@ -237,6 +237,7 @@ impl Gui {
             let l = self.live();
             crate::robot::Status {
                 state: l.executor.clone(),
+                hands: self.agent.profile.hands(),
                 pose: l.pose,
                 rooms: l.rooms.clone(),
                 names: l.object_names.clone(),

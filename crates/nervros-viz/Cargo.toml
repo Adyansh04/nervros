@@ -24,3 +24,4 @@ uuid.workspace = true
 [dev-dependencies]
 nervros-ros = { path = "../nervros-ros", default-features = false, features = ["scripted"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

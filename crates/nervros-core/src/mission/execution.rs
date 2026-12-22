@@ -178,6 +178,7 @@ impl Missions {
         // What the operator asked for this mission: they may say more while it runs.
         let request = self.request();
         let started_s = crate::now_s();
+        let began_s = self.robot.ros_now_s();
         // Kept as running, so a NervROS that stops now leaves a record the next one settles. Not
         // awaited here: from the goal on nothing may cancel this launch before `watch` holds the
         // slot. `watch` waits for it, so the end's record cannot be overtaken by this one.
@@ -202,7 +203,7 @@ impl Missions {
                     goal,
                     (before, held, drafts),
                     (request, reported, for_goal),
-                    (started_s, launched),
+                    (started_s, began_s, launched),
                 )
                 .instrument(span),
         );
@@ -250,7 +251,9 @@ impl Missions {
         ))
     }
 
-    /// Follows mission `id` to its end, then keeps it in the ledger and reports to the model.
+    /// Follows mission `id` to its end, then keeps it in the ledger and reports to the model. It
+    /// started at `started_s` on the wall's clock, for the ledger, and at `began_s` on the
+    /// robot's, for what the world model saw since.
     async fn watch(
         self: Arc<Self>,
         id: String,
@@ -262,7 +265,7 @@ impl Missions {
             std::collections::BTreeMap<String, Value>,
         ),
         (request, reported, for_goal): (String, Reported, Option<u32>),
-        (started_s, launched): (f64, Option<tokio::task::JoinHandle<()>>),
+        (started_s, began_s, launched): (f64, f64, Option<tokio::task::JoinHandle<()>>),
     ) {
         let started = Instant::now();
         let mut times = StepTimes::default();
@@ -325,7 +328,7 @@ impl Missions {
         // A job hears its mission end from the event; the report, and the failures it counts
         // against the model's request, are the model's.
         if reported == Reported::ToModel {
-            let evidence = (before, passed_over, started_s);
+            let evidence = (before, passed_over, began_s);
             self.tell_model(&id, &compiled, &ended, evidence, for_goal)
                 .await;
         }
@@ -337,7 +340,7 @@ impl Missions {
         id: &str,
         compiled: &Compiled,
         ended: &Ended,
-        (before, passed_over, started_s): (camera::Frames, Vec<String>, f64),
+        (before, passed_over, began_s): (camera::Frames, Vec<String>, f64),
         for_goal: Option<u32>,
     ) {
         let seen = self.observe().await;
@@ -363,14 +366,14 @@ impl Missions {
             }
         };
         let (story, moves, changes) =
-            tokio::join!(story, moves, self.world_changes(compiled, started_s));
+            tokio::join!(story, moves, self.world_changes(compiled, began_s));
         let camera = match self
             .vision
             .get()
             .filter(|_| ended.outcome == Outcome::Success)
         {
             Some(vision) => {
-                let verdicts = check::check(&compiled.goal, &seen, started_s);
+                let verdicts = check::check(&compiled.goal, &seen, began_s);
                 vision.check(&verdicts, &seen, &before).await
             }
             None => camera::Checked::default(),
@@ -385,7 +388,7 @@ impl Missions {
             camera: &camera.lines,
             passed_over: &passed_over,
             changes: &changes,
-            started_s,
+            began_s,
         };
         let mut report = self.report(id, compiled, ended, &evidence);
         report.push_str(&self.settle_goals(id, ended, &seen, for_goal).await);
@@ -431,7 +434,7 @@ impl Missions {
                 typical_s: None,
                 last_failure: None,
             },
-            world: check::last_seen(step, seen, self.robot().ros_now_s()),
+            world: check::last_seen(step, seen),
         };
         let me = Arc::clone(self);
         tokio::spawn(async move {

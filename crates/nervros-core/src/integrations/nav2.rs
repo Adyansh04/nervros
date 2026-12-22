@@ -9,6 +9,7 @@ pub(crate) mod goals;
 mod masks;
 mod monitor;
 mod motion;
+mod shapes;
 mod status;
 
 use std::sync::Arc;
@@ -164,6 +165,7 @@ impl Nav2 {
             }
         }
         let watcher = status::Watcher::start(config, robot());
+        let shapes = shapes::Shapes::installed(parts.schemas.as_ref());
         let tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(status::NavStatus::new(
                 Arc::clone(&watcher),
@@ -174,7 +176,7 @@ impl Nav2 {
                 config,
                 parts.profile,
                 (robot(), Arc::clone(parts.places), Arc::clone(parts.zones)),
-                Arc::clone(&watcher),
+                (Arc::clone(&watcher), shapes),
             )),
             monitor::Monitor::new(config, robot(), parts.file("collision_monitor")),
             Arc::new(admin::NavAdmin::new(
@@ -193,6 +195,7 @@ impl Nav2 {
                 goals,
                 Arc::clone(parts.zones),
             ),
+            shapes,
         );
         let goals = Arc::clone(goals);
         Arc::new(Self {

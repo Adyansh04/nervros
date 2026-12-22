@@ -177,6 +177,7 @@ pub fn connect(profile: &Profile) -> Result<Arc<dyn RobotPort>, StartError> {
     }
     let config = nervros_ros::R2rConfig {
         node_name: profile.ros.node_name.clone(),
+        use_sim_time: profile.ros.use_sim_time,
         ..nervros_ros::R2rConfig::default()
     };
     Ok(Arc::new(
@@ -401,7 +402,7 @@ type MissionPort = (Arc<dyn RobotPort>, Option<crate::profile::MissionConfig>);
 /// too, with their tools, and what runs missions.
 fn zone_and_stack_tools(
     profile: &Profile,
-    robot: &Arc<dyn RobotPort>,
+    (robot, schemas): (&Arc<dyn RobotPort>, &Arc<dyn SchemaSource>),
     (ledger, places, guard, llm): (&Path, &Arc<crate::places::Places>, &Arc<Guard>, &Arc<Llm>),
     registry: &mut Registry,
 ) -> Result<(Arc<crate::zones::Zones>, Arc<Integrations>, MissionPort), StartError> {
@@ -420,6 +421,7 @@ fn zone_and_stack_tools(
         places,
         ledger,
         llm,
+        schemas,
     });
     for tool in integrations.tools() {
         registry.add(tool)?;
@@ -939,7 +941,7 @@ pub fn start_with(
     let places = place_tools(&profile, &robot, ledger, &mut registry)?;
     let stack_parts = (ledger, &places, &guard, &llm);
     let (zones, integrations, port) =
-        zone_and_stack_tools(&profile, &robot, stack_parts, &mut registry)?;
+        zone_and_stack_tools(&profile, (&robot, &schemas), stack_parts, &mut registry)?;
     let goals = integrations.goals();
     robot_tools(&profile, &robot, (&schemas, &guard), goals, &mut registry)?;
     let (watches, incidents) = debug_tools(&profile, (&robot, &schemas), ledger, &mut registry)?;

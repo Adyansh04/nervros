@@ -18,8 +18,7 @@ mod panel;
 mod world;
 
 use geometry::Shape2;
-use world::World;
-use world::floor_plan;
+use world::{MapMeta, World, floor_plan};
 
 /// How often the world is read again, for edits made elsewhere (the agent, the web page).
 const POLL: Duration = Duration::from_secs(2);
@@ -75,11 +74,53 @@ enum Drag {
     },
 }
 
-/// Where the map is on screen: map pixel (0, 0) at `offset`, `scale` screen points per pixel.
-#[derive(Debug, Clone, Copy)]
+/// Where the map frame is on screen: its origin at `offset`, `scale` screen points per metre. A
+/// map that grows as the robot explores stays where it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct View {
     scale: f32,
     offset: Vec2,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            scale: 20.0,
+            offset: Vec2::ZERO,
+        }
+    }
+}
+
+impl View {
+    /// The whole of `map` in the middle of `rect`; none for a canvas not laid out yet, which has
+    /// no size.
+    fn on(map: &MapMeta, rect: Rect) -> Option<Self> {
+        let [[left, top], [right, bottom]] = map.corners();
+        #[expect(clippy::cast_possible_truncation, reason = "screen coordinates")]
+        let (w, h) = ((right - left) as f32, (top - bottom) as f32);
+        let scale = (rect.width() / w).min(rect.height() / h) * 0.95;
+        if !(scale.is_finite() && scale > 0.0) {
+            return None;
+        }
+        let mut view = Self {
+            scale,
+            offset: Vec2::ZERO,
+        };
+        let middle = [f64::midpoint(left, right), f64::midpoint(top, bottom)];
+        view.offset = rect.center() - view.to_screen(middle);
+        Some(view)
+    }
+
+    fn to_screen(self, [x, y]: [f64; 2]) -> Pos2 {
+        #[expect(clippy::cast_possible_truncation, reason = "screen coordinates")]
+        let (x, y) = (x as f32, y as f32);
+        Pos2::new(x, -y) * self.scale + self.offset
+    }
+
+    fn to_world(self, p: Pos2) -> [f64; 2] {
+        let at = (p - self.offset).to_vec2() / self.scale;
+        [f64::from(at.x), f64::from(-at.y)]
+    }
 }
 
 /// An object's crop, as far as it has been fetched.
@@ -95,7 +136,8 @@ struct Shared {
     /// Shared with each frame that draws it: it changes every few seconds, frames come far more
     /// often.
     world: Option<Arc<World>>,
-    map: Option<egui::ColorImage>,
+    /// A floor plan just fetched, and the map it is of.
+    plan: Option<(MapMeta, egui::ColorImage)>,
     /// Each object's crop, with how many times it had been seen when it was asked for.
     crops: HashMap<u64, (u64, Crop)>,
     status: Option<(String, bool)>,
@@ -110,16 +152,15 @@ impl Shared {
     /// Takes a world the editor sent; one this window cannot read keeps the last and says why,
     /// rather than leaving an empty canvas that waits for ever.
     fn take(&mut self, world: Value) -> Result<(), String> {
-        match serde_json::from_value(world) {
-            Ok(w) => {
-                self.world = Some(Arc::new(w));
-                Ok(())
-            }
-            Err(e) => Err(format!(
-                "the editor sent a world this window cannot read: {e}"
-            )),
-        }
+        self.world = Some(read(world)?);
+        Ok(())
     }
+}
+
+fn read(world: Value) -> Result<Arc<World>, String> {
+    serde_json::from_value(world)
+        .map(Arc::new)
+        .map_err(|e| format!("the editor sent a world this window cannot read: {e}"))
 }
 
 /// The form fields of the selection card.
@@ -148,11 +189,12 @@ pub(crate) struct WorldEditor {
     robot: Arc<dyn RobotPort>,
     runtime: tokio::runtime::Handle,
     shared: Arc<Mutex<Shared>>,
-    map: Option<egui::TextureHandle>,
-    /// The floor plan the texture shows: a reload that brings another is fetched again.
-    map_meta: Option<world::MapMeta>,
+    /// The floor plan, and the map it is of: a world with another map brings another.
+    plan: Option<(MapMeta, egui::TextureHandle)>,
     crops: HashMap<u64, (u64, egui::TextureHandle)>,
     view: Option<View>,
+    /// The folder of the world the view was fitted to.
+    fitted: String,
     selected: Option<Picked>,
     mode: Mode,
     drag: Option<Drag>,
@@ -181,10 +223,10 @@ impl WorldEditor {
             robot,
             runtime,
             shared: Arc::default(),
-            map: None,
-            map_meta: None,
+            plan: None,
             crops: HashMap::new(),
             view: None,
+            fitted: String::new(),
             selected: None,
             mode: Mode::Browse,
             drag: None,
@@ -203,9 +245,10 @@ impl WorldEditor {
     /// A world already in hand, as a test shows one.
     #[cfg(test)]
     pub(crate) fn show_world(&mut self, world: &Value, map: egui::ColorImage) {
+        let world = read(world.clone()).unwrap();
         let mut shared = lock(&self.shared);
-        shared.world = serde_json::from_value(world.clone()).ok().map(Arc::new);
-        shared.map = Some(map);
+        shared.plan = Some((world.map.clone(), map));
+        shared.world = Some(world);
         shared.reachable = Some(true);
     }
 
@@ -220,7 +263,7 @@ impl WorldEditor {
         lock(&self.shared).world.clone()
     }
 
-    /// Reads the world, and the floor plan the first time, unless a request is running.
+    /// Reads the world, and the floor plan when it is another, unless a request is running.
     fn poll(&mut self, ctx: &egui::Context) {
         let due = self.last_poll.is_none_or(|t| t.elapsed() >= POLL);
         if !due || self.drag.is_some() || lock(&self.shared).busy {
@@ -232,33 +275,29 @@ impl WorldEditor {
             Arc::clone(&self.shared),
             ctx.clone(),
         );
-        let want_map = self.map.is_none() && lock(&self.shared).map.is_none();
+        let held = self.plan.as_ref().map(|(of, _)| of.clone());
         let asked = lock(&self.shared).sent;
         // Detached: it ends with its requests, which the client bounds.
         self.runtime.spawn(async move {
-            let world = client.world().await;
-            let map = if want_map {
-                client.map_png().await.ok().and_then(|p| floor_plan(&p))
-            } else {
-                None
-            };
+            let world = client.world().await.map(read);
+            let mut plan = None;
+            if let Ok(Ok(w)) = &world
+                && held.as_ref() != Some(&w.map)
+                && let Ok(png) = client.map_png().await
+            {
+                plan = floor_plan(&png).map(|image| (w.map.clone(), image));
+            }
             let mut s = lock(&shared);
+            s.reachable = Some(world.is_ok());
             match world {
                 // An edit sent since brings a newer world than this read.
-                Ok(_) if s.sent != asked => s.reachable = Some(true),
-                Ok(w) => {
-                    s.reachable = Some(true);
-                    if let Err(why) = s.take(w) {
-                        s.status = Some((why, true));
-                    }
-                }
-                Err(e) => {
-                    s.reachable = Some(false);
-                    s.status = Some((e.to_string(), true));
-                }
+                Ok(_) if s.sent != asked => {}
+                Ok(Ok(w)) => s.world = Some(w),
+                Ok(Err(why)) => s.status = Some((why, true)),
+                Err(e) => s.status = Some((e.to_string(), true)),
             }
-            if map.is_some() {
-                s.map = map;
+            if plan.is_some() {
+                s.plan = plan;
             }
             drop(s);
             ctx.request_repaint();
@@ -498,6 +537,29 @@ mod tests {
             &mut harness,
             "editor",
             &egui_kittest::SnapshotOptions::new(),
+        );
+    }
+
+    #[test]
+    fn a_map_that_grows_stays_where_it_is_on_screen() {
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(800.0, 600.0));
+        let map: MapMeta = serde_json::from_value(fixture()["map"].clone()).unwrap();
+        let view = View::on(&map, rect).unwrap();
+        // 10 m by 6 m, fitted to 95 % of the 800 points across.
+        assert!((view.scale - 76.0).abs() < 1e-3);
+        assert!(view.to_screen([5.0, 3.0]).distance(rect.center()) < 1e-2);
+        let [x, y] = view.to_world(view.to_screen([1.25, 4.5]));
+        assert!((x - 1.25).abs() < 1e-4 && (y - 4.5).abs() < 1e-4);
+        assert!(view.to_screen([5.0, 4.0]).y < view.to_screen([5.0, 3.0]).y);
+        // A map grown by 2 m to the left and 1 m down has its other two edges where they were.
+        let mut larger = map.clone();
+        larger.origin = [-2.0, -1.0];
+        (larger.width, larger.height) = (240, 140);
+        assert_eq!(larger.corners(), [[-2.0, 6.0], [10.0, -1.0]]);
+        assert_eq!(map.corners(), [[0.0, 6.0], [10.0, 0.0]]);
+        assert_eq!(
+            View::on(&map, Rect::from_min_size(Pos2::ZERO, Vec2::ZERO)),
+            None
         );
     }
 

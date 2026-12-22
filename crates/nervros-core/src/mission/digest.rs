@@ -206,10 +206,11 @@ impl Tool for DigestTool {
             Ok(m) => m,
             Err(e) => return ToolOutcome::failed(format!("the mission ledger: {e}")),
         };
+        let began_s = self.missions.robot().ros_now_s() - hours * 3600.0;
         // Unknown is not nothing: the section says the history did not answer.
         let world = self
             .missions
-            .changes_since(since_s)
+            .changes_since(began_s)
             .await
             .unwrap_or_else(|e| vec![format!("unknown: {e}")]);
         let incidents: Vec<Incident> = self

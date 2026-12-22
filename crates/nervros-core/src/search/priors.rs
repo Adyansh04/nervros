@@ -1,5 +1,7 @@
-//! Where things usually are in a home, for the rooms worth looking in when the world model has
-//! never seen the thing. Robot-neutral.
+//! Where things usually are in a home, for the rooms and the tables and shelves worth looking at
+//! when the world model has never seen the thing. Robot-neutral.
+
+use crate::mission::check::singular;
 
 /// Words of a thing, and the room types it is most often in, most likely first.
 const DEFAULTS: &[(&str, &[&str])] = &[
@@ -22,6 +24,79 @@ const DEFAULTS: &[(&str, &[&str])] = &[
     ("tray", &["kitchen", "dining_room", "living_room"]),
     ("pillow", &["bedroom", "living_room"]),
 ];
+
+/// What things lie on.
+const SURFACES: &[&str] = &[
+    "table",
+    "desk",
+    "counter",
+    "countertop",
+    "shelf",
+    "bookshelf",
+    "nightstand",
+    "cabinet",
+    "dresser",
+    "sideboard",
+    "stand",
+    "workbench",
+];
+
+/// What stands on the floor, beside the surfaces themselves.
+const ON_FLOOR: &[&str] = &[
+    "chair",
+    "armchair",
+    "stool",
+    "sofa",
+    "couch",
+    "bed",
+    "wardrobe",
+    "fridge",
+    "person",
+    "man",
+    "woman",
+    "child",
+    "dog",
+    "cat",
+    "bicycle",
+    "bike",
+    "shoe",
+    "suitcase",
+    "bin",
+    "dustbin",
+    "trash can",
+    "bucket",
+    "broom",
+    "vacuum",
+    "vacuum cleaner",
+];
+
+/// Whether things lie on what `label` names, as on a coffee table or a bookshelf.
+#[must_use]
+pub(crate) fn is_surface(label: &str) -> bool {
+    ends_in(label, SURFACES)
+}
+
+/// Whether `words` name something too big to lie on a table or a shelf, or kept on the floor.
+#[must_use]
+pub(crate) fn stands_on_floor(words: &str) -> bool {
+    is_surface(words) || ends_in(words, ON_FLOOR)
+}
+
+/// Whether the last of `words` are one of `things`: a coffee table is a table, a table lamp not.
+fn ends_in(words: &str, things: &[&str]) -> bool {
+    let words = words.to_lowercase();
+    let words: Vec<&str> = words
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    things.iter().any(|thing| {
+        let thing: Vec<&str> = thing.split(' ').collect();
+        words.len().checked_sub(thing.len()).is_some_and(|from| {
+            let last = words[from..].iter().zip(thing);
+            last.into_iter().all(|(w, t)| *w == t || singular(w) == t)
+        })
+    })
+}
 
 /// The room types `words` is most often in, most likely first; none for a thing no prior
 /// knows. A word matches a key as it is or with a plural `s`, punctuation aside.
@@ -63,5 +138,17 @@ mod tests {
         assert_eq!(rooms_for("a glass")[0], "kitchen");
         assert!(rooms_for("a spaceship").is_empty());
         assert_eq!(room_type("Living room"), "living_room");
+    }
+
+    #[test]
+    fn what_a_thing_is_lies_in_its_last_words() {
+        assert!(is_surface("coffee table") && is_surface("TV stand") && is_surface("bookshelf"));
+        assert!(!is_surface("table lamp") && !is_surface("") && !is_surface("tray"));
+        for floor in ["the dog", "office chairs", "trash can", "our dining table"] {
+            assert!(stands_on_floor(floor), "{floor}");
+        }
+        for small in ["my keys", "dog food", "a can", "can"] {
+            assert!(!stands_on_floor(small), "{small}");
+        }
     }
 }

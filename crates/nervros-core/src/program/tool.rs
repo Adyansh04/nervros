@@ -249,13 +249,13 @@ fn spec() -> ToolSpec {
         "program",
         &format!(
             "Runs a short program on the robot, for what takes loops, counting or measuring: \
-             \"count the mugs in every room\", \"which room has the most chairs?\", \"walk to each \
-             room and look for a cup\", \"time five walks of 2 m\". Counting or listing what the \
-             world model knows needs no walking: use objects() and rooms(); walk and find only \
+             \"count the mugs in every room\", \"which room has the most chairs?\", \"go to each \
+             room and look for a cup\", \"time five moves of 2 m\". Counting or listing what the \
+             world model knows needs no moving: use objects() and rooms(); walk() and find() only \
              when the operator wants the camera to check. Not for exploring or mapping: rooms() \
              lists only the rooms already mapped, so plan a mission with the robot's own skill \
              for that. A mission ends at its first failed \
-             step, so a look that finds nothing would end a walk through several rooms: to look \
+             step, so a look that finds nothing would end a round of several rooms: to look \
              in each place whatever each look finds, write a program. Write Rhai, which is not JavaScript: end \
              every statement with `;`, an empty map is `#{{}}` (never `{{}}`), a map is \
              `#{{key: value}}`, there is no `?:` (write `if c {{ a }} else {{ b }}`), no `.length` \

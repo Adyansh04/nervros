@@ -92,10 +92,10 @@ pub(super) fn places_view(ui: &mut egui::Ui, places: &[PlaceConfig]) -> Vec<Acti
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(ReButton::new("Go").small().secondary())
-                        .on_hover_text("Put a walk here in the composer")
+                        .on_hover_text("Ask for it in the composer")
                         .clicked()
                     {
-                        actions.push(Action::Prefill(format!("Walk to {name}.")));
+                        actions.push(Action::Prefill(format!("Go to {name}.")));
                     }
                     ui.label(
                         RichText::new(format!("{:.1}, {:.1}", place.pose.x, place.pose.y))

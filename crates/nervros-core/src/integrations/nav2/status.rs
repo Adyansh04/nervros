@@ -29,12 +29,13 @@ const RESUBSCRIBE: Duration = Duration::from_secs(5);
 /// Failures of its behaviour tree kept to say why a walk recovered.
 const KEPT_FAILURES: usize = 8;
 /// Nav2's actions that move the base, by the name each runs under.
-pub(super) const MOVING: [&str; 12] = [
+pub(super) const MOVING: [&str; 13] = [
     "navigate_to_pose",
     "navigate_through_poses",
     "follow_waypoints",
     "follow_gps_waypoints",
     "follow_path",
+    "follow_object",
     "compute_and_track_route",
     "spin",
     "drive_on_heading",
@@ -270,15 +271,15 @@ impl Watcher {
         let pose = robot.endpoints(&self.config.name("amcl_pose")).await;
         *crate::lock(&self.pose_up) = pose.ok().map(|e| !e.publishers.is_empty());
         let monitor = self.config.monitor_node();
+        let monitored = graph
+            .nodes
+            .iter()
+            .any(|n| n.trim_start_matches('/') == monitor.trim_start_matches('/'));
         // A dead monitor's last state, latched, would read as what it does now.
-        *crate::lock(&self.monitor_up) = Some(
-            graph
-                .nodes
-                .iter()
-                .any(|n| n.trim_start_matches('/') == monitor.trim_start_matches('/')),
-        );
-        if let Ok(values) =
-            crate::integrations::get_params(robot, &monitor, &["state_topic".to_owned()]).await
+        *crate::lock(&self.monitor_up) = Some(monitored);
+        if monitored
+            && let Ok(values) =
+                crate::integrations::get_params(robot, &monitor, &["state_topic".to_owned()]).await
             && let Some(topic) = values
                 .first()
                 .and_then(|(v, _)| v.as_str())
@@ -486,6 +487,26 @@ mod tests {
         ]});
         assert_eq!(failed_nodes(&log), ["ComputePathToPose".to_owned()]);
         assert!(failed_nodes(&json!({})).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_monitor_that_does_not_run_is_not_asked() {
+        let graph = nervros_ros::GraphDetail {
+            nodes: vec!["/bt_navigator".to_owned()],
+            ..nervros_ros::GraphDetail::default()
+        };
+        // It would answer if it were asked: only the graph says that it does not run.
+        let parameters = "/collision_monitor/list_parameters";
+        let robot = Arc::new(
+            nervros_ros::fake::FakeRobot::new()
+                .with_graph(graph)
+                .with_service(parameters, |_| Ok(json!({}))),
+        );
+        let port: Arc<dyn RobotPort> = robot.clone();
+        let watcher = Watcher::start(&Nav2Config::default(), Arc::clone(&port));
+        assert_eq!(watcher.now(port.as_ref()).await.monitor_up, Some(false));
+        let asked = robot.calls();
+        assert!(asked.iter().all(|(s, _)| s != parameters), "{asked:?}");
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer};
 
 use crate::guard::Policy;
+use crate::mission::hands::Hands;
 use crate::tools::ToolConfig;
 
 /// A whole profile.
@@ -87,7 +88,7 @@ pub struct GeofenceConfig {
     #[serde(rename = "zone", default)]
     pub zones: Vec<ZoneConfig>,
     /// The slowest a slow zone may make the robot, in per cent of its top speed: a robot that
-    /// cannot walk slower than a fifth of its top speed sets 20.
+    /// cannot go slower than a fifth of its top speed sets 20.
     #[serde(default = "default_slowest")]
     pub slowest_percent: f64,
     /// The robot's top speed, m/s: a slow zone may then give its speed in m/s too.
@@ -325,6 +326,9 @@ pub struct RosConfig {
     /// The robot's base frame.
     #[serde(default = "default_base_frame")]
     pub base_frame: String,
+    /// Takes the robot's time from `/clock`, for a robot whose nodes do, as in a simulator.
+    #[serde(default)]
+    pub use_sim_time: bool,
 }
 
 fn default_map_frame() -> String {
@@ -347,6 +351,7 @@ impl Default for RosConfig {
             map_frame: default_map_frame(),
             open_goals: None,
             base_frame: default_base_frame(),
+            use_sim_time: false,
         }
     }
 }
@@ -538,6 +543,9 @@ pub struct MissionConfig {
     pub forget_skill: Option<String>,
     /// `RobotState` topic.
     pub state: String,
+    /// The robot's hands by name, for one whose hands are not a left and a right.
+    #[serde(default)]
+    pub hands: Hands,
     /// Replans allowed after a failed mission.
     #[serde(default = "default_replans")]
     pub max_replans: u32,
@@ -638,6 +646,16 @@ pub struct WorldConfig {
     /// canopy's `ObjectHistory` service: what happened to an object, for `recall` and for a
     /// failed mission's report.
     pub history: Option<String>,
+    /// canopy's `GetApproachPose` service: where the robot can stand for a room, whose centre may
+    /// be under a table, or for an object.
+    pub approach: Option<String>,
+}
+
+impl WorldConfig {
+    /// The type of the `history` service.
+    pub const HISTORY_TYPE: &str = "canopy_msgs/srv/ObjectHistory";
+    /// The type of the `approach` service.
+    pub const APPROACH_TYPE: &str = "canopy_msgs/srv/GetApproachPose";
 }
 
 /// What the viewer draws beyond the world model.
@@ -1019,6 +1037,15 @@ impl Profile {
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The robot's hands, a left and a right one unless `[mission]` names others.
+    #[must_use]
+    pub fn hands(&self) -> Hands {
+        self.mission
+            .as_ref()
+            .map(|m| m.hands.clone())
+            .unwrap_or_default()
     }
 
     /// A path from the profile, resolved against its directory; `~/` means home.

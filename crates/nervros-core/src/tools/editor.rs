@@ -469,6 +469,12 @@ impl Tool for ReviewWorld {
             rooms.len(),
             suggestions.len()
         );
+        if world["newer_saved"] == true {
+            out.message.push_str(
+                ". canopy has saved a newer world than the one the edits not saved are on: \
+                 world_edits save puts them on it, and discard shows it without them",
+            );
+        }
         out
     }
 }
@@ -922,6 +928,22 @@ mod tests {
             "{}",
             refused.message
         );
+    }
+
+    #[tokio::test]
+    async fn a_review_says_when_the_edits_are_on_an_older_world() {
+        for newer in [true, false] {
+            let answer: Answer =
+                Arc::new(move |_, _| (200, json!({"unsaved": 2, "newer_saved": newer})));
+            let (editor, _) = stub(answer).await;
+            let out = ReviewWorld::new(editor).call(json!({})).await;
+            assert_eq!(
+                out.message.contains("newer world"),
+                newer,
+                "{}",
+                out.message
+            );
+        }
     }
 
     #[tokio::test]

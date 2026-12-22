@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::Missions;
 use super::check::{self, Observed};
+use super::hands::Hands;
 use crate::tools::{Assessment, Risk, Tool, ToolOutcome, ToolSpec};
 
 /// Enough open goals for one operator, few enough to stay in every prompt.
@@ -74,6 +75,9 @@ pub struct Goal {
     pub missions: Vec<String>,
     /// When it was set, seconds since 1970.
     pub set_at: u64,
+    /// The same on the robot's clock, seconds, where the file says: a simulator's is another.
+    #[serde(default)]
+    pub robot_set_at: Option<u64>,
     /// When it runs out, seconds since 1970; none for never.
     pub expires: Option<u64>,
     /// Where it stands.
@@ -242,11 +246,12 @@ impl Goals {
                  is met"
             ));
         }
-        if let Some(bad) = done_when.iter().find(|p| !check::checkable(p)) {
+        let checkable = |p: &&String| check::checkable(p, &seen.hands);
+        if let Some(bad) = done_when.iter().find(|p| !checkable(p)) {
             return Err(format!(
-                "{bad} is not a predicate NervROS can check: use at(place), holding(left or \
-                 right, object), inside(object, container) or on(object, support), with ids from \
-                 find_objects and list_places"
+                "{bad} is not a predicate NervROS can check: use {}, with ids from find_objects \
+                 and list_places",
+                predicates(&seen.hands)
             ));
         }
         // A goal on a name only a detector knows could never be seen met: the world model judges.
@@ -291,6 +296,7 @@ impl Goals {
                 max_missions,
                 missions: Vec::new(),
                 set_at,
+                robot_set_at: Some(crate::vision::millis(seen.now_s) / 1000),
                 expires,
                 state: State::Active,
                 unmet: Vec::new(),
@@ -410,14 +416,13 @@ impl Goals {
 /// planner's names are the detector's, and a model told to set the goal again in other ids ran the
 /// mission first. A name that no object or several could be is left, for `set` to refuse.
 fn in_world_ids(done_when: &[String], seen: &Observed) -> (Vec<String>, Vec<String>) {
-    let now_s = crate::now_s();
     let mut taken: Vec<(&str, String)> = Vec::new();
     let mut lines = Vec::new();
     for id in done_when.iter().flat_map(|p| check::unknown_in(p, seen)) {
         if taken.iter().any(|(name, _)| *name == id) {
             continue;
         }
-        if let Some((best, line)) = check::likeliest(seen, id, now_s) {
+        if let Some((best, line)) = check::likeliest(seen, id) {
             lines.push(format!("{id} taken as {line}"));
             taken.push((id, best));
         }
@@ -440,12 +445,19 @@ fn unknown_names(done_when: &[String], unknown: &[&str]) -> String {
     )
 }
 
+/// When `goal` was set on the robot's clock, seconds, as the world model stamps what it sees; zero
+/// once that clock runs from before then, as a simulator's does after a restart.
+fn since(goal: &Goal, seen: &Observed) -> f64 {
+    #[expect(clippy::cast_precision_loss, reason = "seconds since 1970")]
+    let set_at = goal.robot_set_at.unwrap_or(goal.set_at) as f64;
+    if set_at <= seen.now_s { set_at } else { 0.0 }
+}
+
 /// Judges one goal: met once every predicate holds, else exhausted once its missions or its time
 /// ran out, whatever the world model can judge now: budgets are counted here, and an exhausted
 /// goal that holds after all, once perception catches up, is met at a later judging.
 fn judge(goal: &mut Goal, seen: &Observed, at: u64) {
-    #[expect(clippy::cast_precision_loss, reason = "seconds since 1970")]
-    let verdicts = check::check(&goal.done_when, seen, goal.set_at as f64);
+    let verdicts = check::check(&goal.done_when, seen, since(goal, seen));
     goal.unmet = verdicts
         .iter()
         .filter(|v| v.ok != Some(true))
@@ -512,6 +524,15 @@ pub struct GoalTool {
     missions: Arc<Missions>,
 }
 
+/// The predicates a goal may be made of, for a robot with `hands`.
+fn predicates(hands: &Hands) -> String {
+    let hands: Vec<&str> = hands.names().collect();
+    format!(
+        "at(place), holding({}, object), inside(object, container) or on(object, support)",
+        hands.join(" or ")
+    )
+}
+
 impl GoalTool {
     /// Setting, pausing, giving up and dropping change what the robot works toward, so the
     /// operator approves them when supervised; listing is a read.
@@ -528,7 +549,7 @@ impl GoalTool {
             json!({"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["set", "list", "pause", "resume", "impossible", "drop"]},
                 "text": {"type": "string", "description": "For set: the goal in the operator's words."},
-                "done_when": {"type": "array", "items": {"type": "string"}, "description": "For set: predicates that all hold once it is met: at(place), holding(left or right, object), inside(object, container), on(object, support), with ids from find_objects and list_places."},
+                "done_when": {"type": "array", "items": {"type": "string"}, "description": format!("For set: predicates that all hold once it is met: {}, with ids from find_objects and list_places.", predicates(missions.hands()))},
                 "max_missions": {"type": "integer", "minimum": 1, "maximum": MOST_MISSIONS, "description": "For set: the most missions it may take; 5 when left out."},
                 "hours": {"type": "number", "description": "For set: how long it may take; no limit when left out."},
                 "id": {"type": "integer", "description": "For pause, resume, impossible and drop: the goal's number."},
@@ -761,6 +782,44 @@ mod tests {
             goals.settle(&seen("O17"), now)[0].state,
             State::Met,
             "it held after all"
+        );
+    }
+
+    #[test]
+    fn what_a_goal_waits_for_is_seen_after_it_was_set_on_the_robots_clock() {
+        // The mug O27 still stands in the world model where it was; O90 is one like it, in the
+        // tray since `tray_s`.
+        let at = |now_s: f64, tray_s: u32| Observed {
+            now_s,
+            objects: json!({"objects": [
+                {"id": "O31", "label": "tray", "pose": {"position": {"x": 3.0, "y": 3.0}},
+                 "size": {"x": 0.4, "y": 0.3}},
+                {"id": "O27", "label": "mug", "state": 0, "last_seen": {"sec": 10},
+                 "pose": {"position": {"x": 0.0, "y": 0.0}}},
+                {"id": "O90", "label": "mug", "state": 0, "last_seen": {"sec": tray_s},
+                 "pose": {"position": {"x": 3.0, "y": 3.0}}}]}),
+            ..seen("")
+        };
+        let set = || {
+            let goals = Goals::new(None);
+            let goal = goals
+                .set(
+                    &new(&["inside(O27, O31)"], None),
+                    &at(500.0, 400),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            assert_eq!(goal.state, State::Active, "O90 was there before the goal");
+            goals
+        };
+        let settled =
+            |goals: &Goals, seen: &Observed| goals.settle(seen, SystemTime::now())[0].state;
+        assert_eq!(settled(&set(), &at(700.0, 400)), State::Active);
+        assert_eq!(settled(&set(), &at(700.0, 600)), State::Met);
+        assert_eq!(
+            settled(&set(), &at(90.0, 60)),
+            State::Met,
+            "a simulator started again counts from zero"
         );
     }
 

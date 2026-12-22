@@ -6,13 +6,14 @@
 
 pub mod moveit;
 pub mod nav2;
+mod spots;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nervros_ros::{RobotPort, Transform};
+use nervros_ros::{RobotPort, RosError, Transform};
 use serde_json::{Value, json};
 
 use crate::doctor::Check;
@@ -20,6 +21,8 @@ use crate::places::Places;
 use crate::profile::Profile;
 use crate::tools::Tool;
 use crate::zones::Zones;
+
+pub(crate) use spots::{Spot, locate, stand_at};
 
 /// How long a parameter or a world-model read may take.
 const READ_WAIT: Duration = Duration::from_secs(3);
@@ -179,7 +182,7 @@ impl Goals {
                 let alive = beat == 0 || now_ms().saturating_sub(beat) < BEAT_STALE_MS;
                 drop(goals);
                 if alive {
-                    publisher.send(open_goals(&open));
+                    publisher.send(open_goals(&open, robot.ros_now_s()));
                 }
                 if open.is_empty() {
                     changed.notified().await;
@@ -254,7 +257,7 @@ pub(crate) async fn latched_retrying(
     loop {
         match robot.latched_publisher(topic, msg_type).await {
             Ok(publisher) => return Some(publisher),
-            Err(nervros_ros::RosError::Unsupported(_)) => return None,
+            Err(RosError::Unsupported(_)) => return None,
             Err(e) => {
                 tracing::warn!(%topic, error = %e, retry_s = wait.as_secs(), "a latched publisher failed; trying again");
                 tokio::time::sleep(wait).await;
@@ -267,10 +270,10 @@ pub(crate) async fn latched_retrying(
     }
 }
 
-/// An `OpenGoals` message of `open`.
-fn open_goals(open: &[(String, uuid::Uuid)]) -> Value {
+/// An `OpenGoals` message of `open`, at `now_s` on the robot's clock.
+fn open_goals(open: &[(String, uuid::Uuid)], now_s: f64) -> Value {
     json!({
-        "stamp": crate::stamp_now(),
+        "stamp": nervros_ros::stamp(now_s),
         "client": crate::mission::client_id(),
         "actions": open.iter().map(|(a, _)| a).collect::<Vec<_>>(),
         "goal_ids": open.iter().map(|(_, id)| json!({"uuid": id.as_bytes()})).collect::<Vec<_>>(),
@@ -317,7 +320,7 @@ impl Unfinished {
     }
 
     /// Cancels it now. When the cancel fails, the goal stays open while the cancel is retried.
-    async fn cancel(&mut self) -> Result<(), nervros_ros::RosError> {
+    async fn cancel(&mut self) -> Result<(), RosError> {
         let Some((cancel, open, action)) = self.0.take() else {
             return Ok(());
         };
@@ -449,6 +452,8 @@ pub(crate) struct Parts<'a> {
     pub(crate) ledger: &'a std::path::Path,
     /// The models, for the review.
     pub(crate) llm: &'a Arc<crate::llm::Llm>,
+    /// The installed interfaces, whose fields differ between ROS 2 distributions.
+    pub(crate) schemas: &'a Arc<dyn crate::tools::SchemaSource>,
 }
 
 impl Parts<'_> {
@@ -624,9 +629,7 @@ pub(crate) async fn get_params(
 ) -> Result<Vec<(Value, u64)>, String> {
     // rclcpp warns for each undeclared name it is asked for: only the declared ones are asked,
     // the rest come back unset.
-    let Ok(declared) = declared(robot, node).await else {
-        return get_each(robot, node, names).await;
-    };
+    let declared = declared(robot, node).await?;
     let asked: Vec<String> = names
         .iter()
         .filter(|n| declared.contains(*n))
@@ -738,165 +741,6 @@ pub(crate) async fn set_param(
             result["reason"].as_str().unwrap_or("no reason given")
         ))
     }
-}
-
-/// A point on the map a tool was asked about, and what it is.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Spot {
-    /// In the map frame, metres.
-    pub(crate) x: f64,
-    /// In the map frame, metres.
-    pub(crate) y: f64,
-    /// Which way to face there, when it matters.
-    pub(crate) yaw: Option<f64>,
-    /// What it is, for the operator: a place's or room's name, an object's label.
-    pub(crate) what: String,
-}
-
-/// Where `args` point: `place` (a named place), `room` (an id or name), `object` (an id; the spot
-/// is beside it, toward `from`, about `clear_m` off its box) or `x` and `y` (and `yaw`) on the map.
-///
-/// # Errors
-///
-/// None of them, or one that names nothing known, in words for the model.
-pub(crate) async fn locate(
-    args: &Value,
-    (profile, places, robot): (&Profile, &Places, &dyn RobotPort),
-    from: Option<(f64, f64)>,
-    clear_m: f64,
-) -> Result<Spot, String> {
-    let text = |key: &str| args[key].as_str().map(str::trim).filter(|v| !v.is_empty());
-    let all = places.all();
-    let known = |name: &str| crate::places::find(&all, name).cloned();
-    // A model gives a place's name as an object as often as not.
-    let place = text("place").or_else(|| text("object").filter(|o| known(o).is_some()));
-    if let Some(place) = place {
-        return known(place)
-            .map(|p| Spot {
-                x: p.pose.x,
-                y: p.pose.y,
-                yaw: Some(p.pose.yaw),
-                what: p.name,
-            })
-            .ok_or_else(|| format!("`{place}` is not a known place; list_places names them"));
-    }
-    let world = profile.world.as_ref();
-    if text("room").is_some() && text("object").is_some() {
-        return Err("say a room or an object, not both".to_owned());
-    }
-    // A world model that does not answer is not one without the room or the object.
-    let silent = |e: nervros_ros::RosError| format!("the world model did not answer: {e}");
-    if let Some(room) = text("room") {
-        let Some(topic) = world.and_then(|w| w.rooms.as_ref()) else {
-            return Err("this robot has no world model with rooms".to_owned());
-        };
-        let rooms = robot
-            .latest(&topic.topic, &topic.msg_type, READ_WAIT)
-            .await
-            .map_err(silent)?;
-        let found = rooms["rooms"].as_array().into_iter().flatten().find(|r| {
-            ["id", "name", "type"].iter().any(|k| {
-                r[k].as_str()
-                    .is_some_and(|v| crate::places::same_words(v, room))
-            })
-        });
-        let Some(found) = found else {
-            return Err(format!(
-                "the world model has no room `{room}`; list_places names them"
-            ));
-        };
-        let c = &found["centroid"];
-        return match (c["x"].as_f64(), c["y"].as_f64()) {
-            (Some(x), Some(y)) => Ok(Spot {
-                x,
-                y,
-                yaw: None,
-                what: crate::places::room_label(found).unwrap_or(room).to_owned(),
-            }),
-            _ => Err(format!("the world model gives `{room}` no centre")),
-        };
-    }
-    if let Some(id) = text("object") {
-        let Some(topic) = world.and_then(|w| w.objects.as_ref()) else {
-            return Err("this robot has no world model with objects".to_owned());
-        };
-        let objects = robot
-            .latest(&topic.topic, &topic.msg_type, READ_WAIT)
-            .await
-            .map_err(silent)?;
-        return beside(&objects, id, (from, robot.ros_now_s()), clear_m);
-    }
-    match (args["x"].as_f64(), args["y"].as_f64()) {
-        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Ok(Spot {
-            x,
-            y,
-            yaw: args["yaw"].as_f64().filter(|v| v.is_finite()),
-            what: format!("({x:.2}, {y:.2})"),
-        }),
-        _ => Err("say where: a place, a room, an object, or x and y on the map".to_owned()),
-    }
-}
-
-/// The world model's state for an object it removed (`WorldObject.STATE_REMOVED`).
-const REMOVED_STATE: u64 = 2;
-
-/// The spot beside object `id` of the world model's `objects`, on the side toward `from`, about
-/// `clear_m` off its box: its own centre is occupied. `now_s` is on the robot's ROS clock, as the
-/// world model's stamps are.
-pub(crate) fn beside(
-    objects: &Value,
-    id: &str,
-    (from, now_s): (Option<(f64, f64)>, f64),
-    clear_m: f64,
-) -> Result<Spot, String> {
-    let found = objects["objects"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|o| o["id"].as_str() == Some(id));
-    let Some(found) = found else {
-        return Err(format!(
-            "the world model has no object `{id}`; find_objects gives ids"
-        ));
-    };
-    if found["state"].as_u64() == Some(REMOVED_STATE) {
-        return Err(format!(
-            "the world model removed `{id}`: it is no longer there; find_objects gives ids"
-        ));
-    }
-    let p = &found["pose"]["position"];
-    let (Some(ox), Some(oy)) = (p["x"].as_f64(), p["y"].as_f64()) else {
-        return Err(format!("`{id}` has no position in the world model"));
-    };
-    let size = &found["size"];
-    let half = size["x"]
-        .as_f64()
-        .unwrap_or(0.0)
-        .hypot(size["y"].as_f64().unwrap_or(0.0))
-        / 2.0;
-    // Beside it on the side it is seen from: its own centre is occupied.
-    let (fx, fy) = from.unwrap_or((ox - 1.0, oy));
-    let (dx, dy) = (fx - ox, fy - oy);
-    let d = dx.hypot(dy).max(1e-6);
-    let off = half + clear_m;
-    let label = found["label"]
-        .as_str()
-        .filter(|l| !l.is_empty())
-        .unwrap_or(id);
-    // Where it was when last seen: an old sighting says so.
-    let seen_s = crate::stamp_s(&found["last_seen"]);
-    let age_h = (now_s - seen_s) / 3600.0;
-    let what = if seen_s > 0.0 && age_h >= 1.0 {
-        format!("{label}, as last seen {age_h:.0} h ago")
-    } else {
-        label.to_owned()
-    };
-    Ok(Spot {
-        x: ox + dx / d * off,
-        y: oy + dy / d * off,
-        yaw: Some((-dy).atan2(-dx)),
-        what,
-    })
 }
 
 /// A pose in the map frame for a goal: `geometry_msgs/msg/PoseStamped` as JSON.
@@ -1051,24 +895,6 @@ mod tests {
         assert_eq!(ended.status, nervros_ros::GoalStatus::Canceled);
     }
 
-    #[tokio::test]
-    async fn a_place_named_as_an_object_is_the_place() {
-        let profile: Profile = toml::from_str(
-            "[robot]\nname = \"x\"\n[models]\nfile = \"m.toml\"\n[[place]]\nname = \"office_desk_tray\"\npose = { x = 5.0, y = -4.0, yaw = 0.5 }\n",
-        )
-        .unwrap();
-        let places = crate::places::Places::new(&profile, None);
-        let robot = nervros_ros::fake::FakeRobot::new();
-        let ctx = (&profile, places.as_ref(), &robot as &dyn RobotPort);
-        let spot = locate(&json!({"object": "office_desk_tray"}), ctx, None, 0.3)
-            .await
-            .unwrap();
-        assert_eq!(
-            (spot.x, spot.y, spot.what.as_str()),
-            (5.0, -4.0, "office_desk_tray")
-        );
-    }
-
     #[test]
     fn the_stacks_procedures_read_as_skills() {
         for text in [
@@ -1108,26 +934,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parameters_are_read_one_by_one_when_one_is_not_declared() {
-        // As rclcpp does: no values at all when any name asked for is not declared.
-        let robot = nervros_ros::fake::FakeRobot::new().with_service("/n/get_parameters", |req| {
-            let names = req["names"].as_array().cloned().unwrap_or_default();
-            let declared = |n: &Value| n == "a" || n == "b";
-            if !names.iter().all(declared) {
-                return Ok(json!({"values": []}));
-            }
-            let values: Vec<Value> = names
-                .iter()
-                .map(|n| json!({"type": 4, "string_value": n}))
-                .collect();
-            Ok(json!({"values": values}))
-        });
-        let names = ["a".to_owned(), "nope".to_owned(), "b".to_owned()];
+    async fn parameters_are_read_one_by_one_when_one_has_no_value() {
+        // As rclcpp does: no values at all when any name asked for has none.
+        let robot = nervros_ros::fake::FakeRobot::new()
+            .with_service("/n/list_parameters", |_| {
+                Ok(json!({"result": {"names": ["a", "b", "empty"], "prefixes": []}}))
+            })
+            .with_service("/n/get_parameters", |req| {
+                let names = req["names"].as_array().cloned().unwrap_or_default();
+                if names.iter().any(|n| n == "empty") {
+                    return Ok(json!({"values": []}));
+                }
+                let values: Vec<Value> = names
+                    .iter()
+                    .map(|n| json!({"type": 4, "string_value": n}))
+                    .collect();
+                Ok(json!({"values": values}))
+            });
+        let names = ["a", "empty", "nope", "b"].map(str::to_owned);
         let got = get_params(&robot, "/n", &names).await.unwrap();
+        let unset = (Value::Null, 0);
         assert_eq!(
             got,
-            vec![(json!("a"), 4), (Value::Null, 0), (json!("b"), 4)]
+            vec![(json!("a"), 4), unset.clone(), unset, (json!("b"), 4)]
         );
+        let asked = robot
+            .calls()
+            .iter()
+            .any(|(_, r)| r.to_string().contains("nope"));
+        assert!(!asked, "rclcpp warns of a name it does not know");
+    }
+
+    #[tokio::test]
+    async fn a_node_that_lists_no_parameters_is_not_asked_for_their_values() {
+        let robot = nervros_ros::fake::FakeRobot::new()
+            .with_service("/n/get_parameters", |_| Ok(json!({"values": []})));
+        let why = get_params(&robot, "/n", &["a".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(why.contains("/n did not list its parameters"), "{why}");
+        assert!(robot.calls().is_empty());
     }
 
     #[test]

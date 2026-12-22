@@ -104,7 +104,7 @@ impl Gui {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add(ReButton::new("Go there").small().blue())
-                        .on_hover_text("Plan the walk now; you approve it before the robot moves")
+                        .on_hover_text("Plan the way there; you approve it before the robot moves")
                         .clicked()
                     {
                         actions.push(Action::Send(Command::Run {
@@ -281,7 +281,7 @@ impl Gui {
 /// A plan that walks to a room or an object of the world model.
 pub(super) fn walk_to_target(id: &str, what: &str) -> Value {
     serde_json::json!({
-        "intent": format!("walk to {what}"),
+        "intent": format!("go to {what}"),
         "steps": [{"skill": "GoToPlace", "args": [{"name": "place", "value": id}]}]
     })
 }
@@ -297,7 +297,7 @@ pub(super) fn walk_to_point(x: f32, y: f32, from: Option<crate::robot::Pose>) ->
         }
     });
     serde_json::json!({
-        "intent": format!("walk to x {x:.2}, y {y:.2}"),
+        "intent": format!("go to x {x:.2}, y {y:.2}"),
         "steps": [{"skill": "GoToPose", "args": [
             {"name": "station", "value": format!("{x:.2};{y:.2};{yaw:.3}")}
         ]}]

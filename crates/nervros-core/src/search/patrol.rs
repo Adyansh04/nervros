@@ -45,7 +45,7 @@ impl PatrolTool {
     pub fn new(missions: Arc<Missions>, jobs: Arc<Jobs>) -> Self {
         let spec = ToolSpec::new(
             "patrol",
-            "Inspects a round of places on its own: walks to each, looks around it with a full \
+            "Inspects a round of places on its own: goes to each, looks around it with a full \
              turn on the spot where the robot has one, then reports what it saw in each room and what moved or went \
              missing meanwhile: for \"check on the apartment\" or \"is everything where it \
              should be?\". The places are names from list_places, or room or object ids. Runs \
@@ -382,7 +382,7 @@ impl Tool for PatrolTool {
         // GoToPlace is the planner's, folded over the navigation skills the catalog has.
         if !catalog.can_travel() {
             return ToolOutcome::failed(
-                "this robot cannot walk a round: it has no navigation skill",
+                "this robot cannot go on a round: it has no navigation skill",
             );
         }
         // A look around needs the profile's turn on the spot, approved with the walks.

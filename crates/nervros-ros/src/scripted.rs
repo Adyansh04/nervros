@@ -271,7 +271,9 @@ impl Motion {
 
     /// Moves the robot in `tf` to the last pose `goal` names, as a walk there would.
     fn walk_to(&self, tf: &Mutex<TfBuffer>, goal: &Value) {
-        let last = goal["poses"].as_array().and_then(|l| l.last());
+        // A route's poses are a bare list, or in a `nav_msgs/Goals` since ROS 2 Kilted.
+        let route = [&goal["poses"], &goal["poses"]["goals"]];
+        let last = route.iter().find_map(|list| list.as_array()?.last());
         let Some(stamped) = last.or_else(|| goal.get("pose")) else {
             return;
         };
@@ -921,6 +923,12 @@ mod tests {
         };
         send("/through", json!({"poses": [pose(1.0), pose(2.0)]})).await;
         assert!((robot.transform("map", "base").unwrap().planar().0 - 2.0).abs() < 1e-9);
+        send(
+            "/through",
+            json!({"poses": {"goals": [pose(4.0), pose(3.0)]}}),
+        )
+        .await;
+        assert!((robot.transform("map", "base").unwrap().planar().0 - 3.0).abs() < 1e-9);
         send("/to", json!({"pose": pose(5.0)})).await;
         assert!((robot.transform("map", "base").unwrap().planar().0 - 5.0).abs() < 1e-9);
         // A pose without its orientation is none: the walk goes nowhere, not to the origin.

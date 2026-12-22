@@ -18,6 +18,8 @@ pub(super) const REMOVED: Color32 = Color32::from_rgb(225, 85, 70);
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct World {
+    /// Where it is saved: another folder is another world.
+    pub(super) directory: String,
     pub(super) map: MapMeta,
     pub(super) rooms: Vec<Room>,
     pub(super) objects: Vec<Object>,
@@ -27,6 +29,8 @@ pub(crate) struct World {
     pub(super) can_undo: bool,
     pub(super) can_redo: bool,
     pub(super) unsaved: u64,
+    /// canopy has saved a newer world than the one the edits not saved are on.
+    pub(super) newer_saved: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -36,6 +40,17 @@ pub(super) struct MapMeta {
     pub(super) origin: [f64; 2],
     pub(super) width: u32,
     pub(super) height: u32,
+    /// The floor plan's checksum: another one is another picture.
+    pub(super) crc: u32,
+}
+
+impl MapMeta {
+    /// Its top left and bottom right corners on the map, m.
+    pub(super) fn corners(&self) -> [[f64; 2]; 2] {
+        let [x, y] = self.origin;
+        let (w, h) = (f64::from(self.width), f64::from(self.height));
+        [[x, y + h * self.resolution], [x + w * self.resolution, y]]
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

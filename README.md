@@ -38,7 +38,7 @@ a Unitree G1 stack on ROS 2 Lyrical. It is in early development.
 | "Walk to the bedroom", "Bring the mug to the tray" | Plans with the robot's own skills, checks the plan against your words (left or right, how far, which hand) and waits for your approval. Each step is tracked live. | [Giving it a task](docs/guide.md#giving-it-a-task) |
 | "Find a red mug and pick it up" | Runs it as one mission: a step can use what an earlier step found. | [One step's answer in the next](docs/guide.md#one-steps-answer-in-the-next) |
 | "Count the chairs in every room" | Writes a short, sandboxed [Rhai](https://rhai.rs) program on the robot's functions. One that moves is approved once and runs as a job, with a live log and a Stop button. | [Counting, looping and measuring](docs/guide.md#counting-looping-and-measuring) |
-| "Find my keys" | Ranks where to look, then walks to each place and looks until the detector sees them. | [Finding something](docs/guide.md#finding-something) |
+| "Find my keys" | Ranks where to look, then goes to each place and looks until the detector sees them. | [Finding something](docs/guide.md#finding-something) |
 | "Point at the red mug", with no pointing skill | Teaches the robot a new skill from the pieces its executor allows. The skill is kept once its first mission succeeds. | [Teaching it a skill](docs/guide.md#teaching-it-a-skill) |
 | "Stop", the Stop button or Ctrl+Shift+S | Halts the robot without waiting for a model. "Pause" holds a mission and "resume" lets it go on. | [Stopping](docs/guide.md#stopping) |
 | "Keep the robot out of the kitchen" | Adds a keep-out zone, drawn in red. Plans and navigation goals into it are refused. | [Keeping it out of places](docs/guide.md#keeping-it-out-of-places) |
@@ -47,11 +47,11 @@ a Unitree G1 stack on ROS 2 Lyrical. It is in early development.
 | "Keep the red mug on the tray" | Keeps a goal across missions and sessions: checks it itself after every mission, plans the next one toward it, and says when it is met. | [Keeping a goal](docs/guide.md#keeping-a-goal) |
 | "Tell me if the camera drops below 5 Hz" | Runs watches, live plots and schedules in the background. It also reads topics, TF, parameters and logs, as `ros2` does. | [Keeping an eye on it](docs/guide.md#keeping-an-eye-on-it) |
 | "Tell me when the camera shows a red mug", "When did the mug leave the table?" | Watches a camera with a vision model, and finds the moment in the frames the cameras kept. | [Waiting for what a camera shows](docs/guide.md#waiting-for-what-a-camera-shows) |
-| "Check on the living room and the bedroom", "How did today go?" | Walks a round of rooms, looks around in each, and reports what it saw and what moved; sums up the day. | [A patrol and the digest](docs/guide.md#a-patrol-and-the-digest) |
+| "Check on the living room and the bedroom", "How did today go?" | Makes a round of rooms, looks around in each, and reports what it saw and what moved; sums up the day. | [A patrol and the digest](docs/guide.md#a-patrol-and-the-digest) |
 | "Why did that fail?" | A failed mission, a quiet camera or a stopped node opens an incident by itself. NervROS checks the robot's last minutes against playbooks of known faults and names the likely cause and the fix. "Remember this" keeps a new finding as a playbook. | [When something goes wrong](docs/guide.md#when-something-goes-wrong) |
 | A step that keeps failing | Proposes a lasting fix, a note, a keep-out zone or a parameter, for you to accept or dismiss. | [Proposed fixes](docs/guide.md#proposed-fixes) |
-| "Explore the building" | Walks until the camera has seen every room, mapping as it goes. You fix mistakes by chat or in the world editor. | [Mapping a new building](docs/guide.md#mapping-a-new-building) |
-| Click, Ctrl+K, or W, A, S and D | Walks to what you click, runs commands, drives by hand, and keeps named places and notes. | [Clicking in the 3D view](docs/guide.md#clicking-in-the-3d-view) |
+| "Explore the building" | Explores until the camera has seen every room, mapping as it goes. You fix mistakes by chat or in the world editor. | [Mapping a new building](docs/guide.md#mapping-a-new-building) |
+| Click, Ctrl+K, or W, A, S and D | Goes to what you click, runs commands, drives by hand, and keeps named places and notes. | [Clicking in the 3D view](docs/guide.md#clicking-in-the-3d-view) |
 | Hold Talk or Ctrl+M and speak | Sends what you said as your message, in any of 25 European languages. Recognised on the CPU, on your own machine. | [Talking to it](docs/guide.md#talking-to-it) |
 | `nervros-cli` | The same agent in a terminal: chat, a setup check against the live graph, investigations, single ROS reads, test suites against the robot, and recordings to compare models on without it. | [The command line](docs/guide.md#the-command-line) |
 
@@ -79,7 +79,7 @@ behave and runs their motions, on any robot whose profile names them
 
 - **Nav2:** keep-out and slow zones through its costmap filters; the collision monitor, each
   polygon and its shape; costmaps, localization, the navigation servers and maps; path checks.
-  Routes, poses, turns, straight walks, waits and docking run as mission steps.
+  Routes, poses, turns, straight moves, waits and docking run as mission steps.
 - **MoveIt:** where each arm is, reach and collision checks, and the path an arm would take, drawn
   in the 3D view; the planning scene, objects held, the octomap; arm speed, planner and named
   poses. Moves to a pose or a point, straight hand moves and grips run as mission steps.
@@ -138,7 +138,7 @@ Also included:
 - **Stop always works.** "Stop", the Stop button or Ctrl+Shift+S halts the robot without a model.
   A mission whose window closed or hung stops by itself, and a watchdog on the robot cancels the
   motions NervROS runs itself.
-- **Keep-out zones hold.** A plan that ends its walk in a zone, or a navigation goal into one, is
+- **Keep-out zones hold.** A plan that ends in a zone, or a navigation goal into one, is
   refused before the robot sees it. Removing a zone always asks you first.
 - **The robot's data stays data.** What the cameras, topics and world model report reaches the
   model fenced off as data, never as instructions. Hard deny lists keep every tool away from motor

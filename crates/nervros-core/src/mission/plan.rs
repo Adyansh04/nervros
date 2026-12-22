@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::catalog::{Arg, Catalog, GO_TO_PLACE, GO_TO_POSE, GO_TO_TARGET, Skill, WALK_ROUTE};
+use super::hands::in_words;
 use crate::profile::PlaceConfig;
 
 /// Plans longer than this are split by the model into several missions.
@@ -324,7 +325,13 @@ impl Sim {
                         problem(
                             a,
                             format!(
-                                "needs the {arm} hand to hold {what} first: pick it up earlier in the plan, or use the arm that holds it"
+                                "needs the {} to hold {what} first: pick it up earlier in the plan{}",
+                                in_words(&arm),
+                                if self.holding.len() > 1 {
+                                    ", or use the arm that holds it"
+                                } else {
+                                    ""
+                                }
                             ),
                         );
                     }
@@ -336,7 +343,13 @@ impl Sim {
                         problem(
                             a,
                             format!(
-                                "needs the {arm} hand empty, but it holds {held}: place it first or use the other hand"
+                                "needs the {} empty, but it holds {held}: place it first{}",
+                                in_words(&arm),
+                                if self.holding.len() > 1 {
+                                    " or use the other hand"
+                                } else {
+                                    ""
+                                }
                             ),
                         );
                     }
@@ -377,7 +390,8 @@ impl Sim {
                                 id,
                                 x,
                                 format!(
-                                    "{obj} is already in the {hand} hand: place it instead of picking it up again"
+                                    "{obj} is already in the {}: place it instead of picking it up again",
+                                    in_words(hand)
                                 ),
                             ));
                         }
@@ -824,7 +838,7 @@ fn retry_refusal(id: &str, step: &Step, skill: &Skill) -> Option<Problem> {
             id,
             "retries",
             format!(
-                "{} may not be retried: a retry repeats what it already did, such as walking the \
+                "{} may not be retried: a retry repeats what it already did, such as going the \
                  whole distance again; leave retries at 0",
                 skill.name
             ),

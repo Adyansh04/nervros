@@ -84,6 +84,16 @@ impl WorldEditor {
                 }
             });
         }
+        if world.newer_saved {
+            ui.label(
+                RichText::new(
+                    "canopy has saved a newer world. Save puts these edits on it; Reload shows it \
+                     without them.",
+                )
+                .small()
+                .color(SUSPECT),
+            );
+        }
         if let Some((text, error)) = status {
             let colour = if error { REMOVED } else { theme::DIM };
             ui.label(RichText::new(text).small().color(colour));

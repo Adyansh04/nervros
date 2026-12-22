@@ -9424,7 +9424,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "r2r"
 version = "0.9.7"
-source = "git+https://github.com/Adyansh04/r2r?branch=lyrical#cd1928f37b8ae7b620c15b1bc7a00f8358270b5f"
+source = "git+https://github.com/Adyansh04/r2r?branch=lyrical#aa443ffc2387bb8be9433790abca79a12a1ec70b"
 dependencies = [
  "force-send-sync",
  "futures",
@@ -9451,7 +9451,7 @@ dependencies = [
 [[package]]
 name = "r2r_actions"
 version = "0.9.7"
-source = "git+https://github.com/Adyansh04/r2r?branch=lyrical#cd1928f37b8ae7b620c15b1bc7a00f8358270b5f"
+source = "git+https://github.com/Adyansh04/r2r?branch=lyrical#aa443ffc2387bb8be9433790abca79a12a1ec70b"
 dependencies = [
  "bindgen",
  "r2r_common",
@@ -9462,7 +9462,7 @@ dependencies = [
 [[package]]
 name = "r2r_common"
 version = "0.9.7"
-source = "git+https://github.com/Adyansh04/r2r?branch=lyrical#cd1928f37b8ae7b620c15b1bc7a00f8358270b5f"
+source = "git+https://github.com/Adyansh04/r2r?branch=lyrical#aa443ffc2387bb8be9433790abca79a12a1ec70b"
 dependencies = [
  "bindgen",
  "os_str_bytes",
@@ -9473,7 +9473,7 @@ dependencies = [
 [[package]]
 name = "r2r_macros"
 version = "0.9.7"
-source = "git+https://github.com/Adyansh04/r2r?branch=lyrical#cd1928f37b8ae7b620c15b1bc7a00f8358270b5f"
+source = "git+https://github.com/Adyansh04/r2r?branch=lyrical#aa443ffc2387bb8be9433790abca79a12a1ec70b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9483,7 +9483,7 @@ dependencies = [
 [[package]]
 name = "r2r_msg_gen"
 version = "0.9.7"
-source = "git+https://github.com/Adyansh04/r2r?branch=lyrical#cd1928f37b8ae7b620c15b1bc7a00f8358270b5f"
+source = "git+https://github.com/Adyansh04/r2r?branch=lyrical#aa443ffc2387bb8be9433790abca79a12a1ec70b"
 dependencies = [
  "bindgen",
  "force-send-sync",
@@ -9500,7 +9500,7 @@ dependencies = [
 [[package]]
 name = "r2r_rcl"
 version = "0.9.7"
-source = "git+https://github.com/Adyansh04/r2r?branch=lyrical#cd1928f37b8ae7b620c15b1bc7a00f8358270b5f"
+source = "git+https://github.com/Adyansh04/r2r?branch=lyrical#aa443ffc2387bb8be9433790abca79a12a1ec70b"
 dependencies = [
  "bindgen",
  "paste",
@@ -14286,7 +14286,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.5",
  "windows-sys 0.61.2",

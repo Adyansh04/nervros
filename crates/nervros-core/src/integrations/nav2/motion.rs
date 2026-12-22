@@ -11,17 +11,21 @@ use nervros_ros::{GoalResult, GoalStatus, RobotPort};
 use serde_json::{Value, json};
 
 use super::Nav2Config;
+use super::shapes::{self, Shapes};
 use crate::builtins::triple;
 use crate::integrations::{
-    Again, Control, Goals, NativeSkill, Spot, beside, locate, run_goal, stamped, turns,
+    Again, Control, Goals, NativeSkill, Spot, run_goal, stamped, stand_at, turns,
 };
 use crate::mission::catalog::GO_TO_PLACE;
 use crate::places::Places;
 use crate::profile::Profile;
 use crate::zones::Zones;
 
-/// How far from an object's box a walk to it stops.
-const BESIDE_M: f64 = 0.5;
+/// The action that goes through poses without stopping, and its type.
+pub(super) const THROUGH_POSES: (&str, &str) = (
+    "navigate_through_poses",
+    "nav2_msgs/action/NavigateThroughPoses",
+);
 const READ_WAIT: Duration = Duration::from_secs(3);
 /// The longest a single walk or route may take.
 const WALK_S: f64 = 240.0;
@@ -62,6 +66,7 @@ pub(super) struct Motions {
     places: Arc<Places>,
     goals: Arc<Goals>,
     zones: Arc<Zones>,
+    shapes: Shapes,
     /// Where a walk's goal or route is drawn while it runs.
     session: OnceLock<crate::session::SessionHandle>,
 }
@@ -73,6 +78,7 @@ impl Motions {
         config: &Nav2Config,
         profile: &Profile,
         (robot, places, goals, zones): (Arc<dyn RobotPort>, Arc<Places>, &Arc<Goals>, Arc<Zones>),
+        shapes: Shapes,
     ) -> (Arc<Self>, Vec<Arc<dyn NativeSkill>>) {
         let world = profile
             .world
@@ -85,6 +91,7 @@ impl Motions {
             places,
             goals: Arc::clone(goals),
             zones,
+            shapes,
             session: OnceLock::new(),
         });
         let mut kinds = vec![
@@ -173,7 +180,7 @@ impl Motions {
         // A route's edges are the graph's, which Nav2's keep-out filter never sees.
         if let Some(zone) = self.crossed(path, &goal) {
             return Err(format!(
-                "the route graph's way there would {zone}: walk with {GO_TO_PLACE}, which plans \
+                "the route graph's way there would {zone}: go with {GO_TO_PLACE}, which plans \
                  around it"
             ));
         }
@@ -182,12 +189,8 @@ impl Motions {
             .map(|(x, y, yaw)| self.pose(x, y, yaw))
             .collect();
         poses.push(goal);
-        let through = json!({"poses": poses, "behavior_tree": ""});
-        let types = (
-            "navigate_through_poses",
-            "nav2_msgs/action/NavigateThroughPoses",
-        );
-        self.send(types, through, ctl, Some(&route_left))
+        let through = self.shapes.route(poses);
+        self.send(THROUGH_POSES, through, ctl, Some(&route_left))
             .await
             .map(|_| ())
     }
@@ -199,7 +202,7 @@ impl Motions {
         let speed = self.config.drive_speed_mps.abs();
         if !speed.is_finite() || speed <= 0.0 || metres.abs() <= 0.0 {
             return Err(format!(
-                "a straight walk needs a distance and a speed above 0 m/s, not {metres} m at \
+                "a straight move needs a distance and a speed above 0 m/s, not {metres} m at \
                  {speed} m/s (`drive_speed_mps`)"
             ));
         }
@@ -223,7 +226,7 @@ impl Motions {
         );
         match self.zones.at(x, y) {
             Some(zone) => Err(format!(
-                "the walk would end at ({x:.1}, {y:.1}), {}",
+                "the way would end at ({x:.1}, {y:.1}), {}",
                 zone.kept_from()
             )),
             None => Ok(()),
@@ -267,7 +270,7 @@ impl Motions {
     async fn target(&self, target: &str) -> Result<(Spot, String), String> {
         let here = self.here().map(|(x, y, _)| (x, y));
         let ctx = (&self.profile, self.places.as_ref(), self.robot.as_ref());
-        if let Ok(spot) = locate(&json!({"place": target}), ctx, here, BESIDE_M).await {
+        if let Ok(spot) = stand_at(&json!({"place": target}), ctx, here).await {
             return Ok((spot, target.to_owned()));
         }
         let world = self.profile.world.as_ref();
@@ -278,7 +281,7 @@ impl Motions {
                 .await
                 .unwrap_or(Value::Null);
             if let Some(id) = named(&rooms["rooms"], target, &["id", "name", "type"]) {
-                let spot = locate(&json!({"room": id}), ctx, here, BESIDE_M).await?;
+                let spot = stand_at(&json!({"room": id}), ctx, here).await?;
                 return Ok((spot, id));
             }
         }
@@ -291,7 +294,7 @@ impl Motions {
             let id = named(&objects["objects"], target, &["id"])
                 .or_else(|| nearest(&objects["objects"], target, here));
             if let Some(id) = id {
-                let spot = beside(&objects, &id, (here, self.robot.ros_now_s()), BESIDE_M)?;
+                let spot = stand_at(&json!({"object": id}), ctx, here).await?;
                 return Ok((spot, id));
             }
         }
@@ -312,7 +315,7 @@ impl Motions {
         {
             let mut spot = Err(String::new());
             for key in ["place", "room"] {
-                spot = locate(&json!({key: name}), ctx, from, BESIDE_M).await;
+                spot = stand_at(&json!({key: name}), ctx, from).await;
                 if spot.is_ok() {
                     break;
                 }
@@ -350,7 +353,7 @@ fn named(things: &Value, wanted: &str, keys: &[&str]) -> Option<String> {
     })
 }
 
-/// The id of the object labelled `label` nearest `from`.
+/// The id of the object labelled `label` nearest `from`, one in a hand only when there is no other.
 fn nearest(objects: &Value, label: &str, from: Option<(f64, f64)>) -> Option<String> {
     let (fx, fy) = from.unwrap_or_default();
     objects
@@ -364,10 +367,11 @@ fn nearest(objects: &Value, label: &str, from: Option<(f64, f64)>) -> Option<Str
         .filter_map(|o| {
             let p = &o["pose"]["position"];
             let d = (p["x"].as_f64()? - fx).hypot(p["y"].as_f64()? - fy);
-            Some((d, o["id"].as_str()?.to_owned()))
+            let held = !crate::text(o, "held_by").is_empty();
+            Some((held, d, o["id"].as_str()?.to_owned()))
         })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, id)| id)
+        .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+        .map(|(_, _, id)| id)
 }
 
 /// A walk's drawing, cleared however the walk ends.
@@ -446,7 +450,7 @@ impl NativeSkill for Native {
         let (name, description, args, outputs, effects, resources, max) = match self.kind {
             Kind::GoToPose => (
                 "GoToPose",
-                "Walk to a fixed place given as coordinates in the map frame, then turn to face \
+                "Go to a fixed place given as coordinates in the map frame, then turn to face \
                  the given heading. Use it for a named place whose coordinates are known.",
                 json!([{"name": "station", "type": "string", "format": "station",
                         "description": "Where to stand and face, as x;y;yaw in the map frame, metres and radians, such as 4.30;-5.60;1.5708."}]),
@@ -457,22 +461,22 @@ impl NativeSkill for Native {
             ),
             Kind::GoToTarget => (
                 "GoToTarget",
-                "Walk to a room or an object in the world model and stop facing it. Given what an \
-                 object is rather than its id, it walks to the nearest one, and target_id says \
+                "Go to a room or an object in the world model and stop facing it. Given what an \
+                 object is rather than its id, it goes to the nearest one, and target_id says \
                  which it was.",
                 json!([{"name": "target", "type": "world_id", "format": "phrase",
                         "description": "The id of a room or an object in the world model, such as R2 or O17; or a room's name, or what an object is in plain words, for the nearest one."}]),
                 json!([{"name": "target_id", "type": "world_id",
-                        "description": "The id of the room or object it walked to."}]),
+                        "description": "The id of the room or object it went to."}]),
                 json!(["near(target)"]),
                 base,
                 WALK_S,
             ),
             Kind::WalkRoute => (
                 "WalkRoute",
-                "Walk through named places or rooms in order without stopping at each, and stop \
+                "Go through named places or rooms in order without stopping at each, and stop \
                  at the last one. Use it for \"go through the hallway to the kitchen\" or a round \
-                 of several places; to stop and do something at a place, walk to it on its own.",
+                 of several places; to stop and do something at a place, go to it on its own.",
                 json!([{"name": "places", "type": "string",
                         "description": "The places or rooms to pass through, in order, separated by commas, such as hallway, kitchen."}]),
                 json!([]),
@@ -482,13 +486,13 @@ impl NativeSkill for Native {
             ),
             Kind::WalkGraph => (
                 "WalkGraph",
-                "Walk to a room or an object along the robot's route graph, its fixed lanes, \
+                "Go to a room or an object along the robot's route graph, its fixed lanes, \
                  rather than the shortest way Nav2 would plan: for \"keep to the lanes\" or \
-                 \"take the marked route\". Otherwise use the ordinary walk.",
+                 \"take the marked route\". Otherwise use GoToPlace.",
                 json!([{"name": "target", "type": "world_id", "format": "phrase",
                         "description": "The id of a room or an object in the world model, such as R2 or O17; or what it is."}]),
                 json!([{"name": "target_id", "type": "world_id",
-                        "description": "The id of the room or object it walked to."}]),
+                        "description": "The id of the room or object it went to."}]),
                 json!(["near(target)"]),
                 base,
                 WALK_S,
@@ -506,14 +510,14 @@ impl NativeSkill for Native {
             ),
             Kind::WalkStraight => (
                 "WalkStraight",
-                "Walk straight forward or backward by a set distance and stop, without turning. \
+                "Move straight forward or backward by a set distance and stop, without turning. \
                  Use it for small exact moves such as \"back up half a metre\"; to get to a place \
-                 walk to it. It stops short and fails when something is in the way.",
+                 go to it. It stops short and fails when something is in the way.",
                 json!([
                     {"name": "direction", "type": "string", "enum": ["forward", "backward"],
-                     "description": "Which way to walk, relative to where the robot faces."},
+                     "description": "Which way to move, relative to where the robot faces."},
                     {"name": "distance_m", "type": "string", "format": "number", "min": 0.1, "max": STRAIGHT_MAX_M,
-                     "description": "How far to walk, in metres; always positive."},
+                     "description": "How far to move, in metres; always positive."},
                 ]),
                 json!([]),
                 json!([]),
@@ -533,7 +537,7 @@ impl NativeSkill for Native {
             ),
             Kind::Dock => (
                 "Dock",
-                "Walk to a dock and dock onto it, to charge.",
+                "Go to a dock and dock onto it, to charge.",
                 json!([{"name": "dock", "type": "string", "format": "id",
                         "description": "The dock's id in the robot's docking database."}]),
                 json!([]),
@@ -562,8 +566,8 @@ impl NativeSkill for Native {
         let name = |n: &str| self.shared.config.name(n);
         match self.kind {
             Kind::GoToPose | Kind::GoToTarget => vec![name("navigate_to_pose")],
-            Kind::WalkRoute => vec![name("navigate_through_poses")],
-            Kind::WalkGraph => vec![name("compute_route"), name("navigate_through_poses")],
+            Kind::WalkRoute => vec![name(THROUGH_POSES.0)],
+            Kind::WalkGraph => vec![name("compute_route"), name(THROUGH_POSES.0)],
             Kind::TurnInPlace => vec![name("spin")],
             Kind::WalkStraight => vec![name("drive_on_heading")],
             Kind::Wait => Vec::new(),
@@ -581,7 +585,7 @@ impl NativeSkill for Native {
                 (
                     Some(at),
                     Vec::new(),
-                    "walks there along Nav2's path".to_owned(),
+                    "goes there along Nav2's path".to_owned(),
                 )
             }
             Kind::GoToTarget | Kind::WalkGraph => {
@@ -592,13 +596,13 @@ impl NativeSkill for Native {
                 } else {
                     ""
                 };
-                let note = format!("walks to {}{how}", spot.what);
+                let note = format!("goes to {}{how}", spot.what);
                 (Some(at), Vec::new(), note)
             }
             Kind::WalkRoute => {
                 let route = m.route(arg("places")).await.ok()?;
                 let note = format!(
-                    "walks through {} without stopping; Nav2 plans the way between",
+                    "goes through {} without stopping; Nav2 plans the way between",
                     arg("places")
                 );
                 (route.last().copied(), route, note)
@@ -665,12 +669,8 @@ impl NativeSkill for Native {
                     .into_iter()
                     .map(|(x, y, yaw)| m.pose(x, y, yaw))
                     .collect();
-                let goal = json!({"poses": poses, "behavior_tree": ""});
-                let types = (
-                    "navigate_through_poses",
-                    "nav2_msgs/action/NavigateThroughPoses",
-                );
-                m.send(types, goal, ctl, Some(&route_left)).await?;
+                let goal = m.shapes.route(poses);
+                m.send(THROUGH_POSES, goal, ctl, Some(&route_left)).await?;
                 if let Some((x, y, yaw)) = end {
                     m.walk(m.pose(x, y, yaw), ctl).await?;
                 }
@@ -764,13 +764,11 @@ fn along_lane(path: &Value) -> Vec<(f64, f64, f64)> {
 
 /// Resumed, a route walks on through the places it had not reached.
 fn route_left(goal: &Value, fb: &Value) -> Value {
-    let all = goal["poses"].as_array().cloned().unwrap_or_default();
     let left = fb["number_of_poses_remaining"]
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(all.len())
-        .clamp(1, all.len().max(1));
-    json!({"poses": all[all.len().saturating_sub(left)..], "behavior_tree": ""})
+        .unwrap_or(usize::MAX);
+    shapes::last_of(goal.clone(), left)
 }
 
 /// A `Spin` goal of `radians`, positive left.
@@ -836,6 +834,7 @@ async fn wait(mut left: Duration, ctl: &Control) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrations::nav2::shapes::tests::before_and_after;
 
     #[test]
     fn a_station_is_three_numbers() {
@@ -903,6 +902,8 @@ mod tests {
             {"id": "O1", "label": "mug", "pose": {"position": {"x": 5.0, "y": 0.0}}},
             {"id": "O2", "label": "mug", "pose": {"position": {"x": 1.0, "y": 0.0}}},
             {"id": "O3", "label": "book", "pose": {"position": {"x": 0.5, "y": 0.0}}},
+            {"id": "O4", "label": "mug", "held_by": "robot",
+             "pose": {"position": {"x": 0.3, "y": 0.0}}},
         ]);
         assert_eq!(
             nearest(&objects, "mug", Some((0.0, 0.0))).as_deref(),
@@ -915,6 +916,7 @@ mod tests {
     /// The motions of a robot with a route server, a place 4 m along x and a zone across the way.
     fn along_the_graph(
         path_x: &[f64],
+        shapes: Shapes,
     ) -> (Arc<dyn NativeSkill>, Arc<nervros_ros::fake::FakeRobot>) {
         let toml = r#"
             [robot]
@@ -956,7 +958,8 @@ mod tests {
         let goals = Goals::published(Arc::clone(&robot), None);
         let places = Places::new(&profile, None);
         let zones = Zones::new(&profile, None);
-        let (_, natives) = Motions::natives(&config, &profile, (robot, places, &goals, zones));
+        let parts = (robot, places, &goals, zones);
+        let (_, natives) = Motions::natives(&config, &profile, parts, shapes);
         let walk = natives
             .into_iter()
             .find(|n| n.skill()["name"] == "WalkGraph")
@@ -970,13 +973,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_walk_along_the_graph_asks_its_route_then_walks_through_it() {
-        let (walk, fake) = along_the_graph(&[3.0, 3.5]);
-        let (_stop, stop) = tokio::sync::watch::channel(false);
-        let (_pause, paused) = tokio::sync::watch::channel(false);
-        let args = BTreeMap::from([("target".to_owned(), "far".to_owned())]);
-        let done = walk.run(&args, &Control { stop, paused }).await.unwrap();
-        assert_eq!(done["target_id"], "far");
-        assert_eq!(sent(&fake), ["/compute_route", "/navigate_through_poses"]);
+        for shapes in before_and_after() {
+            let (walk, fake) = along_the_graph(&[3.0, 3.5], shapes);
+            let (_stop, stop) = tokio::sync::watch::channel(false);
+            let (_pause, paused) = tokio::sync::watch::channel(false);
+            let args = BTreeMap::from([("target".to_owned(), "far".to_owned())]);
+            let done = walk.run(&args, &Control { stop, paused }).await.unwrap();
+            assert_eq!(done["target_id"], "far");
+            assert_eq!(sent(&fake), ["/compute_route", "/navigate_through_poses"]);
+            let (_, goal) = fake.calls().pop().unwrap();
+            let end = shapes::poses(&goal["poses"]).last().unwrap().clone();
+            assert_eq!(goal, shapes.route(vec![end.clone()]));
+            assert_eq!(end["pose"]["position"]["x"], 4.0);
+        }
     }
 
     #[test]
@@ -1001,7 +1010,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_route_across_a_keep_out_zone_stops_before_it_moves() {
-        let (walk, fake) = along_the_graph(&[0.0, 3.0]);
+        let (walk, fake) = along_the_graph(&[0.0, 3.0], before_and_after()[0]);
         let (_stop, stop) = tokio::sync::watch::channel(false);
         let (_pause, paused) = tokio::sync::watch::channel(false);
         let args = BTreeMap::from([("target".to_owned(), "far".to_owned())]);
