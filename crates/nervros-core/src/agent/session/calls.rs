@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -34,28 +34,43 @@ pub(super) struct Approved {
 const STUCK_AFTER: u32 = 3;
 
 /// Ends a tool call's chip however the call ends: a stop or the turn's time limit drops the
-/// call before it returns.
+/// call before it returns, and so does a crash in it.
 struct Calling<'a> {
     shared: &'a Shared,
+    flags: &'a TurnFlags,
     turn: u64,
     call: u64,
     tool: String,
     started: Instant,
+    /// The tool was called, and it is one that may move the robot or change something.
+    acting: AtomicBool,
     done: bool,
 }
 
 impl Drop for Calling<'_> {
     fn drop(&mut self) {
-        if !self.done {
-            self.shared.emit(Event::ToolFinished {
-                turn: self.turn,
-                call: self.call,
-                tool: std::mem::take(&mut self.tool),
-                status: Status::Stopped,
-                message: "stopped before it finished".to_owned(),
-                ms: millis(self.started.elapsed()),
-            });
+        if self.done {
+            return;
         }
+        let (status, message) = if std::thread::panicking() {
+            (Status::Failed, "it crashed")
+        } else {
+            (Status::Stopped, "stopped before it finished")
+        };
+        let tool = std::mem::take(&mut self.tool);
+        // It may have done what it was asked: the next model must not ask for it again.
+        if self.acting.load(Ordering::SeqCst) {
+            self.flags.acted.store(true, Ordering::SeqCst);
+            lock(&self.flags.done).push(format!("{tool}: {message}, so what it did is not known"));
+        }
+        self.shared.emit(Event::ToolFinished {
+            turn: self.turn,
+            call: self.call,
+            tool,
+            status,
+            message: message.to_owned(),
+            ms: millis(self.started.elapsed()),
+        });
     }
 }
 
@@ -93,7 +108,13 @@ impl Drop for Held {
 }
 
 impl Shared {
-    async fn run(&self, tool: &Arc<dyn Tool>, args: Value, resources: &[Resource]) -> ToolOutcome {
+    async fn run(
+        &self,
+        tool: &Arc<dyn Tool>,
+        args: Value,
+        resources: &[Resource],
+        (lane, calling): (Lane, &Calling<'_>),
+    ) -> ToolOutcome {
         let mut held = Held(None, false);
         if !resources.is_empty() {
             match self.guard.lock(resources) {
@@ -101,6 +122,9 @@ impl Shared {
                 Err(r) => return ToolOutcome::refused(r.message),
             }
         }
+        calling
+            .acting
+            .store(lane != Lane::Observe, Ordering::SeqCst);
         let out = tool.call(args).await;
         held.1 = true;
         out
@@ -141,7 +165,7 @@ impl Shared {
         spec: &ToolSpec,
         args: Value,
         reason: String,
-        caller: Caller,
+        (caller, calling): (Caller, &Calling<'_>),
     ) -> ToolOutcome {
         if caller == Caller::Model && self.denials.load(Ordering::SeqCst) >= DENIAL_BREAK {
             return ToolOutcome::refused(format!(
@@ -174,7 +198,8 @@ impl Shared {
                 "the robot was disarmed while this waited for approval; nothing ran",
             );
         }
-        self.run(tool, a.args, &a.resources).await
+        self.run(tool, a.args, &a.resources, (spec.lane(), calling))
+            .await
     }
 
     /// What the model is told of a request that did not run, and why, in so many words: a small
@@ -309,10 +334,12 @@ impl Shared {
         });
         let mut calling = Calling {
             shared: self,
+            flags,
             turn,
             call,
             tool: spec.name.clone(),
             started: Instant::now(),
+            acting: AtomicBool::new(false),
             done: false,
         };
         let outcome = match early {
@@ -336,9 +363,13 @@ impl Shared {
                         (Some(what), None) => what,
                         (None, _) => reason,
                     };
-                    self.approved_run(tool, &spec, args, reason, caller).await
+                    self.approved_run(tool, &spec, args, reason, (caller, &calling))
+                        .await
                 }
-                Decision::Allow => self.run(tool, args, &spec.resources).await,
+                Decision::Allow => {
+                    let running = (spec.lane(), &calling);
+                    self.run(tool, args, &spec.resources, running).await
+                }
             },
         };
         self.took_effect(&spec, &outcome, flags);

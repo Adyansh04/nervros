@@ -50,7 +50,6 @@ debug-assertions = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
 
 [workspace.dependencies]
 anyhow = "=1.0.104"

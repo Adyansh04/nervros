@@ -1395,6 +1395,57 @@ impl Tool for Broken {
     }
 }
 
+/// A tool that crashes.
+struct Crashing(ToolSpec);
+
+#[async_trait]
+impl Tool for Crashing {
+    fn spec(&self) -> Cow<'_, ToolSpec> {
+        Cow::Borrowed(&self.0)
+    }
+    async fn call(&self, _args: Value) -> ToolOutcome {
+        tokio::task::yield_now().await;
+        panic!("index 3 of 2")
+    }
+}
+
+#[tokio::test]
+async fn a_tool_that_crashes_fails_its_call_and_counts_as_having_acted() {
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call("c1", "drive", json!({})),
+        MockTurn::error("the provider went away"),
+    ]);
+    let spec = ToolSpec::new("drive", "Drives.", json!({"type": "object"}), Risk::Motion);
+    let guard = Arc::new(Guard::new(Policy::default()));
+    guard.set_armed(true);
+    let session = Session::start(
+        Arc::new(Scripted::new(model.clone())),
+        one_tool(Arc::new(Crashing(spec))),
+        guard,
+        None,
+        SessionConfig::default(),
+    );
+    let mut rx = session.subscribe();
+    session.send(Command::User("drive".into()));
+    let approve = |e: &Event| match e {
+        Event::ApprovalRequested { id, .. } => Some(Command::Approve(*id)),
+        _ => None,
+    };
+    let events = collect_until_finished(&mut rx, approve, &session).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ToolFinished { status: Status::Failed, message, .. } if message == "it crashed"
+    )));
+    let read = format!("{:?}", model.requests()[1].chat_history);
+    assert!(read.contains("the tool crashed (index 3 of 2)"), "{read}");
+    // The model's reply is lost after it, and no other model is asked to drive again.
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Notice { text } if text.contains("already acted")))
+    );
+}
+
 fn one_tool(tool: Arc<dyn Tool>) -> Arc<Registry> {
     let mut r = Registry::default();
     r.add(tool).unwrap();

@@ -97,11 +97,9 @@ impl WhenTool {
         let (from_ms, to_ms) = (millis(now_s - hours * 3600.0), millis(now_s));
         // A day of frames is tens of thousands of files: listed off the async threads.
         let (keyframes, asked) = (Arc::clone(&self.keyframes), camera.clone());
-        let all = tokio::task::spawn_blocking(move || {
-            keyframes.between(asked.as_deref(), from_ms, to_ms)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let all =
+            crate::contain::blocking(move || keyframes.between(asked.as_deref(), from_ms, to_ms))
+                .await?;
         let camera = camera.as_deref();
         if all.is_empty() {
             return Err(format!(
@@ -175,7 +173,7 @@ impl WhenTool {
         now_s: f64,
     ) -> Result<Option<(Keyframe, String)>, String> {
         let owned: Vec<Keyframe> = frames.to_vec();
-        let shots = tokio::task::spawn_blocking(move || {
+        let shots = crate::contain::blocking(move || {
             owned
                 .iter()
                 .enumerate()
@@ -191,8 +189,7 @@ impl WhenTool {
                 })
                 .collect::<Result<Vec<_>, String>>()
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         let prompt = format!("Which frame first shows this: {what}?");
         let (reply, model) = self
             .seer
@@ -210,13 +207,12 @@ impl WhenTool {
         now_s: f64,
     ) -> Result<ToolOutcome, String> {
         let path = frame.path.clone();
-        let (jpeg, size) = tokio::task::spawn_blocking(move || {
+        let (jpeg, size) = crate::contain::blocking(move || {
             let jpeg = std::fs::read(&path).map_err(|e| e.to_string())?;
             let size = image::image_dimensions(&path).map_err(|e| e.to_string())?;
             Ok::<_, String>((jpeg, size))
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         #[expect(clippy::cast_precision_loss, reason = "milliseconds since 1970")]
         let stamp_s = frame.at_ms as f64 / 1000.0;
         let snapshot = self.snapshots.store(jpeg, size, stamp_s, Vec::new());
@@ -302,7 +298,7 @@ async fn confirm(
 /// Whether the vision check says `frame` shows `what`; none when no model answers.
 async fn shows(seer: &dyn Seer, what: &str, frame: &Keyframe) -> Option<bool> {
     let path = frame.path.clone();
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
+    let bytes = crate::contain::blocking(move || std::fs::read(path))
         .await
         .ok()?
         .ok()?;

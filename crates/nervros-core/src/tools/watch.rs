@@ -928,12 +928,11 @@ async fn sight(
 ) -> Result<Look, String> {
     let frame = cameras.get(Some(camera))?.newest()?;
     // Tens of milliseconds of pixels: off the threads that serve the stop.
-    let (image, view) = tokio::task::spawn_blocking(move || {
+    let (image, view) = crate::contain::blocking(move || {
         let rgb = frame.to_rgb().map_err(|e| e.to_string())?;
         Ok::<_, String>((ImageInput::jpeg(&rgb)?, crate::vision::thumbnail(&rgb)))
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await??;
     if last
         .as_ref()
         .is_some_and(|a| (!a.yes || fired) && crate::vision::same_view(&a.view, &view))

@@ -166,7 +166,7 @@ impl Bags {
         // Made before the answer, in one step with the check that it is new: two records of
         // one name cannot both say they are recording.
         let (dir, path, taken) = (self.dir.clone(), file.clone(), name.clone());
-        let out = tokio::task::spawn_blocking(move || {
+        let out = crate::contain::blocking(move || {
             std::fs::create_dir_all(&dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
             File::create_new(&path).map_err(|e| match e.kind() {
                 std::io::ErrorKind::AlreadyExists => {
@@ -175,8 +175,7 @@ impl Bags {
                 _ => format!("creating {}: {e}", path.display()),
             })
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         let (mut running, id) = match self.room() {
             Ok(room) => room,
             Err(e) => {
@@ -197,11 +196,10 @@ impl Bags {
         let task_id = id.clone();
         let task = tokio::spawn(async move {
             let until = Duration::from_secs(seconds);
-            let ended = tokio::task::spawn_blocking(move || {
+            let ended = crate::contain::blocking(move || {
                 write((&file, out), &mut topics, (&rx, &queued), &stopped, until)
             })
             .await
-            .map_err(|e| e.to_string())
             .and_then(|written| written);
             for reader in readers {
                 reader.abort();

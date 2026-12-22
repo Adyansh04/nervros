@@ -110,7 +110,8 @@ as `StopAll` would, when no `Heartbeat` from that client has arrived for that lo
 - It counts only that client's beats (or every client's when none is named), so another agent
   cannot keep a mission alive.
 - NervROS beats from its session's own loop, the one that serves Stop, so an agent that crashed or
-  hung stops beating too.
+  hung stops beating too. A crash inside a tool the chat model called fails that call alone, and the
+  model is told that what it did is not known; any other crash ends NervROS at once.
 
 The executor refuses to start a mission that moves the base when the robot cannot move, and stops a
 running one when that changes. The reference executor reads the body's tilt from the IMU and

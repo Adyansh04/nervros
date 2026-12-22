@@ -148,14 +148,13 @@ impl LookTool {
         let (dets, frame, age, left_out) = camera.marked(self.robot.as_ref(), newest).await;
         // Tens of milliseconds of pixels: off the threads that serve the stop.
         let (marks_drawn, source) = (dets.instances.clone(), Arc::clone(&frame));
-        let (img, jpeg) = tokio::task::spawn_blocking(move || {
+        let (img, jpeg) = crate::contain::blocking(move || {
             let mut img = source.to_rgb().map_err(|e| e.to_string())?;
             draw_marks(&mut img, &marks_drawn);
             let jpeg = crate::vision::jpeg(&img)?;
             Ok::<_, String>((img, jpeg))
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         let marks = marks_json(&dets.instances);
         let snapshot = self
             .snapshots
@@ -212,12 +211,10 @@ impl LookTool {
         })?;
         // Decoded off the threads that serve the stop.
         let jpeg = snapshot.image.jpeg.clone();
-        let img = tokio::task::spawn_blocking(move || {
-            image::load_from_memory(&jpeg).map(|i| i.to_rgb8())
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        let img =
+            crate::contain::blocking(move || image::load_from_memory(&jpeg).map(|i| i.to_rgb8()))
+                .await?
+                .map_err(|e| e.to_string())?;
         let mut data = json!({"snapshot": id, "marks": marks_json(&snapshot.marks)});
         let seen = match mark {
             Some(n) => {

@@ -7,6 +7,7 @@ pub mod agent;
 pub mod alerts;
 pub mod app;
 pub mod config;
+pub mod contain;
 pub mod doctor;
 pub mod incident;
 pub mod integrations;

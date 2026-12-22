@@ -175,7 +175,7 @@ impl PointTool {
         // Drawn and encoded off the threads that serve the stop.
         let (to_draw, rings): (Vec<Instance>, Vec<(u32, u32)>) =
             (marks.clone(), points.iter().map(|p| (p.x, p.y)).collect());
-        let (drawn, jpeg) = tokio::task::spawn_blocking(move || {
+        let (drawn, jpeg) = crate::contain::blocking(move || {
             let mut drawn = img;
             draw_marks(&mut drawn, &to_draw);
             for (x, y) in rings {
@@ -184,8 +184,7 @@ impl PointTool {
             let jpeg = crate::vision::jpeg(&drawn)?;
             Ok::<_, String>((drawn, jpeg))
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         let listed: Vec<Value> = points
             .iter()
             .enumerate()

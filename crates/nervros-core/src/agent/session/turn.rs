@@ -4,14 +4,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
+
 use super::Shared;
 use super::calls::Caller;
 use super::event::Event;
 use super::window::{condense_after_overflow, fit_window, preamble, report_context};
+use crate::contain::contained;
 use crate::llm::{AgentSource, History, LoopTool};
 use crate::providers::Role;
 use crate::providers::router::Need;
-use crate::tools::Registry;
+use crate::tools::{Registry, Status};
 use crate::{llm, lock};
 
 /// Each model call's cost, to the log and to `used`, the context gauge's count; `answered` notes
@@ -162,13 +165,24 @@ fn loop_tools(
                     let (tool, shared, flags) =
                         (Arc::clone(&tool), Arc::clone(&shared), Arc::clone(&flags));
                     Box::pin(async move {
-                        let caller = Caller::Model;
-                        shared.invoke(&tool, turn, args, &flags, caller).await
+                        let call = shared.invoke(&tool, turn, args, &flags, Caller::Model);
+                        contained(call).await.unwrap_or_else(|why| crashed(&why))
                     })
                 }),
             }
         })
         .collect()
+}
+
+/// What the model reads of a call that crashed.
+fn crashed(why: &str) -> Value {
+    tracing::error!(why, "a tool crashed");
+    json!({
+        "status": Status::Failed.as_str(),
+        "message": format!(
+            "the tool crashed ({why}), so what it did is not known: check before trying it again"
+        ),
+    })
 }
 
 /// Logs the turn's start and what started it, and gives the text the model gets.
