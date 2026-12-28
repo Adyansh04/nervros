@@ -644,6 +644,24 @@ skill of the name: `ArmTo` (a named or remembered pose), `HandTo` (just above an
 point), `HandLine` (a short straight hand move) and `Grip` (a hand's named state; never moving a
 hand that holds something, or may). See [integrations](integrations.md#native-steps).
 
+**Reach.** Before a plan is shown, NervROS judges for each step that uses a hand on something in the
+world model whether the hand gets to it from where the robot will stand. At start it reads the
+robot's URDF and samples where each arm's hand comes to, which takes about 0.1 s an arm; no planner
+is asked, so it says what the arm's lengths and limits allow, not what stands in its way.
+
+- The stance is where the plan's walks end: a place's pose, or beside an object the spot
+  `[world] approach` gives. A skill that walks up to its thing itself says so in its catalog entry
+  ([`approach`](executor.md#the-catalog)), and is stopped by the edge of what the thing stands on.
+- The card says "in reach", or that the hand only just gets there. A hand that does not get there
+  sends the plan back to the model once, with the reason and the hand that does, and then shows as a
+  concern on the card.
+- A robot near its thing but turned away from it, or with it out of reach, gets the walk up to it
+  added to the plan.
+- When a walk ends where the next step's hand does not get to its thing, its checkpoint fails, and the
+  model plans the rest from there.
+- It needs `[mission.checks] arm`, the argument that names a skill's hand. A robot without MoveIt, and
+  things the world model does not hold, are not judged.
+
 | Key | Default | |
 |---|---|---|
 | `move_group` | `/move_group` | The `move_group` node; its services sit beside it, as MoveIt names them. |

@@ -1592,6 +1592,127 @@ fn missions_answered(
     (missions, asked)
 }
 
+/// Arms of which the left gets 0.7 m out from the base, ahead of it, and the right half as far.
+struct TwoArms;
+
+#[async_trait]
+impl Arms for TwoArms {
+    async fn arm_poses(&self) -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::new()
+    }
+
+    async fn reach(&self) -> Option<ReachFn> {
+        Some(Arc::new(|hand, [x, y, _]| {
+            let most = if hand == "left" { 0.7 } else { 0.35 };
+            Some(if x > 0.0 && x.hypot(y) < most {
+                Reached::Well
+            } else {
+                Reached::Not
+            })
+        }))
+    }
+}
+
+/// Missions over a robot at (1.1, 2.0) facing east with [`TwoArms`], a cup `ahead` of it.
+fn missions_reaching(ahead: f64, run: ScriptedRun) -> (Arc<FakeRobot>, Arc<Missions>) {
+    let cup = json!({"objects": [{"id": "O18", "label": "blue cup", "state": 0,
+        "pose": {"position": {"x": 1.1 + ahead, "y": 2.0, "z": 0.8},
+                 "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}},
+        "size": {"x": 0.1, "y": 0.1, "z": 0.1}}]});
+    let robot = robot(run)
+        .with_topic("/objects", cup)
+        .with_topic("/x/state", json!({"holding_left": "", "holding_right": ""}))
+        .with_checkpoints("/x/checkpoint");
+    let robot = Arc::new(robot);
+    let port = Arc::clone(&robot) as Arc<dyn RobotPort>;
+    let profile = profile_with("checkpoint = \"/x/checkpoint\"");
+    let missions = Missions::new(&profile, Places::new(&profile, None), port).unwrap();
+    missions.set_arms(Arc::new(TwoArms));
+    (robot, missions)
+}
+
+fn pick_the_cup(arm: &str) -> Value {
+    one_step(
+        "PickObject",
+        &[("object_id", "O18"), ("phrase", "blue cup"), ("arm", arm)],
+    )
+}
+
+#[tokio::test]
+async fn a_hand_that_does_not_get_there_is_a_concern_with_the_hand_that_does() {
+    let (_, missions) = missions_reaching(0.5, ScriptedRun::default());
+    let planned = missions.plan(pick_the_cup("left"), By::Model).await;
+    let compiled = missions
+        .find(planned.data["hash"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        compiled.steps.len(),
+        1,
+        "it is near enough: {:?}",
+        compiled.steps
+    );
+    let reach = compiled.steps[0].reach.clone().unwrap();
+    assert_eq!(reach.how, Reached::Well);
+    assert_eq!(
+        reach.said,
+        "the left hand gets to blue cup O18 from where the robot stands"
+    );
+
+    // Beside it already, but out of that hand's reach: it walks up to it first, to the spot the
+    // world model has for it, half a metre off its edge.
+    let back = missions.plan(pick_the_cup("right"), By::Model).await;
+    assert_eq!(back.status, Status::Failed, "{}", back.message);
+    let concern = back.data["concerns"][0].as_str().unwrap();
+    assert!(
+        concern.contains("s2: the right hand does not get to blue cup O18 from where s1 ends")
+            && concern.ends_with("; the left hand does"),
+        "{concern}"
+    );
+    let again = missions.plan(pick_the_cup("right"), By::Model).await;
+    assert_eq!(
+        again.status,
+        Status::Succeeded,
+        "said once: {}",
+        again.message
+    );
+}
+
+#[tokio::test]
+async fn a_walk_that_ends_out_of_reach_has_not_done_its_work() {
+    let run = ScriptedRun {
+        feedback: vec![
+            transitions(&[("s1_GoToPlace", 1)]),
+            transitions(&[("s1_GoToPlace", 2), ("check_s1", 1)]),
+            transitions(&[("check_s1", 2), ("s2_PickObject", 1)]),
+        ],
+        result: Ok(GoalResult {
+            status: GoalStatus::Succeeded,
+            result: json!({"outcome": 0, "failed_step_id": "", "failure_reason": ""}),
+        }),
+        ..ScriptedRun::default()
+    };
+    let (robot, missions) = missions_reaching(3.0, run);
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let (events, _rx) = tokio::sync::broadcast::channel(64);
+    missions.attach(SessionHandle::for_tests(&tx, events));
+    let planned = missions.plan(pick_the_cup("left"), By::Model).await;
+    assert_eq!(planned.status, Status::Succeeded, "{}", planned.message);
+    // It stops beside the cup, by the world model, with its back to it.
+    robot.set_transform(
+        "map",
+        "base_footprint",
+        nervros_ros::Transform::from_yaw([3.5, 2.0, 0.0], std::f64::consts::PI),
+    );
+    let started = missions.run(&json!({"hash": planned.data["hash"]})).await;
+    assert_eq!(started.status, Status::Accepted, "{}", started.message);
+    let report = report_from(&mut commands).await;
+    assert!(
+        report.contains("Failed at s1 GoToPlace")
+            && report.contains("the left hand does not get to blue cup O18 from here"),
+        "{report}"
+    );
+}
+
 /// A plan of one step.
 fn one_step(skill: &str, args: &[(&str, &str)]) -> Value {
     let args: Vec<Value> = args

@@ -287,6 +287,11 @@ impl FakeRobot {
         lock(&self.topics).insert(name.to_owned(), value);
     }
 
+    /// Moves `child` to a new pose in `parent`.
+    pub fn set_transform(&self, parent: &str, child: &str, t: Transform) {
+        lock(&self.tf).insert(parent, child, t);
+    }
+
     /// How many goal cancels were asked for.
     #[must_use]
     pub fn cancels(&self) -> usize {

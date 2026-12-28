@@ -259,8 +259,12 @@ pub struct World {
     pub objects: Vec<Thing>,
     /// The robot on the map, when known.
     pub robot: Option<(f64, f64)>,
+    /// Which way it faces, radians, when known.
+    pub heading: Option<f64>,
     /// What each hand holds, by arm; empty when nothing.
     pub holding: BTreeMap<String, String>,
+    /// What the robot's hands get to, when its arms are modelled.
+    pub reach: Option<super::reach::Reach>,
 }
 
 impl World {
@@ -284,12 +288,14 @@ impl World {
 struct Spot {
     id: String,
     xy: Option<(f64, f64)>,
+    yaw: Option<f64>,
 }
 
 /// The robot as the plan so far leaves it.
 struct Sim {
     at: Option<String>,
     xy: Option<(f64, f64)>,
+    yaw: Option<f64>,
     holding: BTreeMap<String, String>,
     /// Where each placed object rests: the object, its host and `inside` or `on`.
     placed: Vec<(String, String, &'static str)>,
@@ -303,13 +309,16 @@ impl Sim {
         Self {
             at: None,
             xy: world.robot,
+            yaw: world.heading,
             holding: world.holding.clone(),
             placed: Vec::new(),
             arms: BTreeMap::new(),
         }
     }
 
-    fn near(&self, target: &str, world: &World) -> bool {
+    /// Whether the robot is near enough to `target` for `step` to handle it: beside it, and with
+    /// it in its hand's reach.
+    fn near(&self, target: &str, (step, skill): (&Step, &Skill), world: &World) -> bool {
         if self.at.as_deref() == Some(target) {
             return true;
         }
@@ -322,10 +331,16 @@ impl Sim {
             return true;
         }
         let thing = world.objects.iter().find(|o| o.id == target);
-        match (self.xy, thing.and_then(|t| t.xy)) {
-            (Some((x, y)), Some((tx, ty))) => (tx - x).hypot(ty - y) <= NEAR_M,
-            _ => false,
-        }
+        let (Some((x, y)), Some((tx, ty))) = (self.xy, thing.and_then(|t| t.xy)) else {
+            return false;
+        };
+        let hand = world.reach.as_ref().and_then(|reach| {
+            let (hand, _) = super::reach::handled(&step.args, skill, reach.arm())?;
+            Some((reach, hand))
+        });
+        (tx - x).hypot(ty - y) <= NEAR_M
+            && !hand
+                .is_some_and(|(reach, hand)| reach.is_out(hand, target, skill, (x, y, self.yaw)))
     }
 
     /// Checks a skill's needs against the robot so far, then applies what it does. Understands
@@ -347,7 +362,7 @@ impl Sim {
                 ("near", [x]) => {
                     if let Some(target) = value(x)
                         && world.knows(&target)
-                        && !self.near(&target, world)
+                        && !self.near(&target, (step, skill), world)
                     {
                         problem(
                             x,
@@ -524,7 +539,7 @@ impl Sim {
             };
             let [x] = args.as_slice() else { return None };
             let target = arg(&step.args, x)?.to_owned();
-            if self.near(&target, world) {
+            if self.near(&target, (step, skill), world) {
                 return None;
             }
             // A thing only the detector knows is reached from the place the profile says.
@@ -613,6 +628,10 @@ pub struct PlannedStep {
     /// The mission waits after it for its work to be judged.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub checked: bool,
+    /// How well its hand gets to what it handles from where the robot will stand, when the arms
+    /// are modelled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach: Option<super::reach::HandReach>,
     /// The arguments the planner filled in, which the tree carries though the model left them
     /// out: a `phrase` from an object's label, the one value an argument allows.
     #[serde(skip)]
@@ -771,7 +790,7 @@ pub fn compile(
                     let chosen = links.chosen(step, spot.as_ref());
                     if let Some(spot) = spot {
                         sim.at = Some(spot.id);
-                        sim.xy = spot.xy;
+                        (sim.xy, sim.yaw) = (spot.xy, spot.yaw);
                     } else if let Some(skill) = catalog.skill(&step.skill) {
                         problems.append(&mut sim.run(&id, step, skill, world));
                     }
@@ -799,6 +818,7 @@ pub fn compile(
                             .unwrap_or_default(),
                         native: skill.native.clone(),
                         checked,
+                        reach: None,
                         may_take,
                         expect,
                         filled,
@@ -908,12 +928,14 @@ fn route_end(step: &Step, world: &World) -> Option<Spot> {
         return Some(Spot {
             id: p.name.clone(),
             xy: Some((p.pose.x, p.pose.y)),
+            yaw: Some(p.pose.yaw),
         });
     }
     let room = world.rooms.iter().find(|r| r.id == last || same(&r.name))?;
     Some(Spot {
         id: room.id.clone(),
         xy: room.xy,
+        yaw: None,
     })
 }
 
@@ -1280,6 +1302,7 @@ fn go_to_place<'c>(
         let spot = Spot {
             id: p.name.clone(),
             xy: Some((p.pose.x, p.pose.y)),
+            yaw: Some(p.pose.yaw),
         };
         return Ok((skill, vec![(port(skill, "station"), station)], spot));
     }
@@ -1316,6 +1339,7 @@ fn go_to_place<'c>(
                     let spot = Spot {
                         id: place.to_owned(),
                         xy: None,
+                        yaw: None,
                     };
                     return Ok((skill, vec![(port(skill, "target"), place.to_owned())], spot));
                 }
@@ -1338,6 +1362,7 @@ fn go_to_place<'c>(
         let spot = Spot {
             id: t.id.clone(),
             xy: t.xy,
+            yaw: None,
         };
         return Ok((skill, vec![(port(skill, "target"), t.id.clone())], spot));
     }
@@ -1478,7 +1503,7 @@ mod tests {
                 thing("O31", "basket", 5.3, 1.2),
             ],
             robot: Some((0.0, 0.0)),
-            holding: BTreeMap::new(),
+            ..World::default()
         }
     }
 

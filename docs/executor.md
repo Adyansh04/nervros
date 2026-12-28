@@ -244,6 +244,12 @@ whether the balance controller is active, with some hysteresis, and says why in 
     do where it is, such as the only names a simulated detector knows. What an earlier step found
     on the robot may stand in for one, though not a world model's id.
   - `max_duration_s` must be positive, and `template` names the macro.
+- **`approach`** says how a skill brings the base up to what it handles, as a pick that walks up to a
+  table does: `{"m": 1.0, "edge_m": 0.2, "to_m": 0.36, "ahead_deg": 35}`. It moves the base at most
+  `m`, no nearer than `edge_m` to the edge of what the thing stands on, leaves the thing at most `to_m`
+  ahead of the base's centre, and starts with it at most `ahead_deg` to a side. NervROS judges by it,
+  with the arm's own model, whether the hand will get there
+  ([profile](profile.md#moveit)). A skill without it leaves the base where it stands.
 - **Outputs.** `outputs` lists what a skill hands on, typed like an argument; plans give the
   step an `id` and a later argument the whole value `{id.output}`, which the planner compiles to
   the step's key. The reference executor's `GoToTarget` hands on `target_id`, and `FindInView`

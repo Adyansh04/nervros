@@ -695,9 +695,10 @@ impl Missions {
         judging: &mut tokio::task::JoinSet<(String, Judged)>,
     ) {
         for step in asked_about(fb, compiled) {
+            let next = super::reach::used_from(&compiled.steps, &step.id).cloned();
             judging.spawn(Arc::clone(self).answer_checkpoint(
                 id.to_owned(),
-                step.clone(),
+                (step.clone(), next),
                 handed_on(&fb["outputs_json"]),
                 times.began_at(&step.id),
             ));

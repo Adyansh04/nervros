@@ -1109,7 +1109,7 @@ impl Parts {
     fn report_into(&self, session: &crate::session::SessionHandle) {
         if let Some(m) = &self.missions {
             m.attach(session.clone());
-            m.set_arm_poses(Arc::clone(&self.integrations) as Arc<dyn crate::mission::ArmPoses>);
+            m.set_arms(Arc::clone(&self.integrations) as Arc<dyn crate::mission::Arms>);
         }
         self.asks.attach(session.clone());
         self.watches.attach(session.clone());

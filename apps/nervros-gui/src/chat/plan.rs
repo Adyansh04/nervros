@@ -4,9 +4,9 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use nervros_core::duration_words;
-use nervros_core::mission::Outcome;
 use nervros_core::mission::check::Work;
 use nervros_core::mission::plan::PlannedStep;
+use nervros_core::mission::{Outcome, Reached};
 use nervros_core::session::Command;
 use nervros_core::tools::unfenced;
 use rerun::external::egui;
@@ -62,6 +62,9 @@ fn steps_table(ui: &mut egui::Ui, p: &PlanCard) {
                 }
                 // What is approved with the step: a retried pick or an ignored failure shows here.
                 let mut wrappers = super::tree::wrappers(s);
+                if s.reach.as_ref().is_some_and(|r| r.how == Reached::Well) {
+                    wrappers.push("in reach".to_owned());
+                }
                 let judged = p.judged.get(&s.id).filter(|_| status == "success");
                 if judged.is_some_and(|j| j.work == Work::Done) {
                     wrappers.push("checked".to_owned());
@@ -100,9 +103,11 @@ fn steps_table(ui: &mut egui::Ui, p: &PlanCard) {
                     _ => {}
                 }
                 // Only a warning earns a line of its own; the rest is in the hover.
+                let barely = s.reach.as_ref().filter(|r| r.how == Reached::Barely);
                 let warnings = preview_note
                     .filter(|n| n.starts_with("no path"))
                     .into_iter()
+                    .chain(barely.map(|r| r.said.as_str()))
                     .chain(
                         p.concerns
                             .iter()

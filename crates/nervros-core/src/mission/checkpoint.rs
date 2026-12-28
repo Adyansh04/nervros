@@ -28,15 +28,22 @@ pub(super) fn judged_by(name: &str) -> Option<&str> {
 
 impl Missions {
     /// Judges `step` of mission `id`, which began at `since_s` on the robot's clock, by what the
-    /// steps so far handed on, and answers the checkpoint that waits for it.
+    /// steps so far handed on, and answers the checkpoint that waits for it. A walk has not done its
+    /// work when the step that uses a hand from there, `next`, does not get to its thing.
     pub(super) async fn answer_checkpoint(
         self: Arc<Self>,
         id: String,
-        step: PlannedStep,
+        (step, next): (PlannedStep, Option<PlannedStep>),
         outputs: Map<String, Value>,
         since_s: f64,
     ) -> (String, Judged) {
-        let judged = self.judge_work(&step, &outputs, since_s).await;
+        let mut judged = self.judge_work(&step, &outputs, since_s).await;
+        if let (Work::Done, Some(next)) = (judged.work, &next)
+            && let Some(why) = self.out_of_reach_here(next).await
+        {
+            judged.work = Work::NotDone;
+            judged.detail = why;
+        }
         let request = json!({
             "mission_id": id,
             "step_id": step.id,

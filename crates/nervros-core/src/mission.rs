@@ -51,12 +51,15 @@ mod fence;
 mod measured;
 mod planning;
 mod questions;
+mod reach;
 mod report;
+mod stance;
 #[cfg(test)]
 mod tests;
 mod tool;
 
 pub use awaited::{MissionEnd, NotRun};
+pub use reach::{HandReach, ReachFn};
 use tool::RunMission;
 
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -315,7 +318,7 @@ pub struct Missions {
     /// The camera's view of a mission's end, when the robot has a camera and a vision model.
     vision: OnceLock<camera::Vision>,
     /// Where the arms are among their named poses, when the robot has an arm stack.
-    arm_poses: OnceLock<Arc<dyn ArmPoses>>,
+    arms: OnceLock<Arc<dyn Arms>>,
     /// Whose resource locks a running mission holds, so no other act overlaps it.
     guard: OnceLock<Arc<crate::guard::Guard>>,
     /// Whether a plan for this request already went back for not matching the operator's words:
@@ -334,11 +337,27 @@ pub struct Missions {
     inbox: OnceLock<Arc<inbox::Inbox>>,
 }
 
-/// Where the robot's arms are among their named poses, for the goal checks after a mission.
+/// What the robot's arms are at and get to, for the checks before and after a mission.
 #[async_trait::async_trait]
-pub trait ArmPoses: Send + Sync {
+pub trait Arms: Send + Sync {
     /// The named pose each arm group is at; an arm between poses is left out.
     async fn arm_poses(&self) -> std::collections::BTreeMap<String, String>;
+
+    /// How well each hand gets to a point, the robot standing as it does now; none when nothing
+    /// models its arms.
+    async fn reach(&self) -> Option<ReachFn>;
+}
+
+/// How well a hand gets to a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reached {
+    /// With the arm well within its limits.
+    Well,
+    /// With the arm near its limits: a little farther and it does not.
+    Barely,
+    /// Not at all.
+    Not,
 }
 
 /// Who this agent is to the robot, in its heartbeat and when it borrows the arms.
@@ -429,7 +448,7 @@ impl Missions {
             critic: OnceLock::new(),
             advisor: OnceLock::new(),
             vision: OnceLock::new(),
-            arm_poses: OnceLock::new(),
+            arms: OnceLock::new(),
             guard: OnceLock::new(),
             questioned: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -489,10 +508,10 @@ impl Missions {
         self
     }
 
-    /// Checks where the arms ended against their named poses too.
-    pub fn set_arm_poses(&self, poses: Arc<dyn ArmPoses>) {
+    /// Checks where the arms ended against their named poses, and what they get to before a plan runs.
+    pub fn set_arms(&self, arms: Arc<dyn Arms>) {
         // Set once, at start-up.
-        let _ = self.arm_poses.set(poses);
+        let _ = self.arms.set(arms);
     }
 
     /// Checks each successful mission's goals through the camera too.

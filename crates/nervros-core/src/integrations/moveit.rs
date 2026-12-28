@@ -8,17 +8,19 @@
 
 mod check;
 mod motion;
+mod reach;
 mod scene;
 mod settings;
 pub(crate) mod srdf;
 mod status;
+mod urdf;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nervros_ros::RobotPort;
+use nervros_ros::{RobotPort, Transform};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -26,6 +28,7 @@ use super::{Goals, Integration, NativeSkill, Parts, get_params, resolve};
 use crate::doctor::Check;
 use crate::profile::Profile;
 use crate::tools::Tool;
+use reach::Workspace;
 use srdf::Srdf;
 
 const READ_WAIT: Duration = Duration::from_secs(3);
@@ -107,6 +110,8 @@ pub(crate) struct Arms {
     profile: Profile,
     robot: Arc<dyn RobotPort>,
     srdf: Mutex<Option<Arc<Srdf>>>,
+    /// Where each arm's hand gets to, sampled once.
+    spaces: tokio::sync::OnceCell<Arc<BTreeMap<String, Workspace>>>,
     session: OnceLock<crate::session::SessionHandle>,
     settings: Mutex<settings::Settings>,
     /// Where the settings are kept, if anywhere.
@@ -174,6 +179,24 @@ impl Arms {
         let srdf = Arc::new(Srdf::parse(text)?.with_urdf(urdf));
         *crate::lock(&self.srdf) = Some(Arc::clone(&srdf));
         Ok(srdf)
+    }
+
+    /// Where the hand of each arm gets to, by the arm's group: sampled off the async threads the
+    /// first time it is asked for.
+    pub(crate) async fn spaces(&self) -> Result<&Arc<BTreeMap<String, Workspace>>, String> {
+        let sampled = self.spaces.get_or_try_init(|| async {
+            let srdf = self.srdf().await?;
+            let sample = move || {
+                let arms = srdf.arms().into_iter().map(|g| g.name.clone());
+                arms.filter_map(|arm| Workspace::of(&srdf, &arm).map(|space| (arm, space)))
+                    .collect()
+            };
+            tokio::task::spawn_blocking(sample)
+                .await
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
+        });
+        sampled.await
     }
 
     /// Each joint's position now.
@@ -602,6 +625,7 @@ impl MoveIt {
             profile: parts.profile.clone(),
             robot: Arc::clone(parts.robot),
             srdf: Mutex::new(None),
+            spaces: tokio::sync::OnceCell::new(),
             session: OnceLock::new(),
             settings: Mutex::new(kept),
             settings_file,
@@ -660,6 +684,13 @@ impl Integration for MoveIt {
 
     fn attach(&self, session: &crate::session::SessionHandle) {
         let _ = self.arms.session.set(session.clone());
+        // Sampled now rather than in the first plan's time; a MoveIt not up yet is asked again then.
+        let arms = Arc::clone(&self.arms);
+        tokio::spawn(async move {
+            if let Err(why) = arms.spaces().await {
+                tracing::info!(%why, "where the arms get to is not known yet");
+            }
+        });
     }
 
     fn natives(&self) -> Vec<Arc<dyn NativeSkill>> {
@@ -674,6 +705,24 @@ impl Integration for MoveIt {
             .into_iter()
             .filter_map(|(arm, pose)| Some((arm, pose?)))
             .collect()
+    }
+
+    async fn reach(&self) -> Option<crate::mission::ReachFn> {
+        let srdf = self.arms.srdf().await.ok()?;
+        let spaces = Arc::clone(self.arms.spaces().await.ok()?);
+        let base = &self.arms.profile.ros.base_frame;
+        // The base in each arm's frame as the robot stands now: a waist may lean.
+        let bases: BTreeMap<String, Transform> = spaces
+            .iter()
+            .filter_map(|(arm, space)| {
+                let base = self.arms.robot.transform(&space.frame, base).ok()?;
+                Some((arm.clone(), base))
+            })
+            .collect();
+        Some(Arc::new(move |hand, at| {
+            let arm = &Arms::group_named(&srdf, hand).ok()?.name;
+            Some(spaces.get(arm)?.reached(bases.get(arm)?.apply(at)))
+        }))
     }
 
     async fn stop(&self) -> Vec<String> {

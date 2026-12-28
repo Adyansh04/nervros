@@ -162,6 +162,11 @@ Here `FindInView` for the tray had worked once in five, and the doubt "the tray 
 frame" shows under the step and in the approval, before anything moves. Gemini 3.5
 Flash-Lite answered in this clip, and Gemini Robotics-ER 2 made the scene check.
 
+On a robot whose arms MoveIt models, the card also says whether the hand will get to the thing from
+where the robot will stand. A mug in the middle of a deep table is told before anything moves: "the
+right hand does not get to mug O12 from where s1 ends: it stands 0.35 m in from the edge of the
+dining table on that side".
+
 ### Fetching something
 
 https://github.com/user-attachments/assets/9db9e88d-0e8f-4cfe-8ed9-3682b3a96143

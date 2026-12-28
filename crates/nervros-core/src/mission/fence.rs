@@ -2,60 +2,19 @@
 //! operator sees it: where each walk to a place ends, and what a straight walk passes through,
 //! followed from where the robot stands.
 //!
-//! A turn changes only the heading. Any other skill that takes the base, as a pick backing off a
-//! table does, leaves the pose unknown until the next walk to a place, and a straight walk from an
-//! unknown pose is left to Nav2's keepout filter, which stops it at the zone's edge.
+//! A straight walk from a stance nobody knows (`super::stance`) is left to Nav2's keepout filter,
+//! which stops it at the zone's edge.
 
-use super::catalog::{Catalog, GO_TO_PLACE, GO_TO_POSE, GO_TO_TARGET, WALK_GRAPH, WALK_ROUTE};
-use super::plan::{PlannedStep, Problem, World, arg};
-use crate::builtins::triple;
+use super::catalog::{Catalog, WALK_ROUTE};
+use super::plan::{PlannedStep, Problem, World};
+use super::stance::{self, Stance};
 use crate::profile::{PlanChecks, WalkSkill};
 use crate::zones::Zones;
 
-/// The robot on the map: x, y and its heading in radians, when known.
-type Pose = (f64, f64, Option<f64>);
-
-/// What a walk to a place or a target heads for: a place's name, an id, or a label.
-fn target(step: &PlannedStep) -> Option<String> {
-    if step.skill == GO_TO_TARGET || step.skill == WALK_GRAPH {
-        arg(&step.args, "target").map(str::to_owned)
-    } else {
-        step.target.clone()
-    }
-}
-
-/// Where a walk to a place, a pose or a target leaves the robot.
-fn destination(step: &PlannedStep, world: &World) -> Option<Pose> {
-    if step.skill == GO_TO_POSE {
-        let [x, y, yaw] = triple(arg(&step.args, "station")?)?;
-        return Some((x, y, Some(yaw)));
-    }
-    let target = target(step)?;
-    // Resolved as the walk resolves it: a place by any of its names, a room by its id or name.
-    if let Some(pose) = waypoint(&target, world) {
-        return Some(pose);
-    }
-    // An object: the robot stops near it, facing it, its heading unknown here.
-    let thing = world.objects.iter().find(|t| t.id == target)?;
-    thing.xy.map(|(x, y)| (x, y, None))
-}
-
-/// Where a route ends, each place it passes checked against the zones.
-fn route(
-    step: &PlannedStep,
-    world: &World,
-    zones: &Zones,
-    problems: &mut Vec<Problem>,
-) -> Option<Pose> {
-    let mut pose = None;
-    let names = arg(&step.args, "places").unwrap_or_default();
-    for name in names
-        .split([',', ';'])
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-    {
-        pose = waypoint(name, world);
-        if let Some((x, y, _)) = pose
+/// The places a route passes that lie in a zone.
+fn route(step: &PlannedStep, world: &World, zones: &Zones, problems: &mut Vec<Problem>) {
+    for name in stance::waypoints(step) {
+        if let Some((x, y, _)) = stance::waypoint(name, world)
             && let Some(zone) = zones.at(x, y)
         {
             problems.push(Problem::new(
@@ -70,70 +29,48 @@ fn route(
             ));
         }
     }
-    pose
 }
 
-/// Where a route passes `name`: a place, or a room's centre.
-fn waypoint(name: &str, world: &World) -> Option<Pose> {
-    if let Some(p) = crate::places::find(&world.places, name) {
-        return Some((p.pose.x, p.pose.y, Some(p.pose.yaw)));
-    }
-    let same = |a: &str| crate::places::same_words(a, name);
-    let room = world.rooms.iter().find(|r| r.id == name || same(&r.name))?;
-    room.xy.map(|(x, y)| (x, y, None))
-}
-
-/// Where a straight walk ends, refusing one that would enter a keep-out zone or that starts too
-/// blind to tell.
+/// What a straight walk from `start` to `end` would enter, or that it starts too blind to tell.
 fn straight(
     step: &PlannedStep,
     walk: &WalkSkill,
-    pose: Option<Pose>,
+    (start, end): (Option<Stance>, Option<Stance>),
     zones: &Zones,
     problems: &mut Vec<Problem>,
-) -> Option<Pose> {
-    let back = arg(&step.args, &walk.direction).is_some_and(|d| d.starts_with("back"));
-    match (pose, step.number(&walk.metres)) {
-        (Some((x, y, Some(yaw))), Some(metres)) if metres > 0.0 => {
-            let along = if back { -metres } else { metres };
-            let end = (x + along * yaw.cos(), y + along * yaw.sin());
-            if let Some((zone, d)) = zones.crossed((x, y), end) {
-                let why = if zone.keeps_out() && zone.contains(x, y) && zone.contains(end.0, end.1)
-                {
-                    format!(
-                        "{} stays inside the keep-out zone `{}`, where the robot stands: \
-                         move it out",
-                        step.summary, zone.name
-                    )
-                } else {
-                    format!(
-                        "{} would {} after {d:.1} m: go less far, or around it",
-                        step.summary,
-                        zone.broken_by()
-                    )
-                };
-                problems.push(Problem::new(&step.id, &walk.metres, why));
-            }
-            Some((end.0, end.1, Some(yaw)))
+) {
+    let Some(metres) = step.number(&walk.metres).filter(|m| *m > 0.0) else {
+        return;
+    };
+    let why = if let (Some((x, y, _)), Some((ex, ey, _))) = (start, end) {
+        let Some((zone, d)) = zones.crossed((x, y), (ex, ey)) else {
+            return;
+        };
+        if zone.keeps_out() && zone.contains(x, y) && zone.contains(ex, ey) {
+            format!(
+                "{} stays inside the keep-out zone `{}`, where the robot stands: move it out",
+                step.summary, zone.name
+            )
+        } else {
+            format!(
+                "{} would {} after {d:.1} m: go less far, or around it",
+                step.summary,
+                zone.broken_by()
+            )
         }
-        (start, Some(metres)) if metres > 0.0 => {
-            if let Some(why) = blind_walk(start, metres, zones) {
-                problems.push(Problem::new(
-                    &step.id,
-                    &walk.metres,
-                    format!("{} {why}", step.summary),
-                ));
-            }
-            None
-        }
-        _ => None,
-    }
+    } else {
+        let Some(why) = blind_walk(start, metres, zones) else {
+            return;
+        };
+        format!("{} {why}", step.summary)
+    };
+    problems.push(Problem::new(&step.id, &walk.metres, why));
 }
 
 /// Why a straight walk of `metres` from a start known only in part may enter a keep-out zone:
 /// with the robot's place unknown any zone may be in reach, with only its heading unknown one
 /// within `metres` of it.
-fn blind_walk(start: Option<Pose>, metres: f64, zones: &Zones) -> Option<String> {
+fn blind_walk(start: Option<Stance>, metres: f64, zones: &Zones) -> Option<String> {
     let fences = zones.fences();
     if fences.is_empty() {
         return None;
@@ -179,6 +116,54 @@ fn to_segment((px, py): (f64, f64), [ax, ay]: [f64; 2], [bx, by]: [f64; 2]) -> f
     (px - ax - t * dx).hypot(py - ay - t * dy)
 }
 
+/// A walk whose `end` is in a zone, or that may end at something in one.
+fn ends_in_a_zone(
+    step: &PlannedStep,
+    end: Option<Stance>,
+    world: &World,
+    zones: &Zones,
+    problems: &mut Vec<Problem>,
+) {
+    if let Some((x, y, _)) = end
+        && let Some(zone) = zones.at(x, y)
+    {
+        problems.push(Problem::new(
+            &step.id,
+            "",
+            format!(
+                "{} ends {}: go somewhere the zones allow, or ask the operator to remove the zone",
+                step.summary,
+                zone.kept_from()
+            ),
+        ));
+    }
+    // A label several objects share: the walk ends at the nearest, known only as it runs.
+    let label = stance::target(step)
+        .filter(|_| end.is_none())
+        .unwrap_or_default();
+    let inside = world
+        .objects
+        .iter()
+        .filter(|o| !label.is_empty() && o.name.eq_ignore_ascii_case(&label))
+        .find_map(|o| {
+            let (x, y) = o.xy?;
+            zones.at(x, y).map(|zone| (o, zone))
+        });
+    if let Some((object, zone)) = inside {
+        problems.push(Problem::new(
+            &step.id,
+            "",
+            format!(
+                "{} may end at {}, {}: name another by its id, or ask the operator to remove the \
+                 zone",
+                step.summary,
+                object.id,
+                zone.kept_from()
+            ),
+        ));
+    }
+}
+
 /// Every step of `steps` that would take the robot into a zone, from `start` (x, y, heading).
 pub(crate) fn check(
     steps: &[PlannedStep],
@@ -189,82 +174,27 @@ pub(crate) fn check(
     zones: &Zones,
 ) -> Vec<Problem> {
     let mut problems = Vec::new();
-    let mut pose: Option<Pose> = start.map(|(x, y, yaw)| (x, y, Some(yaw)));
+    let mut at: Option<Stance> = start.map(|(x, y, yaw)| (x, y, Some(yaw)));
     // An optional step that failed left the robot where it was: after one that moves the base,
     // where the robot stands is not known.
     let mut uncertain = false;
     for step in steps {
         if std::mem::take(&mut uncertain) {
-            pose = None;
+            at = None;
         }
         uncertain = step.optional
             && catalog
                 .skill(&step.skill)
                 .is_some_and(|s| s.resources.iter().any(|r| r == "base"));
-        if [GO_TO_PLACE, GO_TO_POSE, GO_TO_TARGET, WALK_GRAPH].contains(&step.skill.as_str()) {
-            pose = destination(step, world);
-            if let Some((x, y, _)) = pose
-                && let Some(zone) = zones.at(x, y)
-            {
-                problems.push(Problem::new(
-                    &step.id,
-                    "",
-                    format!(
-                        "{} ends {}: go somewhere the zones allow, or ask the operator to remove \
-                         the zone",
-                        step.summary,
-                        zone.kept_from()
-                    ),
-                ));
-            }
-            // A label several objects share: the walk ends at the nearest, known only as it runs.
-            let label = target(step).filter(|_| pose.is_none()).unwrap_or_default();
-            let inside = world
-                .objects
-                .iter()
-                .filter(|o| !label.is_empty() && o.name.eq_ignore_ascii_case(&label))
-                .find_map(|o| {
-                    let (x, y) = o.xy?;
-                    zones.at(x, y).map(|zone| (o, zone))
-                });
-            if let Some((object, zone)) = inside {
-                problems.push(Problem::new(
-                    &step.id,
-                    "",
-                    format!(
-                        "{} may end at {}, {}: name another by its id, or ask the operator to \
-                         remove the zone",
-                        step.summary,
-                        object.id,
-                        zone.kept_from()
-                    ),
-                ));
-            }
-            continue;
+        let end = stance::after(step, at, world, catalog, checks);
+        if stance::goes_somewhere(step) {
+            ends_in_a_zone(step, end, world, zones, &mut problems);
+        } else if step.skill == WALK_ROUTE {
+            route(step, world, zones, &mut problems);
+        } else if let Some(walk) = checks.walk.as_ref().filter(|w| w.skill == step.skill) {
+            straight(step, walk, (at, end), zones, &mut problems);
         }
-        if step.skill == WALK_ROUTE {
-            pose = route(step, world, zones, &mut problems);
-            continue;
-        }
-        if let Some(walk) = checks.walk.as_ref().filter(|w| w.skill == step.skill) {
-            pose = straight(step, walk, pose, zones, &mut problems);
-            continue;
-        }
-        if let Some(turn) = checks.turn.as_ref().filter(|t| t.skill == step.skill) {
-            pose = pose.map(|(x, y, yaw)| {
-                let left = step
-                    .number(&turn.degrees)
-                    .map(|d| if turn.positive_left { d } else { -d });
-                (x, y, yaw.zip(left).map(|(h, d)| h + d.to_radians()))
-            });
-            continue;
-        }
-        if catalog
-            .skill(&step.skill)
-            .is_some_and(|s| s.resources.iter().any(|r| r == "base"))
-        {
-            pose = None;
-        }
+        at = end;
     }
     problems
 }
@@ -272,6 +202,7 @@ pub(crate) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mission::catalog::WALK_GRAPH;
     use crate::mission::plan::{StepArg, Thing};
     use crate::profile::{PlaceConfig, PlacePose, TurnSkill, WalkSkill};
     use crate::zones::Zone;

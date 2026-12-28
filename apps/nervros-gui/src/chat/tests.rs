@@ -872,6 +872,7 @@ fn snapshot_questions_with_pictures_amounts_and_an_answer() {
 #[test]
 fn snapshot_plan_with_records_and_a_preview_warning() {
     use nervros_core::mission::ledger::Track;
+    use nervros_core::mission::{HandReach, Reached};
     let mut chat = Chat::default();
     chat.apply(&Event::User {
         turn: 1,
@@ -900,18 +901,33 @@ fn snapshot_plan_with_records_and_a_preview_warning() {
                 "GoToPlace(place=dining_table_side)",
                 Some(track(8, 8, Some(21.0), None)),
             ),
-            step(
-                "s2",
-                "PickObject(object_id=mug_4, arm=left)",
-                Some(track(
-                    1,
-                    3,
-                    Some(44.0),
-                    Some("nothing called mug_4 on /objects"),
-                )),
-            ),
+            PlannedStep {
+                reach: Some(HandReach {
+                    how: Reached::Well,
+                    said: "the left hand gets to mug mug_4 from where s1 ends".to_owned(),
+                }),
+                ..step(
+                    "s2",
+                    "PickObject(object_id=mug_4, arm=left)",
+                    Some(track(
+                        1,
+                        3,
+                        Some(44.0),
+                        Some("nothing called mug_4 on /objects"),
+                    )),
+                )
+            },
             step("s3", "GoToPlace(place=office_desk_tray)", None),
-            step("s4", "PlaceInto(container_id=tray_1, arm=left)", None),
+            PlannedStep {
+                reach: Some(HandReach {
+                    how: Reached::Barely,
+                    said:
+                        "the left hand only just gets to tray O261 from where s3 ends: it stands \
+                           0.31 m in from the edge of the desk on that side"
+                            .to_owned(),
+                }),
+                ..step("s4", "PlaceInto(container_id=tray_1, arm=left)", None)
+            },
         ],
         worst_case_s: 1500.0,
         concerns: Vec::new(),

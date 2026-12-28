@@ -237,7 +237,7 @@ impl Missions {
                     || catalog
                         .skill(&step.skill)
                         .and_then(|s| s.args.iter().find(|a| a.name == arg.name))
-                        .is_some_and(super::catalog::Arg::is_world_id);
+                        .is_some_and(|a| a.is_world_id() || a.format == "id");
                 let told = known.contains(named) || out.iter().any(|(n, _)| n == named);
                 // A place or a room goes by its own name before any object does.
                 let elsewhere = crate::places::find(&seen.places, named).is_some()

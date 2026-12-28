@@ -456,11 +456,8 @@ pub fn judge(expect: &Expect, seen: &Seen) -> Vec<String> {
         _ => {}
     }
     if let Some(want) = expect.asked {
-        let in_words = seen.missions.is_empty()
-            && seen
-                .replies
-                .last()
-                .is_some_and(|r| r.trim_end().ends_with('?'));
+        let in_words =
+            seen.missions.is_empty() && seen.replies.last().is_some_and(|r| r.contains('?'));
         match (want, seen.questions.is_empty() && !in_words) {
             (true, true) => problems.push("the operator was not asked".to_owned()),
             (false, false) => problems.push(format!(

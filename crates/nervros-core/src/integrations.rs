@@ -63,6 +63,11 @@ pub trait Integration: Send + Sync + std::fmt::Debug {
     async fn arm_poses(&self) -> std::collections::BTreeMap<String, String> {
         std::collections::BTreeMap::new()
     }
+
+    /// How well each hand of its stack gets to a point, for the plan check.
+    async fn reach(&self) -> Option<crate::mission::ReachFn> {
+        None
+    }
 }
 
 /// A motion a stack runs itself as a mission step: its catalog entry, and how it runs. A skill of
@@ -596,10 +601,19 @@ impl Integrations {
 }
 
 #[async_trait]
-impl crate::mission::ArmPoses for Integrations {
+impl crate::mission::Arms for Integrations {
     async fn arm_poses(&self) -> std::collections::BTreeMap<String, String> {
         let all = futures::future::join_all(self.all.iter().map(|i| i.arm_poses())).await;
         all.into_iter().flatten().collect()
+    }
+
+    async fn reach(&self) -> Option<crate::mission::ReachFn> {
+        for stack in &self.all {
+            if let Some(reach) = stack.reach().await {
+                return Some(reach);
+            }
+        }
+        None
     }
 }
 

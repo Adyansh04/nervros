@@ -223,12 +223,7 @@ fn doubt(predicate: &str, ok: Option<bool>, seen: &Observed, since_s: f64) -> Op
             let object = object(&seen.objects, args.first()?)?;
             let id = text(object, "id");
             // Taken to be there on the word of the hand that let go of it.
-            let guessed = object["expected"].as_array().is_some_and(|places| {
-                places
-                    .iter()
-                    .any(|p| matches!(p["why"].as_str(), Some("put_down" | "rode_along")))
-            });
-            if guessed {
+            if placed_unseen(object) {
                 return Some(Doubt {
                     why: format!("{id} was put down there, and no camera has seen it there yet"),
                     unseen: true,
@@ -662,6 +657,13 @@ pub fn room_said(seen: &Observed, room_id: &str) -> String {
             (kind, _) => format!("the {} ({room_id})", kind.replace('_', " ")),
         },
     )
+}
+
+/// Whether no camera has seen `object` where the world model has it: a hand let go of it there, or
+/// what it stood on was moved there.
+pub(super) fn placed_unseen(object: &Value) -> bool {
+    let mut places = object["expected"].as_array().into_iter().flatten();
+    places.any(|p| matches!(p["why"].as_str(), Some("put_down" | "rode_along")))
 }
 
 /// Whether `name` is a room's id, or what it is called.

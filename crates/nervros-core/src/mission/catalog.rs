@@ -119,6 +119,35 @@ pub struct Skill {
     /// own catalog, it is as the profile says of the executor.
     #[serde(default)]
     pub checkpoint: Option<bool>,
+    /// How much nearer to its thing it brings the base itself, as a pick that walks up to a table;
+    /// none for a skill that leaves the base where it stands.
+    #[serde(default)]
+    pub approach: Option<Approach>,
+}
+
+/// How a skill brings the base up to what it handles.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct Approach {
+    /// The farthest it moves the base, m.
+    pub m: f64,
+    /// How near the base's centre gets to the edge of what the thing stands on, m.
+    #[serde(default)]
+    pub edge_m: f64,
+    /// The farthest ahead of the base's centre it leaves its thing, m.
+    #[serde(default = "arms_length")]
+    pub to_m: f64,
+    /// How far to a side of the robot's heading the thing may be when it starts, degrees.
+    #[serde(default = "anywhere")]
+    pub ahead_deg: f64,
+}
+
+const fn anywhere() -> f64 {
+    180.0
+}
+
+/// Farther ahead than any hand is used.
+const fn arms_length() -> f64 {
+    1.5
 }
 
 /// One input of a skill, or one of its outputs.

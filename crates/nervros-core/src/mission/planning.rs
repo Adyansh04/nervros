@@ -221,7 +221,9 @@ impl Missions {
             rooms: things(&seen.rooms, "rooms", room_name, "/centroid"),
             objects: things(&seen.objects, "objects", object_name, "/pose/position"),
             robot: seen.pose,
+            heading: self.stands().map(|(_, _, yaw)| yaw),
             holding,
+            reach: None,
         }
     }
 
@@ -269,7 +271,8 @@ impl Missions {
             Err(e) => return ToolOutcome::failed(e),
         };
         let seen = self.observe().await;
-        let world = self.world_of(&seen);
+        let mut world = self.world_of(&seen);
+        world.reach = self.reach(&seen).await;
         let mut compiled = match self
             .sound(plan, &catalog, (&seen, &world), (by, &sent))
             .await
@@ -306,7 +309,8 @@ impl Missions {
         if let Some(why) = self.cannot_walk(&compiled, &catalog).await {
             return ToolOutcome::refused(why);
         }
-        let (blocking, concerns) = self.concerns(&compiled, &catalog, by).await;
+        let out_of_reach = self.judge_reach(&mut compiled, &catalog, &world).await;
+        let (blocking, concerns) = self.concerns(&compiled, &catalog, out_of_reach, by).await;
         if blocking && by == By::Model && !self.questioned.swap(true, Ordering::SeqCst) {
             return questioned(&concerns);
         }
@@ -408,9 +412,14 @@ impl Missions {
         let Some(zones) = self.guard.get().and_then(|g| g.zones()) else {
             return Vec::new();
         };
-        let (map, base) = (&self.profile.ros.map_frame, &self.profile.ros.base_frame);
-        let start = self.robot.transform(map, base).ok().map(|t| t.planar());
-        super::fence::check(steps, start, world, catalog, &self.config.checks, zones)
+        super::fence::check(
+            steps,
+            self.stands(),
+            world,
+            catalog,
+            &self.config.checks,
+            zones,
+        )
     }
 
     /// Why `steps`, the ones a running mission has still to do, may not run now that the zones
@@ -429,10 +438,12 @@ impl Missions {
         &self,
         compiled: &Compiled,
         catalog: &Catalog,
+        out_of_reach: Vec<Concern>,
         by: By,
     ) -> (bool, Vec<Concern>) {
         let request = self.request();
         let mut found = sanity::check(&request, &compiled.steps, &self.config.checks);
+        found.extend(out_of_reach);
         found.extend(sanity::dead_ends(&compiled.steps, catalog));
         if !found.is_empty() {
             return (true, found);
@@ -772,6 +783,12 @@ impl Missions {
         }
     }
 
+    /// Where the robot stands on the map: x, y and heading.
+    pub(super) fn stands(&self) -> Option<(f64, f64, f64)> {
+        let (map, base) = (&self.profile.ros.map_frame, &self.profile.ros.base_frame);
+        self.robot.transform(map, base).ok().map(|t| t.planar())
+    }
+
     /// The executor's state and the world model now, read together.
     pub(crate) async fn observe(&self) -> Observed {
         let world = self.profile.world.as_ref();
@@ -784,8 +801,8 @@ impl Missions {
                 .unwrap_or(Value::Null)
         };
         let arms = async {
-            match self.arm_poses.get() {
-                Some(poses) => poses.arm_poses().await,
+            match self.arms.get() {
+                Some(arms) => arms.arm_poses().await,
                 None => std::collections::BTreeMap::new(),
             }
         };
@@ -795,12 +812,7 @@ impl Missions {
             state,
             arms
         );
-        let (map, base) = (&self.profile.ros.map_frame, &self.profile.ros.base_frame);
-        let pose = self
-            .robot
-            .transform(map, base)
-            .ok()
-            .map(|t| (t.translation[0], t.translation[1]));
+        let pose = self.stands().map(|(x, y, _)| (x, y));
         Observed {
             now_s: self.robot.ros_now_s(),
             pose,

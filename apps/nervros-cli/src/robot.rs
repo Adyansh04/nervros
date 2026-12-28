@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use nervros_core::look::LookTool;
+use nervros_core::mission::Reached;
 use nervros_core::segment::SegmentTool;
 use nervros_core::tools::{Status, Tool};
 use nervros_core::vision::{Cameras, SnapshotStore};
@@ -172,6 +173,10 @@ fn print_plan(
             format!("  ({} of {} ok{typical})", t.succeeded, t.runs)
         });
         println!("    {} {}{record}", s.id, s.summary);
+        // Out of reach is among the concerns below.
+        if let Some(r) = s.reach.as_ref().filter(|r| r.how == Reached::Barely) {
+            println!("       {}", safe(&r.said));
+        }
     }
     for c in concerns {
         let step = if c.step.is_empty() {
