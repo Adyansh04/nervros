@@ -62,33 +62,47 @@ impl Missions {
                 }
             },
         };
+        let steps: Vec<String> = compiled
+            .steps
+            .iter()
+            .map(|s| format!("{} {}", s.id, s.summary))
+            .collect();
         let message = if by == By::Operator {
             // An edit in the window keeps the plan's name, and the model told what it had planned:
             // the steps that run name the mission, here and in its report.
-            let steps: Vec<String> = compiled
-                .steps
-                .iter()
-                .map(|s| format!("{} {}", s.id, s.summary))
-                .collect();
-            compiled.plan.intent = format!("the operator's steps: {}", steps.join("; "));
+            let steps = steps.join("; ");
+            compiled.plan.intent = format!("the operator's steps: {steps}");
             format!(
-                "the operator set these steps themselves, in place of any you planned: {}. The \
+                "the operator set these steps themselves, in place of any you planned: {steps}. The \
                  mission is running; a report follows when it ends. Tell the operator it started, \
-                 saying what these steps do, not what was first asked for.",
-                steps.join("; ")
+                 saying what these steps do, not what was first asked for."
             )
-        } else {
+        } else if compiled.answers.is_empty() {
             "the mission is running; a report follows when it ends. Tell the operator it started."
                 .to_owned()
+        } else {
+            format!(
+                "the operator was asked first ({}), and the plan was changed to that: what runs is \
+                 in `steps`. A report follows when it ends. Tell the operator it started, by those \
+                 steps.",
+                compiled.answers.join("; ")
+            )
         };
+        let mut data = json!({});
+        if !compiled.answers.is_empty() {
+            data["steps"] = json!(steps);
+        }
         match self.launch(compiled, Reported::ToModel, goal).await {
-            Ok(id) => ToolOutcome {
-                status: Status::Accepted,
-                data: json!({"mission_id": id}),
-                message,
-                images: Vec::new(),
-                sight: None,
-            },
+            Ok(id) => {
+                data["mission_id"] = json!(id);
+                ToolOutcome {
+                    status: Status::Accepted,
+                    data,
+                    message,
+                    images: Vec::new(),
+                    sight: None,
+                }
+            }
             Err(e) => ToolOutcome::failed(e),
         }
     }

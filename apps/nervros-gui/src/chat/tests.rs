@@ -847,7 +847,7 @@ fn snapshot_questions_with_pictures_amounts_and_an_answer() {
         .to_vec();
     chat.apply(&ask(
         1,
-        "How far? (WalkStraight forward)",
+        "How far? (walk straight forward)",
         far.clone(),
         Why::NotSaid,
     ));
@@ -862,7 +862,7 @@ fn snapshot_questions_with_pictures_amounts_and_an_answer() {
     chat.apply(&ask(2, "Which red mug do you mean?", mugs, Why::SeveralFit));
     chat.apply(&ask(
         3,
-        "How far? (WalkStraight backward)",
+        "How far? (walk straight backward)",
         far,
         Why::NotSaid,
     ));

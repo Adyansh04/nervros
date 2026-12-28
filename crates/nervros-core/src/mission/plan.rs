@@ -701,6 +701,8 @@ pub struct Compiled {
     pub goal: Vec<String>,
     /// The checks' doubts about it, one line each, for the operator who approves it.
     pub concerns: Vec<String>,
+    /// What the harness asked the operator about it, each with their answer, which is in it.
+    pub answers: Vec<String>,
 }
 
 /// Something wrong with a plan, for the model to fix.
@@ -848,6 +850,7 @@ pub fn compile(
         catalog_version: catalog.catalog_version.clone(),
         goal: sim.end_state(),
         concerns: Vec::new(),
+        answers: Vec::new(),
     })
 }
 

@@ -34,7 +34,7 @@ struct Unsaid {
     arg: String,
     /// The value it usually has, where the catalog says.
     usual: Option<f64>,
-    /// The steps in words, without the amount: "`WalkStraight` forward".
+    /// The steps in words, without the amount: "walk straight forward".
     said: String,
 }
 
@@ -83,7 +83,8 @@ impl Missions {
     }
 
     /// `plan` with the things it names as the operator meant them: by its id each that their words
-    /// tell apart, and the one they choose where only they know which. The `asked` go into it.
+    /// tell apart, and the one they choose where only they know which. What they were asked goes
+    /// into `answers`.
     ///
     /// # Errors
     ///
@@ -94,6 +95,7 @@ impl Missions {
         plan: &mut Plan,
         catalog: &Catalog,
         seen: &Observed,
+        answers: &mut Vec<String>,
     ) -> Result<(), ToolOutcome> {
         let Some(asks) = self.asks.get() else {
             return Ok(());
@@ -114,6 +116,7 @@ impl Missions {
                         why: Why::SeveralFit,
                     };
                     let answer = asks.ask(question).await.ok_or_else(unanswered)?;
+                    answers.push(format!("Which {called}? {answer}"));
                     let answered = labels.iter().zip(&things).find(|(label, thing)| {
                         **label == answer || text(thing, "id") == answer.trim()
                     });
@@ -126,8 +129,8 @@ impl Missions {
         Ok(())
     }
 
-    /// `plan` with the amounts nobody gave as the catalog has them, or as the operator answers;
-    /// whether anything in it changed.
+    /// `plan` with the amounts nobody gave as the catalog has them, or as the operator answers into
+    /// `answers`; whether anything in it changed.
     ///
     /// # Errors
     ///
@@ -136,6 +139,7 @@ impl Missions {
         &self,
         plan: &mut Plan,
         catalog: &Catalog,
+        answers: &mut Vec<String>,
     ) -> Result<bool, ToolOutcome> {
         let Some(asks) = self.asks.get() else {
             return Ok(false);
@@ -151,12 +155,14 @@ impl Missions {
                     label,
                     ..Choice::default()
                 });
+                let text = unit.question(&unsaid.arg, &unsaid.said);
                 let question = Question {
-                    text: unit.question(&unsaid.arg, &unsaid.said),
+                    text: text.clone(),
                     choices: choices.collect(),
                     why: Why::NotSaid,
                 };
                 let answer = asks.ask(question).await.ok_or_else(unanswered)?;
+                answers.push(format!("{text} {answer}"));
                 amounts::answered(&answer, &unsaid.arg).ok_or_else(|| said_instead(&answer))?
             };
             for (at, value) in &unsaid.steps {
@@ -303,17 +309,20 @@ fn same(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
 }
 
-/// A step in words without argument `but`: "`WalkStraight` forward".
+/// A step in words without argument `but`: "walk straight forward".
 fn in_words(step: &Step, but: &str) -> String {
-    let rest: Vec<&str> = step
-        .args
-        .iter()
-        .filter(|a| a.name != but)
-        .map(|a| a.value.trim())
-        .collect();
-    format!("{} {}", step.skill, rest.join(" "))
-        .trim()
-        .to_owned()
+    let mut words = String::new();
+    for c in step.skill.chars() {
+        if c.is_uppercase() && !words.is_empty() {
+            words.push(' ');
+        }
+        words.extend(c.to_lowercase());
+    }
+    for arg in step.args.iter().filter(|a| a.name != but) {
+        words.push(' ');
+        words.push_str(arg.value.trim());
+    }
+    words
 }
 
 /// Puts `meant` where the steps have `chosen`, its label in place of the other's too.
@@ -362,9 +371,13 @@ fn meant<'v>(request: &str, named: &str, seen: &'v Observed) -> Option<Meant<'v>
     if by_id.is_none() && called_so.len() < 2 {
         return None;
     }
+    let words = amounts::words(request);
+    // "The mug O17" says which by itself.
+    if by_id.is_some() && words.contains(&named.to_ascii_lowercase()) {
+        return None;
+    }
     let first = called_so.first()?;
     let is_one = |o: &Value| called_so.iter().any(|t| text(t, "id") == text(o, "id"));
-    let words = amounts::words(request);
     let noun = [text(first, "name"), text(first, "label")]
         .iter()
         .filter_map(|n| n.split_whitespace().next_back())
@@ -595,6 +608,7 @@ mod tests {
             "what it is was said before"
         );
         assert_eq!(asked("Go to the tray", "O6"), None);
+        assert_eq!(asked("Pick up the red mug, O2", "O2"), None);
         // The plan took another than the words say.
         assert_eq!(
             asked("Pick up the red mug in the kitchen", "O2").unwrap().1,

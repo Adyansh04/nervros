@@ -1736,7 +1736,7 @@ async fn an_amount_nobody_gave_is_asked_and_the_answer_goes_into_the_plan() {
     let planned = missions.plan(walk.clone(), By::Model).await;
     assert_eq!(planned.status, Status::Succeeded, "{}", planned.message);
     assert_eq!(compiled_args(&missions, &planned, 0), ["0.5"]);
-    assert_eq!(lock(&asked)[0].text, "How far? (WalkStraight)");
+    assert_eq!(lock(&asked)[0].text, "How far? (walk straight)");
     let offered: Vec<String> = lock(&asked)[0]
         .choices
         .iter()

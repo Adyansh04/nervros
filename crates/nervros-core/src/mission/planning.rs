@@ -335,12 +335,14 @@ impl Missions {
         (seen, world): (&Observed, &World),
         (by, sent): (By, &Value),
     ) -> Result<Compiled, ToolOutcome> {
+        let mut answers = Vec::new();
         if by == By::Model {
-            self.name_things(&mut plan, catalog, seen).await?;
+            self.name_things(&mut plan, catalog, seen, &mut answers)
+                .await?;
         }
         let mut settled = by != By::Model;
         loop {
-            let compiled = match plan::compile(&plan, catalog, world, by) {
+            let mut compiled = match plan::compile(&plan, catalog, world, by) {
                 Ok(c) => c,
                 Err(problems) => return Err(self.rejected(&json!(problems), sent, by).await),
             };
@@ -350,8 +352,15 @@ impl Missions {
             }
             // Asked only about a sound plan, and once: with the answers in it, it is checked again.
             if std::mem::replace(&mut settled, true)
-                || !self.settle_amounts(&mut plan, catalog).await?
+                || !self
+                    .settle_amounts(&mut plan, catalog, &mut answers)
+                    .await?
             {
+                // The model named the plan before the operator answered.
+                if !answers.is_empty() {
+                    compiled.plan.intent = name_from(&self.request());
+                }
+                compiled.answers = answers;
                 return Ok(compiled);
             }
         }
