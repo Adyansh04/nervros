@@ -41,19 +41,16 @@ impl Price {
     /// What a call's tokens cost, in US dollars.
     #[must_use]
     pub fn cost(&self, tokens: Tokens) -> f64 {
-        let fresh = tokens
-            .input
-            .saturating_sub(tokens.cached.saturating_add(tokens.cache_write));
         let millions = |n: u64| f64::from(u32::try_from(n).unwrap_or(u32::MAX)) / 1e6;
-        millions(fresh) * self.input
+        millions(tokens.fresh()) * self.input
             + millions(tokens.cached) * self.cache_read
             + millions(tokens.cache_write) * self.cache_write
             + millions(tokens.output) * self.output
     }
 }
 
-/// One call's tokens as the provider counted them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Tokens as the provider counted them, of one call or of many added up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
     /// Every prompt token: fresh, read from the cache and written to it.
     pub input: u64,
@@ -63,6 +60,43 @@ pub struct Tokens {
     pub cache_write: u64,
     /// Reply tokens.
     pub output: u64,
+}
+
+impl Tokens {
+    /// Prompt tokens neither read from the cache nor written to it.
+    #[must_use]
+    pub fn fresh(&self) -> u64 {
+        self.input
+            .saturating_sub(self.cached.saturating_add(self.cache_write))
+    }
+}
+
+impl std::ops::AddAssign for Tokens {
+    fn add_assign(&mut self, more: Self) {
+        self.input += more.input;
+        self.cached += more.cached;
+        self.cache_write += more.cache_write;
+        self.output += more.output;
+    }
+}
+
+/// What one model has been used for: its calls, their tokens, and their price where it has one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Calls that came back.
+    pub calls: u64,
+    /// Their tokens.
+    pub tokens: Tokens,
+    /// What they cost, in US dollars; nothing for a model without a price.
+    pub usd: f64,
+}
+
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, more: Self) {
+        self.calls += more.calls;
+        self.tokens += more.tokens;
+        self.usd += more.usd;
+    }
 }
 
 /// A provider's budget, as `models.toml` gives it.

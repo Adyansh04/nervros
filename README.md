@@ -189,6 +189,8 @@ cargo run -p nervros-cli -- --profile profiles/example/nervros.toml eval suite.t
 # A model against a scripted robot: no ROS graph, no simulator (ROS is still sourced to build).
 cargo run -p nervros-cli -- --profile scenarios/bench/nervros.toml eval scenarios/bench/suite.toml \
   --robot scenarios/robot/robot.toml --robot scenarios/bench/robot.toml
+# Better, worse, no real difference, or too few trials to say: two evals' report folders.
+cargo run -p nervros-cli -- compare evals/before evals/after
 # The live robot written as a scripted one, and a draft of its self-description.
 cargo run -p nervros-cli -- --profile profiles/example/nervros.toml record robot.toml
 cargo run -p nervros-cli -- --profile profiles/example/nervros.toml whoami

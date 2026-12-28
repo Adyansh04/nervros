@@ -119,27 +119,43 @@ pub fn log_of(history: &Path) -> PathBuf {
     history.with_file_name(name.replace(".history.json", ".ndjson"))
 }
 
-/// A session as an eval case, appended to the suite of saved cases in the state folder: its id
-/// and the suite's path. The case expects what happened, to trim before relying on it.
+/// A session kept as an eval case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedCase {
+    pub id: String,
+    /// The suite file it was added to.
+    pub suite: PathBuf,
+    /// It forbids a plan the operator turned down.
+    pub corrected: bool,
+}
+
+/// A session as an eval case, appended to the suite of saved cases in the state folder. What the
+/// case expects is to trim before relying on it.
 ///
 /// # Errors
 ///
 /// The log cannot be read, holds no operator message, or the suite cannot be written.
-pub fn save_as_case(log: &Path) -> Result<(String, PathBuf), String> {
+pub fn save_as_case(log: &Path) -> Result<SavedCase, String> {
     let text = std::fs::read_to_string(log).map_err(|e| format!("{}: {e}", log.display()))?;
-    let mut case = nervros_core::evalcase::from_log(&text, "");
-    let first = case
+    let mut drawn = nervros_core::evalcase::from_log(&text, "");
+    let first = drawn
+        .case
         .say
         .first()
         .ok_or("the session has no operator message")?;
-    case.id = slug(first);
+    drawn.case.id = slug(first);
+    let corrected = !drawn.case.expect.not_steps.is_empty();
     let suite = nervros_core::app::state_dir()
         .join("evals")
         .join("saved.toml");
     // Saved twice, or two sessions that began alike, still make two cases.
-    let id = nervros_core::evalcase::append(&suite, case, log)
+    let id = nervros_core::evalcase::append(&suite, drawn, log)
         .map_err(|e| format!("{}: {e}", suite.display()))?;
-    Ok((id, suite))
+    Ok(SavedCase {
+        id,
+        suite,
+        corrected,
+    })
 }
 
 /// A case id from the operator's words: "turn-left-90-degrees".

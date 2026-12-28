@@ -1,5 +1,5 @@
-//! A robot from a file: what the scenario tests talk to, and what `nervros-cli eval --robot` runs a
-//! suite against, so models can be compared in seconds, without a simulator.
+//! A robot from a file: what the scenario tests talk to, and what `nervros-cli eval --robot` and
+//! the window's own eval run against, so models can be compared in seconds, without a simulator.
 //!
 //! Services answer with a fixed response, or one chosen by a word in the request; actions run to a
 //! fixed end and topics hold one message. A camera gives the one image its file holds, and a
@@ -7,11 +7,11 @@
 //! and turning. The graph, what each node publishes and subscribes to, the nodes each component
 //! container hosts, parameters, topic rates and frames make it look to the ROS tools like a live
 //! graph; a service the graph lists without a response is not reachable.
-//! Callers parse the file (TOML in this repository) into [`ScriptedRobot`] and
-//! [`ScriptedRobot::build`] it.
+//! [`ScriptedRobot::read`] reads TOML files; a file inside another one parses into
+//! [`ScriptedRobot`], and either is [`ScriptedRobot::build`] into the robot.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -539,6 +539,27 @@ fn names_and_types(map: &BTreeMap<String, String>) -> NamesAndTypes {
 }
 
 impl ScriptedRobot {
+    /// The robot that TOML `files` describe, each over the one before, key by key; a camera's
+    /// image is found beside the file that names it.
+    ///
+    /// # Errors
+    ///
+    /// A file cannot be read or parsed.
+    pub fn read(files: &[PathBuf]) -> Result<Self, String> {
+        let mut robot = Self::default();
+        for file in files {
+            let wrong = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
+            let text = std::fs::read_to_string(file).map_err(|e| wrong(&e))?;
+            let mut next: Self = toml::from_str(&text).map_err(|e| wrong(&e))?;
+            let folder = file.parent().unwrap_or_else(|| Path::new("."));
+            for image in next.frames.values_mut() {
+                *image = folder.join(&*image);
+            }
+            robot = robot.with(next);
+        }
+        Ok(robot)
+    }
+
     /// This robot with `other`'s entries in place of its own, key by key.
     #[must_use]
     pub fn with(mut self, other: Self) -> Self {

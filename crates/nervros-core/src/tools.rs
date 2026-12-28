@@ -870,6 +870,14 @@ impl Registry {
         Ok(())
     }
 
+    /// Takes out every tool whose name `pattern` matches, and says how many there were.
+    pub fn leave_out(&mut self, pattern: &str) -> usize {
+        let before = self.tools.len();
+        self.tools
+            .retain(|name, _| !crate::guard::glob_match(pattern, name));
+        before - self.tools.len()
+    }
+
     /// A tool by name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
@@ -972,6 +980,16 @@ mod tests {
         .unwrap();
         let reg = Registry::from_config(&[topic], &robot(), &fixed(), &guard).unwrap();
         assert_eq!(reg.get("objects").unwrap().spec().risk, Risk::Observe);
+    }
+
+    #[test]
+    fn tools_are_left_out_by_name_or_pattern() {
+        let tools = ["nav_check", "nav_status", "look"].map(|n| config(n, "/x", "x/srv/Find"));
+        let guard = Guard::new(Policy::default());
+        let mut reg = Registry::from_config(&tools, &robot(), &fixed(), &guard).unwrap();
+        assert_eq!(reg.leave_out("nav"), 0, "a name is whole");
+        assert_eq!(reg.leave_out("nav_*"), 2);
+        assert!(reg.get("nav_check").is_none() && reg.get("look").is_some());
     }
 
     #[tokio::test]

@@ -106,6 +106,9 @@ pub enum StartError {
     /// A `[[policy.rule]]` that could never apply.
     #[error("{0}")]
     Rule(String),
+    /// Something to leave out that the agent does not have, or must keep.
+    #[error("cannot leave out `{0}`: {1}")]
+    Without(String, &'static str),
     /// The session log.
     #[error("opening the session log: {0}")]
     Log(std::io::Error),
@@ -339,20 +342,16 @@ fn robot_tools(
 /// What the cameras give beyond `look`: watches on what they show, and `when` over the frames
 /// they kept, which the world model's history narrows when the robot has missions.
 fn camera_memory(
-    (profile, cameras, keyframes): (
-        &Profile,
-        Option<&Arc<Cameras>>,
-        Option<&Arc<crate::vision::Keyframes>>,
-    ),
+    (profile, seeing): (&Profile, &Seeing),
     (llm, snapshots): (&Arc<Llm>, &Arc<SnapshotStore>),
     (watches, missions): (&crate::watch::Watches, Option<&Arc<Missions>>),
     registry: &mut Registry,
 ) -> Result<(), StartError> {
     let seer = Arc::clone(llm) as Arc<dyn crate::look::Seer>;
-    if let Some(cameras) = cameras {
+    if let Some(cameras) = &seeing.cameras {
         watches.see_through(Arc::clone(cameras), Arc::clone(&seer));
     }
-    if let Some((keyframes, config)) = keyframes.zip(profile.keyframes.as_ref()) {
+    if let Some((keyframes, config)) = seeing.keyframes.as_ref().zip(profile.keyframes.as_ref()) {
         registry.add(Arc::new(crate::tools::when::WhenTool::new(
             Arc::clone(keyframes),
             seer,
@@ -567,6 +566,9 @@ pub struct StartOptions {
     /// operator's nor leave theirs behind. The quota ledger stays where it is, so free-tier
     /// counts hold.
     pub state: Option<PathBuf>,
+    /// Parts to do without, so an eval can say what each is worth: `critic`, `advisor`, and
+    /// tools by name or pattern, such as `nav_*`.
+    pub without: Vec<String>,
 }
 
 /// A session for the window or the terminal: its conversation saved after every turn and its
@@ -730,6 +732,41 @@ struct ModelLayer {
     advisor: Option<Arc<dyn crate::mission::advice::Advisor>>,
 }
 
+impl ModelLayer {
+    /// Drops the second opinions named in `without`, and gives back the rest of it: tools, which
+    /// are known only later.
+    fn do_without(&mut self, without: Vec<String>) -> Result<Vec<String>, StartError> {
+        let mut tools = Vec::new();
+        for part in without {
+            let had = match part.as_str() {
+                "critic" => self.critic.take().is_some(),
+                "advisor" => self.advisor.take().is_some(),
+                _ => {
+                    tools.push(part);
+                    continue;
+                }
+            };
+            if !had {
+                return Err(StartError::Without(part, "models.toml gives it no model"));
+            }
+        }
+        Ok(tools)
+    }
+}
+
+/// Takes the tools `patterns` match out of the agent, all but `stop`.
+fn leave_out(patterns: Vec<String>, registry: &mut Registry) -> Result<(), StartError> {
+    for pattern in patterns {
+        if crate::guard::glob_match(&pattern, "stop") {
+            return Err(StartError::Without(pattern, "`stop` always stays"));
+        }
+        if registry.leave_out(&pattern) == 0 {
+            return Err(StartError::Without(pattern, "no tool has that name"));
+        }
+    }
+    Ok(())
+}
+
 /// The profile's models behind a router that keeps its privacy mode and the shared quota ledger,
 /// for what calls models outside a session, such as the CLI's `ask`.
 ///
@@ -822,20 +859,6 @@ fn mission_tools(
     Ok(Some(schedules))
 }
 
-/// Where what runs in the background reports.
-fn report_into(
-    session: &crate::session::SessionHandle,
-    watches: &crate::watch::Watches,
-    bags: &crate::bag::Bags,
-    schedules: Option<&Arc<crate::schedule::Schedules>>,
-) {
-    watches.attach(session.clone());
-    bags.attach(session.clone());
-    if let Some(s) = schedules {
-        s.attach(session.clone());
-    }
-}
-
 /// The tool that records topics, its files beside the robot's others.
 fn bag_tool(
     profile: &Profile,
@@ -912,6 +935,147 @@ fn job_tools(
     Ok(Some(store))
 }
 
+/// What runs while the conversation goes on, beside the watches and schedules.
+struct InBackground {
+    jobs: Arc<crate::job::Jobs>,
+    programs: Option<Arc<crate::program::Store>>,
+    bags: Arc<crate::bag::Bags>,
+}
+
+/// The tools of what runs in the background, and the one that lists and ends it all.
+fn background_tools(
+    (profile, ledger): (&Profile, &Path),
+    (robot, schemas, guard): (&Arc<dyn RobotPort>, &Arc<dyn SchemaSource>, &Arc<Guard>),
+    (watches, missions, schedules): (
+        &Arc<crate::watch::Watches>,
+        Option<&Arc<Missions>>,
+        Option<&Arc<crate::schedule::Schedules>>,
+    ),
+    registry: &mut Registry,
+) -> Result<InBackground, StartError> {
+    let jobs = crate::job::Jobs::new(Arc::clone(guard));
+    let programs = job_tools(profile, missions, &jobs, ledger, registry)?;
+    let bags = bag_tool(profile, (robot, schemas), ledger, registry)?;
+    background_tool(watches, &jobs, (schedules, &bags), registry)?;
+    Ok(InBackground {
+        jobs,
+        programs,
+        bags,
+    })
+}
+
+/// What an agent is made of before its session starts: its tools, and the parts behind them that
+/// the session, the window and the doctor reach.
+struct Parts {
+    registry: Registry,
+    stop: Arc<dyn Tool>,
+    snapshots: Arc<SnapshotStore>,
+    editor: Option<Arc<crate::editor::EditorClient>>,
+    places: Arc<crate::places::Places>,
+    zones: Arc<crate::zones::Zones>,
+    integrations: Arc<Integrations>,
+    watches: Arc<crate::watch::Watches>,
+    incidents: Arc<crate::incident::Investigator>,
+    mcp: Vec<crate::doctor::Check>,
+    skills: Vec<crate::skills::Skill>,
+    memory: Arc<crate::memory::Memory>,
+    missions: Option<Arc<Missions>>,
+    schedules: Option<Arc<crate::schedule::Schedules>>,
+    background: InBackground,
+    inbox: Option<Arc<crate::mission::inbox::Inbox>>,
+}
+
+impl Parts {
+    /// Builds every part the profile has, its files beside `ledger`, without the parts named in
+    /// `without`.
+    fn assemble(
+        profile: &Profile,
+        (robot, guard): (&Arc<dyn RobotPort>, &Arc<Guard>),
+        ledger: &Path,
+        mut models: ModelLayer,
+        without: Vec<String>,
+    ) -> Result<Self, StartError> {
+        let tools_out = models.do_without(without)?;
+        let llm = models.llm;
+        let schemas: Arc<dyn SchemaSource> = Arc::new(RosidlSchemas::load(profile)?);
+        let mut registry = Registry::from_config(&profile.tools, robot, &schemas, guard)?;
+        let snapshots = Arc::new(SnapshotStore::default());
+        let mut seeing = seeing_tools(profile, robot, (&llm, ledger), &snapshots, &mut registry)?;
+        let places = place_tools(profile, robot, ledger, &mut registry)?;
+        let stack_parts = (ledger, &places, guard, &llm);
+        let (zones, integrations, port) =
+            zone_and_stack_tools(profile, (robot, &schemas), stack_parts, &mut registry)?;
+        let goals = integrations.goals();
+        robot_tools(profile, robot, (&schemas, guard), goals, &mut registry)?;
+        let (watches, incidents) = debug_tools(profile, (robot, &schemas), ledger, &mut registry)?;
+        let mcp = mcp_tools(profile, models.privacy, &mut registry);
+        let skills = skill_tools(profile, &mut registry)?;
+        let halts = (ledger, &integrations);
+        let (memory, stop) = memory_and_stop(profile, &port, halts, &mut registry)?;
+        let missions = missions(
+            profile,
+            Arc::clone(&places),
+            port,
+            guard,
+            ledger,
+            models.critic,
+            models.advisor,
+            seeing.vision.take(),
+        );
+        let schedules = mission_tools(missions.as_ref(), (guard, &incidents), &mut registry)?;
+        let watching = (watches.as_ref(), missions.as_ref());
+        camera_memory(
+            (profile, &seeing),
+            (&llm, &snapshots),
+            watching,
+            &mut registry,
+        )?;
+        let background = background_tools(
+            (profile, ledger),
+            (robot, &schemas, guard),
+            (&watches, missions.as_ref(), schedules.as_ref()),
+            &mut registry,
+        )?;
+        check_rules(profile, &registry)?;
+        leave_out(tools_out, &mut registry)?;
+        let inbox = improvement_inbox(profile, ledger, &llm, &registry, missions.as_ref());
+        Ok(Self {
+            registry,
+            stop,
+            snapshots,
+            editor: seeing.editor,
+            places,
+            zones,
+            integrations,
+            watches,
+            incidents,
+            mcp,
+            skills,
+            memory,
+            missions,
+            schedules,
+            background,
+            inbox,
+        })
+    }
+
+    /// Gives every part that speaks up by itself the session to speak in.
+    fn report_into(&self, session: &crate::session::SessionHandle) {
+        if let Some(m) = &self.missions {
+            m.attach(session.clone());
+            m.set_arm_poses(Arc::clone(&self.integrations) as Arc<dyn crate::mission::ArmPoses>);
+        }
+        self.watches.attach(session.clone());
+        self.background.bags.attach(session.clone());
+        if let Some(s) = &self.schedules {
+            s.attach(session.clone());
+        }
+        self.integrations.attach(session);
+        self.background.jobs.attach(session.clone());
+        self.incidents.attach(session);
+    }
+}
+
 /// Starts an agent as `options` say. Must run inside a tokio runtime.
 ///
 /// # Errors
@@ -925,104 +1089,52 @@ pub fn start_with(
 ) -> Result<Agent, StartError> {
     let profile = Profile::load(profile_path)?;
     let models = model_layer(&profile, ledger, options.model)?;
+    let llm = Arc::clone(&models.llm);
+    let guard = Arc::new(Guard::new(profile.policy.clone()));
     // The robot's files live beside the quota ledger unless the caller keeps them elsewhere.
     let own = options.state.map(|dir| dir.join("quota.json"));
     let ledger = own.as_deref().unwrap_or(ledger);
+    let mut parts = Parts::assemble(&profile, (&robot, &guard), ledger, models, options.without)?;
     let (pending_file, unanswered) = waiting_requests(options.history.as_deref());
-    let llm = Arc::clone(&models.llm);
-    let guard = Arc::new(Guard::new(profile.policy.clone()));
-    let schemas: Arc<dyn SchemaSource> = Arc::new(RosidlSchemas::load(&profile)?);
-    let mut registry = Registry::from_config(&profile.tools, &robot, &schemas, &guard)?;
-    let snapshots = Arc::new(SnapshotStore::default());
-    let seeing = seeing_tools(&profile, &robot, (&llm, ledger), &snapshots, &mut registry)?;
-    let places = place_tools(&profile, &robot, ledger, &mut registry)?;
-    let stack_parts = (ledger, &places, &guard, &llm);
-    let (zones, integrations, port) =
-        zone_and_stack_tools(&profile, (&robot, &schemas), stack_parts, &mut registry)?;
-    let goals = integrations.goals();
-    robot_tools(&profile, &robot, (&schemas, &guard), goals, &mut registry)?;
-    let (watches, incidents) = debug_tools(&profile, (&robot, &schemas), ledger, &mut registry)?;
-    let mcp = mcp_tools(&profile, models.privacy, &mut registry);
-    let skills = skill_tools(&profile, &mut registry)?;
-    let (memory, stop) = memory_and_stop(&profile, &port, (ledger, &integrations), &mut registry)?;
-    let missions = missions(
-        &profile,
-        Arc::clone(&places),
-        port,
-        &guard,
-        ledger,
-        models.critic,
-        models.advisor,
-        seeing.vision,
-    );
-    let schedules = mission_tools(missions.as_ref(), (&guard, &incidents), &mut registry)?;
-    camera_memory(
-        (&profile, seeing.cameras.as_ref(), seeing.keyframes.as_ref()),
-        (&llm, &snapshots),
-        (&watches, missions.as_ref()),
-        &mut registry,
-    )?;
-    let jobs = crate::job::Jobs::new(Arc::clone(&guard));
-    let programs = job_tools(&profile, missions.as_ref(), &jobs, ledger, &mut registry)?;
-    let bags = bag_tool(&profile, (&robot, &schemas), ledger, &mut registry)?;
-    background_tool(&watches, &jobs, (schedules.as_ref(), &bags), &mut registry)?;
-    check_rules(&profile, &registry)?;
-    let inbox = improvement_inbox(&profile, ledger, &llm, &registry, missions.as_ref());
-    let tools = registry.iter().map(|t| t.spec().name.clone()).collect();
     let config = SessionConfig {
         pending_file,
         history_file: options.history,
         resume: options.resume,
         eyes: Some(Arc::clone(&llm) as Arc<dyn crate::look::Eyes>),
-        ..session_config(
-            &profile,
-            &skills,
-            (&memory, &integrations),
-            missions.as_ref(),
-        )
+        ..session_config(&profile, &parts)
     };
     let source = options
         .source
         .unwrap_or_else(|| Arc::clone(&llm) as Arc<dyn crate::llm::AgentSource>);
-    let session = Session::start(
-        source,
-        Arc::new(registry),
-        Arc::clone(&guard),
-        Some(stop),
-        config,
-    );
-    if let Some(m) = &missions {
-        m.attach(session.handle());
-        m.set_arm_poses(Arc::clone(&integrations) as Arc<dyn crate::mission::ArmPoses>);
-    }
-    report_into(&session.handle(), &watches, &bags, schedules.as_ref());
-    integrations.attach(&session.handle());
-    jobs.attach(session.handle());
-    incidents.attach(&session.handle());
+    let registry = Arc::new(std::mem::take(&mut parts.registry));
+    let tools = registry.iter().map(|t| t.spec().name.clone()).collect();
+    let stop = Some(Arc::clone(&parts.stop));
+    let session = Session::start(source, registry, Arc::clone(&guard), stop, config);
+    parts.report_into(&session.handle());
     say_orphan(&profile, &robot, session.handle());
-    let notices = start_notices(&llm, &mcp);
+    let notices = start_notices(&llm, &parts.mcp);
     Ok(Agent {
         session,
         profile,
         guard,
         robot,
-        snapshots,
+        snapshots: parts.snapshots,
         llm,
         tools,
-        editor: seeing.editor,
-        memory,
-        schedules,
-        missions,
+        editor: parts.editor,
+        memory: parts.memory,
+        schedules: parts.schedules,
+        missions: parts.missions,
         notices,
-        mcp,
+        mcp: parts.mcp,
         unanswered,
-        zones,
-        places,
-        jobs,
-        programs,
-        incidents,
-        inbox,
-        integrations,
+        zones: parts.zones,
+        places: parts.places,
+        jobs: parts.background.jobs,
+        programs: parts.background.programs,
+        incidents: parts.incidents,
+        inbox: parts.inbox,
+        integrations: parts.integrations,
     })
 }
 
@@ -1036,36 +1148,26 @@ fn start_notices(llm: &Llm, mcp: &[crate::doctor::Check]) -> Vec<String> {
 }
 
 /// The session's prompt, budgets and the parts of the agent it calls on, from the profile.
-fn session_config(
-    profile: &Profile,
-    skills: &[crate::skills::Skill],
-    (memory, integrations): (&Arc<crate::memory::Memory>, &Arc<Integrations>),
-    missions: Option<&Arc<Missions>>,
-) -> SessionConfig {
+fn session_config(profile: &Profile, parts: &Parts) -> SessionConfig {
+    let has = |tool: &str| parts.registry.get(tool).is_some();
+    let missions = parts.missions.as_ref();
+    let goals = missions.and_then(|m| m.goals()).cloned();
+    let notes: [Option<Arc<dyn crate::memory::Notes>>; 3] = [
+        Some(Arc::clone(&parts.memory) as _),
+        Some(Arc::clone(&parts.integrations) as _),
+        goals.map(|g| g as _),
+    ];
+    let pulses: [Option<Arc<dyn crate::session::Pulse>>; 2] = [
+        missions.map(|m| Arc::clone(m) as _),
+        Some(parts.integrations.goals() as _),
+    ];
     SessionConfig {
-        preamble: system_prompt(profile, missions.map(|m| m.config()), skills),
+        preamble: system_prompt(profile, &parts.skills, &has),
         max_model_calls: usize::try_from(profile.policy.budgets.model_calls).unwrap_or(6),
         approval_ttl: profile.policy.approval_ttl,
         turn_time: profile.policy.budgets.wall_time,
-        notes: std::iter::once(Arc::clone(memory) as Arc<dyn crate::memory::Notes>)
-            .chain(std::iter::once(
-                Arc::clone(integrations) as Arc<dyn crate::memory::Notes>
-            ))
-            .chain(
-                missions
-                    .and_then(|m| m.goals())
-                    .map(|g| Arc::clone(g) as Arc<dyn crate::memory::Notes>),
-            )
-            .collect(),
-        pulse: Some(Arc::new(Pulses(
-            missions
-                .map(|m| Arc::clone(m) as Arc<dyn crate::session::Pulse>)
-                .into_iter()
-                .chain(std::iter::once(
-                    integrations.goals() as Arc<dyn crate::session::Pulse>
-                ))
-                .collect(),
-        ))),
+        notes: notes.into_iter().flatten().collect(),
+        pulse: Some(Arc::new(Pulses(pulses.into_iter().flatten().collect()))),
         ..SessionConfig::default()
     }
 }
@@ -1165,5 +1267,19 @@ mod tests {
         let text = orphan_notice(&running).unwrap();
         assert!(text.contains("m7, at s2_GoToPlace"), "{text}");
         assert!(orphan_notice(&serde_json::json!({"mission_id": ""})).is_none());
+    }
+
+    #[test]
+    fn leaving_out_what_is_not_there_or_the_stop_fails_by_name() {
+        let refused = |pattern: &str| {
+            leave_out(vec![pattern.to_owned()], &mut Registry::default())
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            refused("lok"),
+            "cannot leave out `lok`: no tool has that name"
+        );
+        assert_eq!(refused("s*"), "cannot leave out `s*`: `stop` always stays");
     }
 }

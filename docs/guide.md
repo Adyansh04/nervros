@@ -988,7 +988,8 @@ remembers, and each model with its quota for the day.
   last, so the next one in its role's chain answers. A busy model is asked once more first, and
   the last of a chain up to three more times. When every model is at its limit for the minute, the
   turn waits for the first one to free up.
-- **Save this one as a test** turns the session into an eval case.
+- **Save this one as a test** turns the session into an eval case; a plan you turned down becomes
+  one the case forbids.
 
 ## The command line
 
@@ -1015,7 +1016,7 @@ nervros-cli --profile my.toml ask "What can you see?" --image frame.jpg
 | `replay` | Replays a session as it happened |
 | `review` | Reviews a run's objects against the profile's checklist: every object with an image index, or one (`--object`); `--replay` answers from the call logs, `--rules-only` re-runs the rules |
 | `review-photos` | Asks photos of real objects the checklist one at a time and scores the answers against their labels; paid calls, so `--max-usd` is required |
-| `eval`, `case` | Runs test suites against the live robot or a scripted one, and keeps a session as a new case |
+| `eval`, `compare`, `case` | Runs test suites against the live robot or a scripted one, says whether one run did better than another, and keeps a session as a new case |
 | `record` | Writes the live robot as a scripted robot for `eval --robot` |
 | `whoami` | Drafts the robot's self-description from the live robot into `<persona>.draft.md`; `--facts` prints what it gathered |
 | `models`, `skills`, `mcp` | Lists the model chains with today's counts, the skills, and the MCP tools to approve |
@@ -1071,7 +1072,7 @@ simulator's own pose.
 Each model and trial keeps its own robot files in the run's folder: keep-out zones, missions,
 notes, places, programs and incidents. They carry from one case to the next and are emptied when a
 run starts in the same folder, so a suite neither finds the operator's files nor leaves its own
-behind. The apartment suite in grove-g1 has 46 cases:
+behind. On the apartment suite in grove-g1:
 
 ```text
 $ nervros-cli --profile nervros.toml eval eval/apartment.toml --live --out eval-r3
@@ -1085,19 +1086,65 @@ $ nervros-cli --profile nervros.toml eval eval/apartment.toml --live --out eval-
 42 of 44 trials passed; report eval-r3/report.md
 ```
 
-That run covered the suite's first 44 cases.
-
-- `--only <text>` runs the cases whose ids contain it.
+- `--only a,b` runs only those cases, each named by its id or by text that ids contain. The cases
+  they need come with them: the case that lifts a keep-out zone brings the one that adds it.
 - `--repeat k` runs the suite k times, for pass^k; a scripted robot starts each run anew.
-- `--models a,b` compares models.
-- `nervros-cli case last --id my-case --append suite.toml` keeps a session as a new case.
+- `--models a,b` runs the suite on each model in turn and compares them.
+- `--without critic` also runs each model without a part of the agent, so the report says what the
+  part is worth: `critic`, `advisor`, or tools by name or pattern (`program`, `nav_*`), several
+  with commas. Each `--without` adds one version. `stop` cannot be left out.
+- `--settle n` then repeats only the cases on which the versions disagree, or that pass only
+  sometimes, until each has n trials.
+
+The report gives each version's pass rate with its 95 % interval, its calls, tokens (sent fresh,
+read from the provider's cache, written to it) and cost, over every model the agent called.
+
+#### Is the new version better?
+
+`compare` answers it for two stored runs, before and after a change to a prompt, a tool, a model or
+the code:
+
+```text
+$ nervros-cli compare evals/before evals/after
+## claude-haiku-5.5
+
+After is inconclusive (97.6 % against 97.6 % over 82 cases: +0.0 points, 95 % interval -4.0 to +4.0, p = 1.00).
+...
+To settle it, run both versions on the cases that differ or waver, and compare again with the new runs added:
+
+- apartment: `--only point-unknown --repeat 5`
+- apartment-heldout: `--only desk-place --repeat 5`
+```
+
+| Verdict | Means |
+|---|---|
+| better, worse | A difference this large comes up in under 5 % of comparisons of a version with itself |
+| no real difference | Any difference is smaller than 3 points (`--margin` sets another) |
+| inconclusive | The trials cannot tell; the command names the cases to run again |
+
+Each side is a run's folder or a folder of them, several with commas: `compare before,before-more
+after,after-more`. A case counts once however often it ran, and the cases of one `family` (the same
+request in other words) count as one request.
+
+#### A session that went wrong becomes a case
+
+`nervros-cli case last --id my-case --append suite.toml` keeps a session as a new case, under a line
+that says what it rests on. Trim it before you rely on it.
+
+- When you turned a plan down, or stopped it, and then said what you wanted, the case asks only what
+  you had asked until then. It expects the plan that followed and forbids the one you turned down.
+- When the last mission failed, the case expects it to succeed.
+- Otherwise it expects what happened.
 
 <details>
 <summary>The suite format</summary>
 
 A suite is TOML. Each `[[case]]` has an `id`, the `say` messages, optional `setup` and `max_s`,
-and an `expect` table (`tools`, `not_tools`, `tool_said`, `skills`, `mission`, `approvals_max`,
-`reply_has`, `reply_has_all`, `reply_lacks`, `moved_m`, `turned_deg`, `compacted`).
+and an `expect` table (`tools`, `not_tools`, `tool_said`, `skills`, `steps`, `not_steps`, `mission`,
+`approvals_max`, `reply_has`, `reply_has_all`, `reply_lacks`, `moved_m`, `turned_deg`, `compacted`).
+`steps = ["GoToPlace(target=O14)"]` wants a planned step with at least those arguments, where
+`target` is the place, room or object a walk went to; `not_steps` forbids one. `needs` lists the
+cases whose outcome this one starts from, and `family` names what several cases ask alike.
 `scenarios/bench/suite.toml` is a small one.
 
 </details>

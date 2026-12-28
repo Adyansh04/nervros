@@ -117,9 +117,18 @@ impl Gui {
     /// Saves a session as an eval case, and says where.
     fn save_as_case(&mut self, log: &Path) {
         match crate::sessions::save_as_case(log) {
-            Ok((id, suite)) => self.toasts.add(
+            Ok(saved) => self.toasts.add(
                 Kind::Success,
-                format!("Saved as test case {id} in {}", suite.display()),
+                format!(
+                    "Saved as test case {} in {}{}",
+                    saved.id,
+                    saved.suite.display(),
+                    if saved.corrected {
+                        ". It forbids what you turned down."
+                    } else {
+                        ""
+                    }
+                ),
             ),
             Err(e) => self.toasts.add(Kind::Failure, format!("Not saved: {e}")),
         }
@@ -133,8 +142,9 @@ impl Gui {
                 if ui
                     .add(ReButton::new("Save this one as a test").small().secondary())
                     .on_hover_text(
-                        "Keep this conversation as an eval case, expecting what happened; run \
-                         it with nervros-cli eval",
+                        "Keep this conversation as an eval case. It expects what happened, or, \
+                         when you turned a plan down, what followed instead. Run it with \
+                         nervros-cli eval",
                     )
                     .clicked()
                 {

@@ -1,0 +1,680 @@
+//! `nervros-cli eval`: runs a suite of requests against the live robot, or a scripted one, each in
+//! a fresh session, approving every request, and checks what the agent did against what each case
+//! expects.
+//!
+//! The suite runs `repeat` times on each arm, a model and what it does without, the arms taking
+//! turns so a change in the world falls on all of them alike. Cases carry the robot's place from
+//! one to the next, so a scripted robot starts each run anew. The report gives pass^k, what the
+//! calls cost, which arms differ, and where the run came from: the checkout, the suite's hash,
+//! the models and the server behind each.
+
+use std::f64::consts::{PI, TAU};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use nervros_core::evalcase::{Case, Said, Seen, Suite, Truth, judge, say, untestable};
+use nervros_core::profile::Profile;
+use nervros_core::providers::{ModelsConfig, ProviderKind};
+use nervros_core::review::store::sha256;
+use nervros_core::session::Command;
+use nervros_ros::RobotPort;
+use nervros_ros::scripted::ScriptedRobot;
+use nervros_ros::tf::Transform;
+use serde_json::{Value, json};
+
+use super::{Arm, Provenance, Results, Trial, suite_name};
+
+/// The robot's estimate and the simulator's truth further apart than this are worth a note.
+const DRIFT_M: f64 = 0.25;
+const DRIFT_DEG: f64 = 15.0;
+
+/// What `eval` takes.
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    /// The suite, a TOML file of `[[case]]`s.
+    suite: PathBuf,
+    /// Only these cases, each by its id or by text that ids hold; the cases they need run with
+    /// them.
+    #[arg(long, value_delimiter = ',')]
+    only: Vec<String>,
+    /// Trials per case and version; the report gives pass^k for k = this.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
+    repeat: u16,
+    /// Then run the cases the versions do not agree on, or that waver, until each has this many
+    /// trials: what a verdict needs, without paying for the rest.
+    #[arg(long, default_value_t = 0)]
+    settle: u16,
+    /// Run the routine role on each of these `models.toml` ids in turn, instead of the profile's
+    /// chain, and compare them.
+    #[arg(long, value_delimiter = ',')]
+    models: Vec<String>,
+    /// Also run each model without these parts, and compare it with the whole: `critic`,
+    /// `advisor`, or tools by name or pattern, such as `program` or `nav_*`, several with commas.
+    /// Repeat it for another version.
+    #[arg(long)]
+    without: Vec<String>,
+    /// Where the report goes (default: the state directory's `evals/`).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Run against the robot these files describe, merged in order, instead of the live graph:
+    /// models compared in seconds, without a simulator (`record` writes one).
+    #[arg(long)]
+    robot: Vec<PathBuf>,
+    /// Run against the live graph, approving every request the model makes and arming the agent:
+    /// only on a simulator. Required when no `--robot` is given.
+    #[arg(long, conflicts_with = "robot")]
+    live: bool,
+}
+
+impl Args {
+    /// Each model whole and then without each set of parts.
+    fn arms(&self) -> Vec<Arm> {
+        let models: Vec<Option<String>> = if self.models.is_empty() {
+            vec![None]
+        } else {
+            self.models.iter().cloned().map(Some).collect()
+        };
+        let parts = |text: &String| -> Vec<String> {
+            text.split(',').map(|p| p.trim().to_owned()).collect()
+        };
+        let sets: Vec<Vec<String>> = std::iter::once(Vec::new())
+            .chain(self.without.iter().map(parts))
+            .collect();
+        models
+            .into_iter()
+            .flat_map(|model| {
+                sets.iter().map(move |without| Arm {
+                    model: model.clone(),
+                    without: without.clone(),
+                })
+            })
+            .collect()
+    }
+}
+
+/// Runs a suite as `args` say and writes `report.md` and `results.json`, after every trial so a
+/// run cut short still leaves its results.
+///
+/// # Errors
+///
+/// The profile, the suite or the robot cannot be loaded, the report cannot be written, or a trial
+/// failed.
+pub(crate) async fn eval(profile_path: &Path, args: Args) -> Result<()> {
+    if args.robot.is_empty() && !args.live {
+        anyhow::bail!(
+            "eval approves every request the model makes and arms the agent: against the live \
+             graph that moves whatever robot it reaches. Run it on a simulator with --live, or on \
+             a scripted robot with --robot"
+        );
+    }
+    let out = args.out.clone().unwrap_or_else(default_out);
+    let failed = run(profile_path, &args, &out).await?;
+    anyhow::ensure!(failed == 0, "{failed} trial(s) failed");
+    Ok(())
+}
+
+/// Runs the suite into `out`; how many trials failed.
+async fn run(profile_path: &Path, args: &Args, out: &Path) -> Result<usize> {
+    let suite_path = args.suite.as_path();
+    let (repeat, settle) = (usize::from(args.repeat), usize::from(args.settle));
+    let text = std::fs::read_to_string(suite_path)
+        .with_context(|| format!("reading {}", suite_path.display()))?;
+    let suite: Suite =
+        toml::from_str(&text).with_context(|| format!("parsing {}", suite_path.display()))?;
+    let profile = crate::load(profile_path)?;
+    let models =
+        ModelsConfig::load(&profile.resolve(&profile.models.file)).context("loading the models")?;
+    if let Some(m) = args.models.iter().find(|m| models.model(m).is_none()) {
+        anyhow::bail!("models.toml has no model {m}");
+    }
+    let mut cases = suite
+        .chosen(&args.only)
+        .map_err(|why| anyhow::anyhow!("{}: {why}", suite_path.display()))?;
+    // A case that tests nothing, or a run of none, must not pass.
+    if let Some(why) = cases.iter().find_map(|c| untestable(c)) {
+        anyhow::bail!("{why} ({})", suite_path.display());
+    }
+    if cases.is_empty() {
+        anyhow::bail!(
+            "{} has no case to run{}",
+            suite_path.display(),
+            if args.only.is_empty() {
+                String::new()
+            } else {
+                format!(": no id is or holds {}", args.only.join(" or "))
+            }
+        );
+    }
+    let robot = robot_for(&profile, &args.robot).await?;
+    prepare(out)?;
+    let ledger = nervros_core::app::state_dir().join("quota.json");
+    let arms = args.arms();
+    let provenance = Provenance {
+        started: humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string(),
+        nervros: checkout(),
+        profile: profile_path.display().to_string(),
+        suite: suite_path.display().to_string(),
+        suite_sha256: sha256(text.as_bytes())[..12].to_owned(),
+        robot: args.robot.clone(),
+        repeat,
+        settle: (settle > repeat).then_some(settle),
+        models: describe_models(&models, &args.models).await,
+    };
+    let mut results = Results {
+        provenance,
+        trials: Vec::new(),
+    };
+    // Every arm starts once first: parts it cannot do without end the run before it costs any.
+    for arm in &arms {
+        start(
+            profile_path,
+            &robot,
+            &ledger,
+            arm,
+            &out.join("state").join("try"),
+        )?;
+    }
+    for round in 1..=repeat.max(settle) {
+        if round == repeat + 1 {
+            // Chosen once and for every arm alike, so chance in a later round picks no case.
+            let more = super::compare::unsettled(&results.trials);
+            if more.is_empty() {
+                break;
+            }
+            eprintln!("== to settle: {}", more.join(", "));
+            cases = suite.chosen(&more).map_err(anyhow::Error::msg)?;
+        }
+        for arm in &arms {
+            let robot = if args.robot.is_empty() {
+                Arc::clone(&robot)
+            } else {
+                scripted_robot(&args.robot)?
+            };
+            let run = Run {
+                profile_path,
+                profile: &profile,
+                robot: &robot,
+                ledger: &ledger,
+                truth: suite.truth.as_ref(),
+                suite: suite_name(suite_path),
+                out,
+                arm,
+                round,
+            };
+            for case in &cases {
+                results.trials.push(run_trial(&run, case).await?);
+                results.save(out)?;
+            }
+        }
+    }
+    let trials = &results.trials;
+    let failed = trials.iter().filter(|t| !t.passed).count();
+    eprintln!(
+        "{} of {} trials passed; report {}",
+        trials.len() - failed,
+        trials.len(),
+        out.join("report.md").display()
+    );
+    Ok(failed)
+}
+
+/// The live robot, once discovery and the cameras have had a moment; or, with `files`, the
+/// scripted robot they describe.
+async fn robot_for(profile: &Profile, files: &[PathBuf]) -> Result<Arc<dyn RobotPort>> {
+    if files.is_empty() {
+        return crate::live(profile).await;
+    }
+    scripted_robot(files)
+}
+
+/// The robot `files` describe.
+fn scripted_robot(files: &[PathBuf]) -> Result<Arc<dyn RobotPort>> {
+    let robot = ScriptedRobot::read(files).and_then(ScriptedRobot::build);
+    Ok(Arc::new(robot.map_err(anyhow::Error::msg)?))
+}
+
+/// The NervROS checkout this binary was built in, as it is now: its version, commit, and whether
+/// it has changes not committed.
+fn checkout() -> String {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(env!("CARGO_MANIFEST_DIR"))
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    let commit = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
+    let changed =
+        git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+    format!(
+        "{} at {commit}{}",
+        env!("CARGO_PKG_VERSION"),
+        if changed { " with changes" } else { "" }
+    )
+}
+
+/// Each model the routine role can run on here: its provider's settings, the request fields it
+/// sends (sampling, seed), and for a local llama.cpp server its build, model file and template.
+async fn describe_models(models: &ModelsConfig, pinned: &[String]) -> Vec<Value> {
+    let ids = if pinned.is_empty() {
+        models.roles.routine.as_slice()
+    } else {
+        pinned
+    };
+    let mut described = Vec::new();
+    for id in ids {
+        let Some(m) = models.model(id) else { continue };
+        let provider = models.providers.iter().find(|p| p.id == m.provider);
+        let base_url = provider.and_then(|p| p.base_url.clone());
+        let mut entry = json!({"id": id, "provider": m.provider, "model": m.model,
+            "base_url": base_url, "params": m.params});
+        let local = base_url.as_deref().filter(|u| {
+            provider.is_some_and(|p| p.kind == ProviderKind::OpenaiCompat)
+                && (u.contains("://127.0.0.1") || u.contains("://localhost"))
+        });
+        if let Some(url) = local
+            && let Some(props) = server_props(url).await
+        {
+            entry["server"] = props;
+        }
+        described.push(entry);
+    }
+    described
+}
+
+/// What a llama.cpp server says of itself at `/props`.
+async fn server_props(base_url: &str) -> Option<Value> {
+    let root = base_url.trim_end_matches('/').trim_end_matches("/v1");
+    let props: Value = reqwest::Client::new()
+        .get(format!("{root}/props"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let template = props["chat_template"].as_str().unwrap_or_default();
+    Some(json!({
+        "build": props["build_info"],
+        "model_path": props["model_path"],
+        "context": props["default_generation_settings"]["n_ctx"],
+        "template_sha256": sha256(template.as_bytes())[..12],
+    }))
+}
+
+/// Where the base is on the map: x, y and yaw.
+fn pose(robot: &Arc<dyn RobotPort>, profile: &Profile) -> Option<(f64, f64, f64)> {
+    let t = robot
+        .transform(&profile.ros.map_frame, &profile.ros.base_frame)
+        .ok()?;
+    Some(t.planar())
+}
+
+/// Makes `out`, and empties the state a run there kept before: zones, incidents, programs and
+/// memory. Each model and trial keeps its own for the run, as a case that adds a zone is
+/// followed by the case that removes it, and none touches the operator's.
+fn prepare(out: &Path) -> Result<()> {
+    std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+    let state = out.join("state");
+    if state.exists() {
+        std::fs::remove_dir_all(&state).with_context(|| format!("clearing {}", state.display()))?;
+    }
+    Ok(())
+}
+
+/// One arm's round of the suite.
+struct Run<'a> {
+    profile_path: &'a Path,
+    profile: &'a Profile,
+    robot: &'a Arc<dyn RobotPort>,
+    ledger: &'a Path,
+    truth: Option<&'a Truth>,
+    suite: String,
+    out: &'a Path,
+    arm: &'a Arm,
+    round: usize,
+}
+
+impl Run<'_> {
+    /// The arm and the round as a file name.
+    fn lane(&self) -> String {
+        let label = self.arm.label();
+        let plain = label.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "-");
+        format!("{plain}-{}", self.round)
+    }
+}
+
+/// An agent on `robot` as `arm` has it, its files in `state`.
+fn start(
+    profile_path: &Path,
+    robot: &Arc<dyn RobotPort>,
+    ledger: &Path,
+    arm: &Arm,
+    state: &Path,
+) -> Result<nervros_core::app::Agent> {
+    let options = nervros_core::app::StartOptions {
+        model: arm.model.clone(),
+        without: arm.without.clone(),
+        state: Some(state.to_owned()),
+        ..Default::default()
+    };
+    nervros_core::app::start_with(profile_path, Arc::clone(robot), ledger, options)
+        .with_context(|| format!("starting the agent as {}", arm.label()))
+}
+
+/// Where the simulator says the base is: x, y and yaw.
+async fn truth_pose(robot: &Arc<dyn RobotPort>, truth: &Truth) -> Option<(f64, f64, f64)> {
+    let odom = robot
+        .latest(
+            &truth.topic,
+            "nav_msgs/msg/Odometry",
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()?;
+    Transform::from_pose(&odom["pose"]["pose"]).map(|t| t.planar())
+}
+
+/// How far the base went from `a` to `b`, metres, and how far it turned, degrees, left positive.
+fn travel(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64) {
+    let turn = (b.2 - a.2 + PI).rem_euclid(TAU) - PI;
+    ((b.0 - a.0).hypot(b.1 - a.1), turn.to_degrees())
+}
+
+/// Runs one trial of `case` and judges it, saying how it went.
+async fn run_trial(run: &Run<'_>, case: &Case) -> Result<Trial> {
+    let on = if *run.arm == Arm::default() {
+        String::new()
+    } else {
+        format!(" on {}", run.arm.label())
+    };
+    eprintln!("== {} #{}{on}", case.id, run.round);
+    let seen = run_case(run, case).await?;
+    let problems = judge(&case.expect, &seen);
+    let passed = problems.is_empty();
+    eprintln!(
+        "   {} in {:.0} s, {} calls{}",
+        if passed { "PASS" } else { "FAIL" },
+        seen.seconds,
+        seen.calls,
+        if passed {
+            String::new()
+        } else {
+            format!(": {}", crate::printable(&problems.join("; "), " "))
+        }
+    );
+    Ok(Trial {
+        case: case.id.clone(),
+        suite: run.suite.clone(),
+        family: if case.family.is_empty() {
+            case.id.clone()
+        } else {
+            case.family.clone()
+        },
+        arm: run.arm.clone(),
+        attempt: run.round,
+        passed,
+        problems,
+        notes: notes(&seen),
+        seen,
+    })
+}
+
+async fn run_case(run: &Run<'_>, case: &Case) -> Result<Seen> {
+    // A Ctrl-C mid-case undoes the case's fault before it ends the run.
+    tokio::select! {
+        seen = case_run(run, case) => seen,
+        _ = tokio::signal::ctrl_c() => {
+            if let Err(e) = shell("restore", &case.restore).await {
+                eprintln!("{e:#}");
+            }
+            anyhow::bail!("stopped by Ctrl-C during case {}", case.id)
+        }
+    }
+}
+
+async fn case_run(run: &Run<'_>, case: &Case) -> Result<Seen> {
+    let lane = run.lane();
+    let state = run.out.join("state").join(&lane);
+    let agent = start(run.profile_path, run.robot, run.ledger, run.arm, &state)?;
+    let name = format!("case-{}-{lane}", case.id);
+    let (_path, _log) = nervros_core::log::spawn(run.out, &name, agent.session.subscribe())
+        .context("opening the case log")?;
+    let mut events = agent.session.subscribe();
+    agent.session.send(Command::Arm);
+    let mut seen = Seen::default();
+    if !case.inject.is_empty() {
+        // The recorder reads the graph every few seconds: it sees the robot whole first, then
+        // what the fault did to it, and opens its incident before anyone asks.
+        tokio::time::sleep(INJECT_SETTLE).await;
+        if let Err(e) = shell("inject", &case.inject).await {
+            // The case fails, the suite goes on: a fault that could not be made tests nothing.
+            seen.errors.push(format!("{e:#}"));
+            if let Err(e) = shell("restore", &case.restore).await {
+                seen.errors.push(format!("{e:#}"));
+            }
+            return Ok(seen);
+        }
+        tokio::time::sleep(INJECT_SETTLE * 2).await;
+    }
+    // Setup has a clock of its own, and a setup that fails fails the case: its start is not
+    // the one the case was written from.
+    let setup_by = Instant::now() + SETUP_WAIT;
+    for text in &case.setup {
+        let mut setup = Seen::default();
+        let said = say(
+            &agent.session,
+            &mut events,
+            text,
+            setup_by,
+            true,
+            &mut setup,
+        )
+        .await;
+        let failed = setup
+            .missions
+            .iter()
+            .find(|m| m.as_str() != "success")
+            .map(|m| format!("its mission ended {m}"))
+            .or_else(|| setup.errors.first().cloned());
+        let why = match said {
+            Said::TimedOut => Some(format!("ran past {} s", SETUP_WAIT.as_secs())),
+            Said::Closed => Some("the session ended".to_owned()),
+            Said::Finished => failed,
+        };
+        if let Some(why) = why {
+            seen.errors.push(format!("setup \"{text}\" failed: {why}"));
+            if let Err(e) = shell("restore", &case.restore).await {
+                seen.errors.push(format!("{e:#}"));
+            }
+            return Ok(seen);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(case.max_s);
+    let start = pose(run.robot, run.profile);
+    let truth_start = match run.truth {
+        Some(t) => truth_pose(run.robot, t).await,
+        None => None,
+    };
+    let began = Instant::now();
+    for text in &case.say {
+        match say(&agent.session, &mut events, text, deadline, true, &mut seen).await {
+            Said::Finished => {}
+            Said::TimedOut => {
+                seen.timed_out = true;
+                // A case over its time stops the robot rather than leave it running into the
+                // next, and fails if the stop did not settle.
+                agent.session.send(Command::StopMission);
+                if let Some(why) = stop_answered(&mut events).await {
+                    seen.errors.push(why);
+                }
+                break;
+            }
+            Said::Closed => {
+                seen.errors
+                    .push("the session ended before the agent answered".to_owned());
+                break;
+            }
+        }
+    }
+    seen.seconds = began.elapsed().as_secs_f64();
+    seen.usage = agent.llm.router().used();
+    if let (Some(a), Some(b)) = (start, pose(run.robot, run.profile)) {
+        let (moved, turned) = travel(a, b);
+        (seen.moved_m, seen.turned_deg) = (Some(moved), Some(turned));
+    }
+    if let (Some(t), Some(a)) = (run.truth, truth_start)
+        && let Some(b) = truth_pose(run.robot, t).await
+    {
+        let (moved, turned) = travel(a, b);
+        (seen.truth_moved_m, seen.truth_turned_deg) = (Some(moved), Some(turned));
+    }
+    if let Err(e) = shell("restore", &case.restore).await {
+        seen.errors.push(format!("{e:#}"));
+    }
+    Ok(seen)
+}
+
+/// How long a stop may take to be answered before the case says the robot may still move.
+const STOP_WAIT: Duration = Duration::from_secs(25);
+
+/// Why the stop a case sent did not settle, once it is answered or the wait is over.
+async fn stop_answered(
+    events: &mut tokio::sync::broadcast::Receiver<nervros_core::session::Event>,
+) -> Option<String> {
+    use nervros_core::session::Event;
+    use tokio::sync::broadcast::error::RecvError;
+    let answer = tokio::time::timeout(STOP_WAIT, async {
+        loop {
+            match events.recv().await {
+                Ok(Event::Stopped { ok, detail }) => return Some((ok, detail)),
+                Err(RecvError::Closed) => return None,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    match answer {
+        Ok(Some((true, _))) => None,
+        Ok(Some((false, detail))) => Some(format!(
+            "the stop after the case's time did not settle: {detail}"
+        )),
+        _ => Some(
+            "the stop after the case's time got no answer: the robot may still be moving"
+                .to_owned(),
+        ),
+    }
+}
+
+/// How long a case with a fault waits before injecting it, and twice that after.
+const INJECT_SETTLE: Duration = Duration::from_secs(6);
+/// The longest a case's `inject` or `restore` command may run.
+const SHELL_WAIT: Duration = Duration::from_mins(2);
+/// The longest a case's setup messages may take, all together.
+const SETUP_WAIT: Duration = Duration::from_mins(5);
+
+/// Runs a case's `inject` or `restore` command with `sh -c`.
+async fn shell(what: &str, command: &str) -> Result<()> {
+    if command.is_empty() {
+        return Ok(());
+    }
+    // Killed with its future: a command that hangs does not hang the suite.
+    let mut child = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("starting the case's {what}"))?;
+    let status = tokio::time::timeout(SHELL_WAIT, child.wait())
+        .await
+        .with_context(|| format!("the case's {what} ran past {} s", SHELL_WAIT.as_secs()))?
+        .with_context(|| format!("running the case's {what}"))?;
+    anyhow::ensure!(status.success(), "the case's {what} ended with {status}");
+    Ok(())
+}
+
+/// Where the robot's estimate of its travel disagrees with the simulator's.
+fn notes(seen: &Seen) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let (Some(map), Some(truth)) = (seen.moved_m, seen.truth_moved_m)
+        && (map - truth).abs() > DRIFT_M
+    {
+        notes.push(format!(
+            "the map says it moved {map:.2} m, the simulator {truth:.2} m"
+        ));
+    }
+    if let (Some(map), Some(truth)) = (seen.turned_deg, seen.truth_turned_deg)
+        && (map - truth).abs() > DRIFT_DEG
+    {
+        notes.push(format!(
+            "the map says it turned {map:.0} deg, the simulator {truth:.0} deg"
+        ));
+    }
+    notes
+}
+
+/// Where a run's report goes when `--out` is not given.
+fn default_out() -> PathBuf {
+    let stamp = nervros_core::unix_secs(std::time::SystemTime::now());
+    nervros_core::app::state_dir()
+        .join("evals")
+        .join(format!("eval-{stamp}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nervros_core::evalcase::Expect;
+
+    #[test]
+    fn the_simulator_judges_travel_and_a_drifting_estimate_is_noted() {
+        let expect: Expect = toml::from_str("moved_m = [0.7, 1.3]\n").unwrap();
+        let seen = Seen {
+            moved_m: Some(1.0),
+            truth_moved_m: Some(0.1),
+            ..Seen::default()
+        };
+        assert_eq!(judge(&expect, &seen), ["moved m 0.10, wanted 0.7..1.3"]);
+        assert_eq!(
+            notes(&seen),
+            ["the map says it moved 1.00 m, the simulator 0.10 m"]
+        );
+        let (moved, turned) = travel((0.0, 0.0, 3.0), (3.0, 4.0, -3.0));
+        assert!(
+            (moved - 5.0).abs() < 1e-9 && (turned - 16.2).abs() < 0.1,
+            "{turned}"
+        );
+    }
+
+    #[test]
+    fn each_model_runs_whole_and_without_each_set_of_parts() {
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            args: Args,
+        }
+        let arms = |line: &str| -> Vec<String> {
+            let words = std::iter::once("eval").chain(line.split('/'));
+            let args = <Line as clap::Parser>::try_parse_from(words).unwrap().args;
+            args.arms().iter().map(Arm::label).collect()
+        };
+        assert_eq!(
+            arms("s.toml/--models/a,b/--without/critic/--without/nav_*, look"),
+            [
+                "a",
+                "a without critic",
+                "a without nav_*, look",
+                "b",
+                "b without critic",
+                "b without nav_*, look"
+            ]
+        );
+        assert_eq!(arms("s.toml"), ["chain"]);
+    }
+}

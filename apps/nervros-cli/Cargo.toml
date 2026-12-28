@@ -31,3 +31,6 @@ reqwest.workspace = true
 futures.workspace = true
 humantime.workspace = true
 tokio = { workspace = true, features = ["signal", "process"] }
+
+[dev-dependencies]
+tempfile.workspace = true

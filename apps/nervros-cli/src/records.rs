@@ -320,17 +320,22 @@ pub fn case(which: &str, id: &str, append: Option<&Path>) -> Result<()> {
     let path = session_log(which)?;
     let log =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let case = nervros_core::evalcase::from_log(&log, id);
-    if case.say.is_empty() {
+    let drawn = nervros_core::evalcase::from_log(&log, id);
+    if drawn.case.say.is_empty() {
         bail!("{} has no operator messages", path.display());
     }
     match append {
         Some(suite) => {
-            let id = nervros_core::evalcase::append(suite, case, &path)
+            let why = crate::printable(&drawn.why, " ");
+            let id = nervros_core::evalcase::append(suite, drawn, &path)
                 .with_context(|| format!("appending to {}", suite.display()))?;
-            println!("appended case {id} to {}", suite.display());
+            println!("appended case {id} to {} ({why})", suite.display());
         }
-        None => print!("{}", nervros_core::evalcase::to_toml(&case)?),
+        None => print!(
+            "# {}\n{}",
+            crate::printable(&drawn.why, " "),
+            nervros_core::evalcase::to_toml(&drawn.case)?
+        ),
     }
     Ok(())
 }

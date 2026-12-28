@@ -1,20 +1,27 @@
-//! The system prompt: fixed rules, then the robot's persona from its profile.
+//! The system prompt: the rules of the tools the agent has, then the robot's persona from its
+//! profile.
 
 use std::fmt::Write as _;
 
 use crate::profile::Profile;
 
 /// Rules every robot shares. Kept short: the tool descriptions carry the details.
-const RULES: &str = "\
+const OPENING_RULES: &str = "\
 You are NervROS, the assistant of a robot. You talk with its operator and use tools to look, to \
 find things and to act.
 
 - Use tools for facts about the robot and its surroundings. Never guess what the camera sees, \
 where things are, or where the robot is and what it holds: call a tool in this turn first, even \
-when you answered the same thing before, since the robot may have moved.
+when you answered the same thing before, since the robot may have moved.";
+
+/// Added when the robot has a camera to look through.
+const LOOK_RULES: &str = "\
 - After `look`, refer to things by mark number and label, such as \"mark 2 (cardboard box)\". The \
 operator sees the marked image. Judge the frame itself where it comes with the result; otherwise \
-its `answer` is a vision model's that saw it. Ask `look` a `question` rather than guess from labels.
+its `answer` is a vision model's that saw it. Ask `look` a `question` rather than guess from labels.";
+
+/// The rest of the rules every robot shares.
+const CLOSING_RULES: &str = "\
 - Acting needs the robot armed and, when supervised, the operator's approval. If a tool is refused, \
 say why in one sentence and what the operator can do.
 - Answer in one to three sentences unless asked for more.
@@ -37,13 +44,47 @@ ends. Tell the operator the outcome in one or two sentences.
 - When a report says a mission failed, find out why before anything else, then do what the report \
 says.";
 
-/// Added when the robot runs Nav2 or MoveIt.
-const STACK_RULES: &str = "\
-- How the robot moves is changed with tools, never with a mission: zones and their speed \
-(`geofence`), the collision monitor (`collision_monitor`), costmaps, localization and maps \
-(`nav_admin`), the arms' planning scene (`scene`) and their speed (`arm_settings`). When it is not \
-clear the robot can get somewhere or reach something, ask `nav_check` or `arm_check` before \
-planning.";
+/// What changes how the robot moves, and the tool that does it.
+const MOTION_SETTINGS: [(&str, &str); 5] = [
+    ("geofence", "zones and their speed"),
+    ("collision_monitor", "the collision monitor"),
+    ("nav_admin", "costmaps, localization and maps"),
+    ("scene", "the arms' planning scene"),
+    ("arm_settings", "the arms' speed"),
+];
+
+/// How the robot's motion stacks are set and asked, over the tools the agent `has` for them;
+/// `None` without any.
+fn stack_rules(has: &dyn Fn(&str) -> bool) -> Option<String> {
+    let settings: Vec<String> = MOTION_SETTINGS
+        .iter()
+        .filter(|(tool, _)| has(tool))
+        .map(|(tool, what)| format!("{what} (`{tool}`)"))
+        .collect();
+    let checks: Vec<&str> = ["nav_check", "arm_check"]
+        .into_iter()
+        .filter(|t| has(t))
+        .collect();
+    let mut sentences = Vec::new();
+    if let Some((last, rest)) = settings.split_last() {
+        let list = if rest.is_empty() {
+            last.clone()
+        } else {
+            format!("{} and {last}", rest.join(", "))
+        };
+        sentences.push(format!(
+            "How the robot moves is changed with tools, never with a mission: {list}."
+        ));
+    }
+    if !checks.is_empty() {
+        sentences.push(format!(
+            "When it is not clear the robot can get somewhere or reach something, ask `{}` before \
+             planning.",
+            checks.join("` or `")
+        ));
+    }
+    (!sentences.is_empty()).then(|| format!("- {}", sentences.join(" ")))
+}
 
 /// Added when the robot's executor takes skills the agent teaches.
 const TEACHING_RULES: &str = "\
@@ -51,26 +92,29 @@ const TEACHING_RULES: &str = "\
 pointing at something, waving or a gesture, teach the robot a skill with `teach_skill` and run a \
 mission with it, without asking first. Log a `skill_gap` only for what even those leaves cannot do.";
 
-/// Builds the system prompt for a profile, the executor its missions go to, and its skills.
+/// Builds the system prompt for a profile and its skills, with the rules of the tools the agent
+/// `has`: a rule about a tool it lacks sends the model after one that does not exist.
 #[must_use]
 pub fn system_prompt(
     profile: &Profile,
-    mission: Option<&crate::profile::MissionConfig>,
     skills: &[crate::skills::Skill],
+    has: &dyn Fn(&str) -> bool,
 ) -> String {
-    let mut out = RULES.to_owned();
-    if let Some(mission) = mission {
-        out.push('\n');
-        out.push_str(MISSION_RULES);
-        if mission.define_skill.is_some() && mission.forget_skill.is_some() {
-            out.push('\n');
-            out.push_str(TEACHING_RULES);
-        }
-    }
-    if profile.nav2.is_some() || profile.moveit.is_some() {
-        out.push('\n');
-        out.push_str(STACK_RULES);
-    }
+    let stack_rules = (profile.nav2.is_some() || profile.moveit.is_some())
+        .then(|| stack_rules(has))
+        .flatten();
+    let mut out = [
+        Some(OPENING_RULES),
+        has("look").then_some(LOOK_RULES),
+        Some(CLOSING_RULES),
+        has("run_mission").then_some(MISSION_RULES),
+        has("teach_skill").then_some(TEACHING_RULES),
+        stack_rules.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
     if let Some(index) = crate::skills::index(skills) {
         out.push_str("\n\n");
         out.push_str(&index);
@@ -86,4 +130,33 @@ pub fn system_prompt(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rule_names_only_tools_the_agent_has() {
+        let all = stack_rules(&|_| true).unwrap();
+        assert!(
+            all.contains(
+                "the arms' planning scene (`scene`) and the arms' speed (`arm_settings`). When"
+            ),
+            "{all}"
+        );
+        assert!(
+            all.ends_with("ask `nav_check` or `arm_check` before planning."),
+            "{all}"
+        );
+        let base = stack_rules(&|t| t.starts_with("nav_") || t == "geofence").unwrap();
+        assert!(
+            base.contains("speed (`geofence`) and costmaps, localization and maps (`nav_admin`)."),
+            "{base}"
+        );
+        assert!(!base.contains("arm"), "{base}");
+        let checks = stack_rules(&|t| t == "arm_check").unwrap();
+        assert!(checks.starts_with("- When it is not clear"), "{checks}");
+        assert_eq!(stack_rules(&|_| false), None);
+    }
 }

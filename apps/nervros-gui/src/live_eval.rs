@@ -14,6 +14,10 @@
 //! `NERVROS_GUI_EVAL_MODEL=<id>` talks on that model of `models.toml` alone. The run keeps the
 //! robot's files (missions, zones, programs, incidents) in `<dir>/state`.
 //!
+//! `NERVROS_GUI_EVAL_ROBOT=<file>,<file>` drives the window against the scripted robot these files
+//! describe, as `nervros-cli eval --robot` does: no graph and no simulator, so a look at what the
+//! window does with an answer takes seconds.
+//!
 //! A script has one step per line: a prompt, typed and sent, then waited on until the session is
 //! quiet, each approval approved; or a `:command` (see [`Step`]). Settings at its top
 //! (`:follow`, `:tab`, `:edit`, `:approve`, `:speed`, `:missions`) apply before recording starts. Without a
@@ -36,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
+use nervros_ros::scripted::ScriptedRobot;
 use rerun::external::eframe::{egui_wgpu, wgpu};
 use rerun::external::egui::{Key, Modifiers};
 use rerun::external::re_viewer::SystemCommandSender as _;
@@ -1014,9 +1019,13 @@ fn a_script_reads_prompts_commands_and_settings() {
     assert!(Step::parse(":scroll 450 640 860").is_err());
 }
 
-#[test]
-#[ignore = "needs the robot's stack, the model and NERVROS_PROFILE"]
-fn live_eval() {
+/// The robot to drive: the one `NERVROS_GUI_EVAL_ROBOT`'s files describe, else the live one.
+fn robot(profile: &nervros_core::profile::Profile) -> Arc<dyn nervros_ros::RobotPort> {
+    if let Ok(files) = std::env::var("NERVROS_GUI_EVAL_ROBOT") {
+        let files: Vec<PathBuf> = files.split(',').map(PathBuf::from).collect();
+        let robot = ScriptedRobot::read(&files).and_then(ScriptedRobot::build);
+        return Arc::new(robot.expect("the scripted robot"));
+    }
     // It approves what the agent asks, and so moves the robot: on a simulator only, said so.
     assert_eq!(
         std::env::var("NERVROS_GUI_EVAL_SIM").as_deref(),
@@ -1024,6 +1033,12 @@ fn live_eval() {
         "live_eval drives whatever robot the profile reaches: set NERVROS_GUI_EVAL_SIM=1 to say \
          it is a simulator"
     );
+    nervros_core::app::connect(profile).expect("the ROS node")
+}
+
+#[test]
+#[ignore = "needs the model, NERVROS_PROFILE and the robot's stack or a scripted robot"]
+fn live_eval() {
     let profile_path = PathBuf::from(std::env::var("NERVROS_PROFILE").expect("NERVROS_PROFILE"));
     let out = PathBuf::from(
         std::env::var("NERVROS_GUI_EVAL_OUT").unwrap_or_else(|_| "gui-eval".to_owned()),
@@ -1036,7 +1051,7 @@ fn live_eval() {
     let runtime = tokio::runtime::Runtime::new().expect("tokio");
     let _entered = runtime.enter();
     let profile = nervros_core::profile::Profile::load(&profile_path).expect("the profile");
-    let robot = nervros_core::app::connect(&profile).expect("the ROS node");
+    let robot = robot(&profile);
     // Its own robot files, so a run neither finds an earlier one's missions and zones nor leaves
     // its own; and the model the run is for, when one is named.
     let options = nervros_core::app::StartOptions {

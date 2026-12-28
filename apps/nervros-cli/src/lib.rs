@@ -11,7 +11,6 @@ use nervros_core::profile::Profile;
 use nervros_core::providers::router::Router;
 use nervros_core::providers::{Role, free_only, openrouter};
 
-#[cfg(feature = "ros")]
 mod eval;
 mod mcp;
 mod photos;
@@ -84,30 +83,17 @@ enum Command {
     /// Run a suite of requests against the live robot, or with `--robot` a scripted one, each in
     /// a fresh session approving every request, and report which cases did what they expect.
     #[cfg(feature = "ros")]
-    Eval {
-        /// The suite, a TOML file of `[[case]]`s.
-        suite: PathBuf,
-        /// Only the cases whose ids hold this.
-        #[arg(long)]
-        only: Option<String>,
-        /// Trials per case and model; the report gives pass^k for k = this.
-        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
-        repeat: u16,
-        /// Run the routine role on each of these `models.toml` ids in turn, instead of the
-        /// profile's chain, and compare them.
-        #[arg(long, value_delimiter = ',')]
-        models: Vec<String>,
-        /// Where the report goes (default: the state directory's `evals/`).
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Run against the robot these files describe, merged in order, instead of the live
-        /// graph: models compared in seconds, without a simulator (`record` writes one).
-        #[arg(long)]
-        robot: Vec<PathBuf>,
-        /// Run against the live graph, approving every request the model makes and arming the
-        /// agent: only on a simulator. Required when no `--robot` is given.
-        #[arg(long, conflicts_with = "robot")]
-        live: bool,
+    Eval(eval::run::Args),
+    /// Say whether the runs in one folder did better or worse than those in another, or that the
+    /// trials cannot tell, and which cases to run again then.
+    Compare {
+        /// The runs before: an eval's folder or a folder of them, several with commas.
+        before: String,
+        /// The runs after.
+        after: String,
+        /// A difference in the pass rate under this many points does not matter.
+        #[arg(long, default_value_t = eval::compare::MARGIN * 100.0)]
+        margin: f64,
     },
     /// Review a run's objects against the profile's checklist ([review]): every object with an
     /// image index, or one; --replay answers from the call logs, --rules-only re-runs the rules.
@@ -135,7 +121,9 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// A session as an eval case, with what happened as its expectations, to trim and keep.
+    /// A session as an eval case, to trim and keep: one whose plan the operator turned down
+    /// expects what they had instead, one whose mission failed expects it to succeed, any other
+    /// expects what happened.
     Case {
         /// The session log: a `.ndjson` path, or `last`.
         #[arg(default_value = "last")]
@@ -333,29 +321,12 @@ pub async fn run(cli: Cli) -> Result<()> {
             .await
         }
         #[cfg(feature = "ros")]
-        Command::Eval {
-            suite,
-            only,
-            repeat,
-            models,
-            out,
-            robot,
-            live,
-        } => {
-            refuse_unasked_live_graph(&robot, live)?;
-            let out = out.unwrap_or_else(eval::default_out);
-            let options = eval::Options {
-                only,
-                repeat: usize::from(repeat),
-                models,
-                robot,
-            };
-            let failed = eval::run(&cli.profile, &suite, &options, &out).await?;
-            if failed > 0 {
-                anyhow::bail!("{failed} trial(s) failed");
-            }
-            Ok(())
-        }
+        Command::Eval(args) => eval::run::eval(&cli.profile, args).await,
+        Command::Compare {
+            before,
+            after,
+            margin,
+        } => eval::compare::run(&before, &after, margin),
         Command::Review(args) => review::review(&cli.profile, args).await,
         Command::ReviewPhotos(args) => photos::review_photos(&cli.profile, args).await,
         Command::Replay { log } => records::replay(&log),
@@ -391,20 +362,6 @@ fn refuse_unasked_approve(approve: bool, live: bool) -> Result<()> {
         anyhow::bail!(
             "--approve answers the model's requests on the live graph, which moves whatever robot \
              it reaches. On a simulator, add --live"
-        );
-    }
-    Ok(())
-}
-
-/// Refuses an eval on the live graph unless `--live` asks for it: eval approves every request the
-/// model makes and arms the agent.
-#[cfg(feature = "ros")]
-fn refuse_unasked_live_graph(robot: &[PathBuf], live: bool) -> Result<()> {
-    if robot.is_empty() && !live {
-        anyhow::bail!(
-            "eval approves every request the model makes and arms the agent: against the live \
-             graph that moves whatever robot it reaches. Run it on a simulator with --live, or on \
-             a scripted robot with --robot"
         );
     }
     Ok(())
