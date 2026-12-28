@@ -111,9 +111,10 @@ models, and sends text only to models that are local or do not train on it.
 | `start_armed` | `false` | Whether acts are allowed from the start; the app's switch changes it. |
 | `autonomy` | `supervised` | `observe` refuses every act and every edit; `supervised` asks the operator for each; `autonomous` runs them. |
 | `approval_ttl` | `"60s"` | An unanswered approval is a no after this. |
+| `question_ttl` | `"10m"` | How long a question to the operator waits. Without an answer nothing runs, and the agent says what it needs to know. |
 | `budgets.model_calls` | `10` | Model calls per turn. Once a mission has started in a turn, the model is offered no more tools and answers; after a call that finished, it can check what it did. |
 | `budgets.tool_calls` | `12` | Tool calls per turn. |
-| `budgets.wall_time` | `"90s"` | A turn is stopped after this, not counting the operator's time on approvals. Missions run outside turns. Free cloud endpoints can take 20 s a call; give them `"180s"`. |
+| `budgets.wall_time` | `"90s"` | A turn is stopped after this, not counting the operator's time on approvals and questions. Missions run outside turns. Free cloud endpoints can take 20 s a call; give them `"180s"`. |
 | `budgets.repeat_break` | `3` | The same call with the same arguments this many times in a row is refused. |
 | `hard_deny` | see below | ROS names no tool may reach; `*` matches anything. Names set here are added to the defaults, which cannot be removed. |
 | `hard_deny_types` | see below | Interface types no generic tool may call, send or publish, globbed the same way and added to the defaults. |
@@ -391,6 +392,7 @@ and the agent never asks first in the chat. `check_only` only checks a plan.
 | `catalog` | required | The `GetCatalog` service. |
 | `stop` | required | The `StopAll` service, which the Stop button and `stop` call. |
 | `pause` | none | The `PauseMission` service: "pause" and "resume" in the chat while a mission runs, `/pause` and `/resume`, and the Pause buttons pause the mission and let it go on. |
+| `checkpoint` | none | The `Checkpoint` service: the executor's missions wait after each step for NervROS to say whether it did its work; see [the executor contract](executor.md#checkpoints). Without it a mission is judged when it ends. |
 | `state` | required | The `RobotState` topic. |
 | `hands` | `{ left = "left", right = "right" }` | The hands by name, and which of `RobotState`'s two, `holding_left` or `holding_right`, says what each holds. A robot with one arm sets `{ gripper = "right" }`; skills, goals and reports then say `gripper`. |
 | `max_replans` | `2` | Plans after a failed mission for one request, counted until the operator speaks again: after `max_replans + 1` failed missions the agent hands back to the operator. |
@@ -427,6 +429,39 @@ arm = "arm"                                            # the argument valued lef
 - With `[look]` and a `scene_check` model, a plan with a step that failed in at least half of its
   last runs is also checked against what the cameras show now, with the steps' track records. Its
   doubts are added to the card; they never send the plan back.
+
+**Questions.** Where only the operator knows, the harness asks them itself, before the plan is shown,
+and puts the answer into the plan without another model call:
+
+- several things fit their words ("the red mug", with two on the map);
+- a plan has an amount that neither they, the catalog's `default` nor a tool's measurement gave
+  ("walk forward");
+- a request has failed `max_replans + 1` times.
+
+The model asks through the `ask` tool. A question waits for `[policy] question_ttl`; unanswered,
+nothing runs and nothing is guessed. Plans that no model wrote, as those of a schedule or a program,
+are not asked about.
+
+`[[mission.signal]]` names what the robot measures that says how a step went. Each is read five
+times a second while a step runs, and a failed step is reported with the value before it, at its
+farthest and after:
+
+```toml
+[[mission.signal]]
+name = "right hand closed by"
+topic = "/joint_states"
+type = "sensor_msgs/msg/JointState"
+fields = ["position[right_index]", "position[right_middle]"]  # of several, their mean
+unit = "rad"
+about = "right"                                               # a hand, "base", or left out for all
+means = [{ below = 1.1, says = "stopped on something" }, { from = 1.1, says = "closed on nothing" }]
+```
+
+- `fields` takes a path (`wrench.force.z`, `data[2]`) or `array[name]`, where the message's `name`
+  array says which entry it is.
+- `scale` multiplies the value, such as -1 for a finger that closes towards negative angles.
+- A signal nothing publishes is left out of the table; when the hand a step used has none, the table
+  says that it is not measured on this robot.
 
 Missions are kept in a ledger beside the quota file. The card shows how each step went before, and
 `recall`, the Library tab and `nervros-cli missions` read the ledger.
@@ -848,7 +883,7 @@ Doctor tab show a server that did not connect.
 
 ## Builtin tools
 
-Every robot gets `list_places`, `robot_state`, `geofence` and `stop`. `stop` is always allowed,
+Every robot gets `list_places`, `robot_state`, `geofence`, `ask` and `stop`. `stop` is always allowed,
 armed or not, because it only makes the robot do less; it cancels the goals NervROS sent itself
 too. `look` comes with `[look]`, `segment` with
 `[segment]`, and `run_mission` with `[mission]`.
@@ -857,6 +892,7 @@ The rest are the checks you would run yourself before blaming the model:
 
 | Tool | What it does |
 |---|---|
+| `ask` | The model asks the operator a question, with answers to choose from; one that names an object shows its picture from canopy's editor (`[editor]`). They choose, or answer in words. |
 | `health_check` | The connection check, plus each camera's frame rate, whether the robot knows where it is on the map, the executor's state, and the known problems the playbooks check for. Returns what is wrong and what is fine. |
 | `why` | Explains the newest incident (within ten minutes), one by its id or its mission's, or checks the robot now; `list` lists the incidents. See [`[incidents]`](#incidents). |
 | `remember_finding` | Keeps a playbook the agent writes from a debugging session, checked as the profile's are; an `annotate` call. |

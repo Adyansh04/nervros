@@ -85,6 +85,13 @@ pub struct Policy {
     /// How long an approval request stays open.
     #[serde(default = "d_ttl", deserialize_with = "crate::profile::duration")]
     pub approval_ttl: Duration,
+    /// How long a question to the operator waits for its answer: nothing goes on without it, and
+    /// nothing goes stale either, so longer than an approval.
+    #[serde(
+        default = "d_question_ttl",
+        deserialize_with = "crate::profile::duration"
+    )]
+    pub question_ttl: Duration,
     /// Per-turn limits.
     #[serde(default)]
     pub budgets: Budgets,
@@ -163,6 +170,10 @@ fn d_ttl() -> Duration {
     Duration::from_mins(1)
 }
 
+fn d_question_ttl() -> Duration {
+    Duration::from_mins(10)
+}
+
 /// Names that command motors, velocities, controllers or the collision picture directly, under
 /// any namespace: a robot launched as `/g1` has `/g1/clear_octomap`.
 #[must_use]
@@ -233,6 +244,7 @@ impl Default for Policy {
             start_armed: false,
             autonomy: Autonomy::default(),
             approval_ttl: d_ttl(),
+            question_ttl: d_question_ttl(),
             budgets: Budgets::default(),
             hard_deny: default_hard_deny(),
             hard_deny_types: default_hard_deny_types(),

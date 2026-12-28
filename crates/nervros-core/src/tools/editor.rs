@@ -329,6 +329,11 @@ impl EditorClient {
         }
     }
 
+    /// Object `id`, such as `O12`, as it was seen best; none without a picture of it.
+    async fn best_view(&self, id: &str) -> Option<Vec<u8>> {
+        self.crop(id.strip_prefix('O')?.parse().ok()?).await.ok()?
+    }
+
     /// The saved floor plan, as a greyscale PNG.
     ///
     /// # Errors
@@ -339,6 +344,13 @@ impl EditorClient {
             .send(self.http.get(format!("{}/api/map.png", self.base)))
             .await?;
         body(response, MOST_BODY).await
+    }
+}
+
+#[async_trait]
+impl crate::asks::Pictures for EditorClient {
+    async fn picture(&self, id: &str) -> Option<Vec<u8>> {
+        self.best_view(id).await
     }
 }
 

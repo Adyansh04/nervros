@@ -18,7 +18,7 @@ use crate::mission::catalog::tests::CATALOG;
 use crate::places::Places;
 use crate::profile::Profile;
 use crate::session::{Command, Event, SessionHandle};
-use crate::tools::{Risk, Status};
+use crate::tools::{Risk, Status, ToolOutcome};
 
 fn profile() -> Profile {
     profile_with("")
@@ -443,11 +443,7 @@ async fn a_stopped_mission_is_reported_as_stopped_and_an_operator_may_run_it_aga
     let text = report_from(&mut commands).await;
     assert!(text.contains("It was stopped during s1"), "{text}");
     assert!(!text.contains("Find out why"), "{text}");
-    assert_eq!(
-        missions.run_failures.load(Ordering::SeqCst),
-        0,
-        "not a failure"
-    );
+    assert_eq!(lock(&missions.run_failures).len(), 0, "not a failure");
     let model = missions.run(&json!({"hash": hash})).await;
     assert_eq!(
         model.status,
@@ -546,6 +542,202 @@ async fn a_plan_runs_and_reports_with_goal_checks() {
             ..
         }
     )));
+}
+
+/// One feedback message with an event for each of `events`: a node's name and status.
+fn transitions(events: &[(&str, u8)]) -> Value {
+    let events: Vec<Value> = events
+        .iter()
+        .map(|(name, status)| json!({"name": name, "path": name, "status": status}))
+        .collect();
+    json!({"elapsed_s": 1.0, "events": events, "outputs_json": "{}"})
+}
+
+/// Plans [`steps`] and, once `then` has changed the robot, runs them on its executor, which waits
+/// at checkpoints: the report, the verdicts told on the way, and the missions.
+async fn judged(
+    robot: FakeRobot,
+    then: impl FnOnce(&FakeRobot),
+) -> (String, Vec<(String, check::Work, String)>, Arc<Missions>) {
+    let profile = profile_with("checkpoint = \"/x/checkpoint\"");
+    let robot = Arc::new(robot.with_checkpoints("/x/checkpoint"));
+    let port = Arc::clone(&robot) as Arc<dyn RobotPort>;
+    let missions = Missions::new(&profile, Places::new(&profile, None), port).unwrap();
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let (events, mut rx) = tokio::sync::broadcast::channel(64);
+    missions.attach(SessionHandle::for_tests(&tx, events));
+    let planned = missions.plan(steps(), By::Model).await;
+    assert_eq!(planned.status, Status::Succeeded, "{}", planned.message);
+    then(&robot);
+    let started = missions.run(&json!({"hash": planned.data["hash"]})).await;
+    assert_eq!(started.status, Status::Accepted, "{}", started.message);
+    let report = report_from(&mut commands).await;
+    let mut verdicts = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let Event::StepJudged { step, judged, .. } = event {
+            verdicts.push((step, judged.work, judged.detail));
+        }
+    }
+    (report, verdicts, missions)
+}
+
+/// The executor's word on [`steps`], both of which it calls a success, with their checkpoints.
+fn both_succeed() -> ScriptedRun {
+    ScriptedRun {
+        feedback: vec![
+            transitions(&[("s1_GoToPlace", 1)]),
+            transitions(&[("s1_GoToPlace", 2), ("check_s1", 1)]),
+            transitions(&[("check_s1", 2), ("s2_PickObject", 1)]),
+            transitions(&[("s2_PickObject", 2), ("check_s2", 1)]),
+        ],
+        result: Ok(GoalResult {
+            status: GoalStatus::Succeeded,
+            result: json!({"outcome": 0, "failed_step_id": "", "failure_reason": ""}),
+        }),
+        ..ScriptedRun::default()
+    }
+}
+
+#[tokio::test]
+async fn a_step_whose_work_does_not_hold_ends_the_mission_though_its_skill_succeeded() {
+    let (report, verdicts, missions) = judged(robot(both_succeed()), |_| {}).await;
+    let [(first, done, _), (second, not_done, why)] = verdicts.as_slice() else {
+        panic!("{verdicts:?}")
+    };
+    assert_eq!((first.as_str(), *done), ("s1", check::Work::Done));
+    assert_eq!((second.as_str(), *not_done), ("s2", check::Work::NotDone));
+    assert!(why.contains("left hand holds nothing"), "{why}");
+    assert!(
+        report.contains("Failed at s2 PickObject")
+            && report.contains("it reported success, but the left hand holds nothing"),
+        "{report}"
+    );
+    assert_eq!(lock(&missions.run_failures).len(), 1);
+}
+
+#[tokio::test]
+async fn work_nobody_can_check_goes_on_and_is_never_called_done() {
+    let (report, verdicts, _) = judged(robot(both_succeed()), |robot| {
+        let state = json!({"holding_left": "", "holding_right": "O17",
+                           "message": "left hand unknown"});
+        robot.set_topic("/x/state", state);
+    })
+    .await;
+    assert_eq!(verdicts[1].1, check::Work::Unknown, "{verdicts:?}");
+    assert!(
+        report.contains("ended: success") && report.contains("Nobody could check the work of s2"),
+        "{report}"
+    );
+}
+
+/// The report of [`steps`] whose pick fails with `code`, on a robot that measures its left hand;
+/// `meanwhile` changes the robot as the pick runs.
+async fn failed_pick(code: &str, meanwhile: impl FnOnce(&FakeRobot)) -> (String, Vec<String>) {
+    let run = ScriptedRun {
+        feedback: vec![
+            transitions(&[("s1_GoToPlace", 1)]),
+            transitions(&[("s1_GoToPlace", 2), ("s2_PickObject", 1)]),
+            transitions(&[("s2_PickObject", 3)]),
+        ],
+        result: Ok(GoalResult {
+            status: GoalStatus::Aborted,
+            result: json!({"outcome": 1, "failed_step_id": "s2", "failure_code": code,
+                           "failure_reason": "closed on nothing"}),
+        }),
+        // Longer than two readings of the hand.
+        step: Duration::from_millis(500),
+        ..ScriptedRun::default()
+    };
+    let hand = |closed: f64| json!({"name": ["left_index"], "position": [closed]});
+    let profile = profile_with(
+        r#"
+        [[mission.signal]]
+        name = "left hand closed by"
+        topic = "/joint_states"
+        type = "sensor_msgs/msg/JointState"
+        fields = ["position[left_index]"]
+        unit = "rad"
+        about = "left"
+        means = [{ from = 1.1, says = "closed on nothing" }]
+        "#,
+    );
+    let robot = Arc::new(robot(run).with_topic("/joint_states", hand(0.1)));
+    let port = Arc::clone(&robot) as Arc<dyn RobotPort>;
+    let missions = Missions::new(&profile, Places::new(&profile, None), port).unwrap();
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let (events, mut rx) = tokio::sync::broadcast::channel(64);
+    missions.attach(SessionHandle::for_tests(&tx, events));
+    let planned = missions.plan(steps(), By::Model).await;
+    let started = missions.run(&json!({"hash": planned.data["hash"]})).await;
+    assert_eq!(started.status, Status::Accepted, "{}", started.message);
+    // The pick begins at 1 s, with a reading of the hand no older than another robot's would be:
+    // it closes, and opens again before the pick ends.
+    tokio::time::sleep(Duration::from_millis(850)).await;
+    robot.set_topic("/joint_states", hand(0.1));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    robot.set_topic("/joint_states", hand(1.2));
+    meanwhile(&robot);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    robot.set_topic("/joint_states", hand(0.1));
+    let report = report_from(&mut commands).await;
+    let mut measured = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let Event::MissionFinished { measured: m, .. } = event {
+            measured = m;
+        }
+    }
+    (report, measured)
+}
+
+#[tokio::test]
+async fn a_failed_step_is_reported_with_what_was_measured_over_it() {
+    let (report, measured) = failed_pick("", |_| {}).await;
+    assert_eq!(
+        measured,
+        [
+            "left hand closed by: 0.10 rad before, 1.20 at its farthest (closed on nothing), 0.10 \
+             after",
+            "left hand: held nothing before, holds nothing now",
+            "right hand: held O17 before, holds O17 now",
+            "blue cup O18: at (1.10, 2.00, 0.00) before, there still (last seen)",
+            "the same step again: may help once, O18 is still where it was",
+        ]
+    );
+    assert!(
+        report.contains("\nMeasured over s2:\n- left hand closed by: 0.10 rad before"),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn whether_the_same_step_again_may_help_goes_by_what_was_measured() {
+    let (_, unreachable) = failed_pick("moveit:-31", |_| {}).await;
+    assert_eq!(unreachable[0], "error code: moveit:-31");
+    let last = unreachable.last().unwrap();
+    assert!(
+        last.contains("again: no, the arm cannot reach it"),
+        "{last}"
+    );
+    let (_, moved) = failed_pick("", |robot| {
+        let objects = json!({"objects": [{"id": "O18", "label": "blue cup", "state": 0,
+            "pose": {"position": {"x": 3.1, "y": 2.0}}, "size": {"x": 0.1, "y": 0.1}}]});
+        robot.set_topic("/objects", objects);
+    })
+    .await;
+    assert!(moved[3].contains("2.0 m away at (3.10, 2.00"), "{moved:?}");
+    let last = moved.last().unwrap();
+    assert!(last.contains("again: no, O18 has moved"), "{last}");
+}
+
+#[tokio::test]
+async fn an_executor_without_checkpoints_gets_a_tree_without_them() {
+    let robot: Arc<dyn RobotPort> = Arc::new(robot(ScriptedRun::default()));
+    let missions = Missions::new(&profile(), Places::new(&profile(), None), robot).unwrap();
+    let planned = missions.plan(steps(), By::Model).await;
+    let compiled = missions
+        .find(planned.data["hash"].as_str().unwrap())
+        .unwrap();
+    assert!(!compiled.xml.contains("Checkpoint"), "{}", compiled.xml);
 }
 
 #[tokio::test(start_paused = true)]
@@ -905,7 +1097,7 @@ async fn a_mission_the_robot_cut_short_is_no_failure_of_the_plan() {
         text.contains("It was cut short during s1") && text.contains(Fault::Robot.next()),
         "{text}"
     );
-    assert_eq!(missions.run_failures.load(Ordering::SeqCst), 0);
+    assert_eq!(lock(&missions.run_failures).len(), 0);
     let kept = &ledger.recent(1).unwrap()[0];
     assert_eq!(
         (kept.outcome.as_str(), kept.fault.as_str()),
@@ -1140,7 +1332,7 @@ async fn a_failure_reports_the_step_and_limits_replans() {
         ),
         "{text}"
     );
-    missions.run_failures.store(2, Ordering::SeqCst);
+    *lock(&missions.run_failures) = vec![String::new(); 2];
     assert_eq!(
         missions.plan(steps(), By::Model).await.status,
         Status::Refused
@@ -1338,6 +1530,195 @@ async fn a_plan_against_the_words_goes_back_once_and_then_shows_its_concern() {
         "{}",
         sent_again.reason
     );
+}
+
+/// Missions for `request` whose questions the operator answers with `answers`, in turn, or not at
+/// all once they run out; their catalog walks and turns by an amount too.
+fn missions_answered(
+    request: &str,
+    answers: &[&str],
+) -> (Arc<Missions>, Arc<Mutex<Vec<crate::asks::Question>>>) {
+    let mut catalog: Value = serde_json::from_str(CATALOG).unwrap();
+    let moves = |skill: &str, amount: &str| {
+        json!({"name": skill, "description": "Moves.", "resources": ["base"], "risk": "motion",
+               "max_duration_s": 30, "template": skill, "requires": [], "effects": [],
+               "idempotent": false,
+               "args": [{"name": amount, "type": "string", "format": "number"}]})
+    };
+    let skills = catalog["skills"].as_array_mut().unwrap();
+    let pick = skills
+        .iter_mut()
+        .find(|s| s["name"] == "PickObject")
+        .unwrap();
+    pick["args"][0]["type"] = json!("world_id");
+    skills.push(moves("WalkStraight", "distance_m"));
+    skills.push(moves("TurnInPlace", "degrees"));
+    let mut spin = moves("Spin", "degrees");
+    spin["args"][0]["default"] = json!("360");
+    skills.push(spin);
+    let mugs = json!({"objects": [
+        {"id": "O17", "label": "mug", "name": "red mug", "state": 0, "room_id": "R1",
+         "pose": {"position": {"x": 1.0, "y": 2.0}}, "size": {"x": 0.1, "y": 0.1}},
+        {"id": "O19", "label": "mug", "name": "red mug", "state": 0, "room_id": "R2",
+         "pose": {"position": {"x": 5.0, "y": 2.0}}, "size": {"x": 0.1, "y": 0.1}}]});
+    let robot = robot(ScriptedRun::default())
+        .with_service("/x/catalog", move |_| {
+            Ok(json!({"catalog_json": catalog.to_string()}))
+        })
+        .with_topic("/objects", mugs)
+        .with_topic("/x/state", json!({"holding_left": "", "holding_right": ""}));
+    let missions = Missions::new(&profile(), Places::new(&profile(), None), Arc::new(robot));
+    let asks = Arc::new(crate::asks::Asks::new(Duration::from_millis(200)));
+    let missions = missions.unwrap().with_asks(Arc::clone(&asks));
+    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let (events, mut rx) = tokio::sync::broadcast::channel(64);
+    asks.attach(SessionHandle::for_tests(&tx, events));
+    *lock(&missions.request) = request.to_owned();
+    missions.hear(request);
+    let answers: Vec<String> = answers.iter().map(|a| (*a).to_owned()).collect();
+    let asked: Arc<Mutex<Vec<crate::asks::Question>>> = Arc::default();
+    let kept = Arc::clone(&asked);
+    tokio::spawn(async move {
+        let mut answers = answers.into_iter();
+        while let Ok(event) = rx.recv().await {
+            if let Event::Asked { id, question } = event {
+                lock(&kept).push(question);
+                if let Some(answer) = answers.next() {
+                    asks.answer(Some(id), &answer);
+                }
+            }
+        }
+    });
+    (missions, asked)
+}
+
+/// A plan of one step.
+fn one_step(skill: &str, args: &[(&str, &str)]) -> Value {
+    let args: Vec<Value> = args
+        .iter()
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect();
+    json!({"intent": "x", "steps": [{"skill": skill, "args": args}]})
+}
+
+/// The arguments the plan's step `at` was compiled with.
+fn compiled_args(missions: &Missions, planned: &ToolOutcome, at: usize) -> Vec<String> {
+    let compiled = missions.find(planned.data["hash"].as_str().unwrap());
+    let step = &compiled.unwrap().steps[at];
+    step.args.iter().map(|a| a.value.clone()).collect()
+}
+
+#[tokio::test]
+async fn an_amount_nobody_gave_is_asked_and_the_answer_goes_into_the_plan() {
+    let walk = one_step("WalkStraight", &[("distance_m", "1")]);
+    let (missions, asked) = missions_answered("Walk forward", &["half a metre"]);
+    let planned = missions.plan(walk.clone(), By::Model).await;
+    assert_eq!(planned.status, Status::Succeeded, "{}", planned.message);
+    assert_eq!(compiled_args(&missions, &planned, 0), ["0.5"]);
+    assert_eq!(lock(&asked)[0].text, "How far? (WalkStraight)");
+    let offered: Vec<String> = lock(&asked)[0]
+        .choices
+        .iter()
+        .map(|c| c.label.clone())
+        .collect();
+    assert_eq!(offered, ["0.5 m", "1 m", "2 m"]);
+
+    // A turn to the right stays one, whatever the amount said.
+    let (missions, _) = missions_answered("Turn right", &["45"]);
+    let right = one_step("TurnInPlace", &[("degrees", "-90")]);
+    let planned = missions.plan(right, By::Model).await;
+    assert_eq!(compiled_args(&missions, &planned, 0), ["-45"]);
+
+    // Its usual value stands in for one the model made up.
+    let (missions, asked) = missions_answered("Go round", &[]);
+    let spin = one_step("Spin", &[("degrees", "-45")]);
+    let planned = missions.plan(spin, By::Model).await;
+    assert_eq!(compiled_args(&missions, &planned, 0), ["-360"]);
+    assert!(lock(&asked).is_empty());
+
+    // Two walks the same way are one amount between them.
+    let twice = json!({"intent": "x", "steps": [
+        {"skill": "WalkStraight", "args": [{"name": "distance_m", "value": "1.5"}]},
+        {"skill": "WalkStraight", "args": [{"name": "distance_m", "value": "0.5"}]}]});
+    let (missions, asked) = missions_answered("Walk forward", &["1 m"]);
+    let planned = missions.plan(twice, By::Model).await;
+    assert_eq!(compiled_args(&missions, &planned, 0), ["0.75"]);
+    assert_eq!(compiled_args(&missions, &planned, 1), ["0.25"]);
+    assert_eq!(lock(&asked).len(), 1);
+
+    // Said, measured, or not the model's own plan: nothing to ask.
+    let (missions, asked) = missions_answered("Walk one metre forward", &[]);
+    assert_eq!(
+        missions.plan(walk.clone(), By::Model).await.status,
+        Status::Succeeded
+    );
+    let (scanned, asked_too) = missions_answered("Walk forward", &[]);
+    scanned.found(Arc::new(json!({"ahead_m": 1.0})));
+    assert_eq!(
+        scanned.plan(walk.clone(), By::Model).await.status,
+        Status::Succeeded
+    );
+    let theirs = scanned.plan(
+        one_step("WalkStraight", &[("distance_m", "3")]),
+        By::Operator,
+    );
+    assert_eq!(theirs.await.status, Status::Succeeded);
+    assert!(lock(&asked).is_empty() && lock(&asked_too).is_empty());
+}
+
+#[tokio::test]
+async fn an_answer_a_plan_does_not_take_goes_back_to_the_model_and_none_is_no_guess() {
+    let walk = one_step("WalkStraight", &[("distance_m", "1")]);
+    let (missions, _) = missions_answered("Walk forward", &["to the sofa"]);
+    let back = missions.plan(walk.clone(), By::Model).await;
+    assert_eq!(back.status, Status::Refused);
+    assert!(
+        back.message.contains("said: \"to the sofa\""),
+        "{}",
+        back.message
+    );
+
+    let (missions, _) = missions_answered("Walk forward", &[]);
+    let unanswered = missions.plan(walk, By::Model).await;
+    assert_eq!(unanswered.status, Status::Refused);
+    assert!(
+        unanswered.message.contains("do not guess"),
+        "{}",
+        unanswered.message
+    );
+}
+
+#[tokio::test]
+async fn which_of_several_is_asked_once_and_remembered() {
+    let pick = |id: &str| {
+        one_step(
+            "PickObject",
+            &[("object_id", id), ("phrase", "red mug"), ("arm", "left")],
+        )
+    };
+    let (missions, asked) = missions_answered("Pick up the red mug", &["the one in R2"]);
+    let planned = missions.plan(pick("O17"), By::Model).await;
+    assert_eq!(planned.status, Status::Succeeded, "{}", planned.message);
+    let picked = missions
+        .find(planned.data["hash"].as_str().unwrap())
+        .unwrap();
+    let step = picked
+        .steps
+        .iter()
+        .find(|s| s.skill == "PickObject")
+        .unwrap();
+    assert!(
+        step.args.iter().any(|a| a.value == "O19"),
+        "{:?}",
+        step.args
+    );
+    let question = lock(&asked)[0].clone();
+    assert_eq!(question.text, "Which red mug do you mean?");
+    let shown: Vec<&str> = question.choices.iter().map(|c| c.object.as_str()).collect();
+    assert_eq!(shown, ["O17", "O19"]);
+
+    missions.plan(pick("O19"), By::Model).await;
+    assert_eq!(lock(&asked).len(), 1, "the operator chose it already");
 }
 
 #[tokio::test]

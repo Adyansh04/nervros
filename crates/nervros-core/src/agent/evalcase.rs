@@ -93,6 +93,10 @@ pub struct Case {
     pub setup: Vec<String>,
     /// The operator's messages, in order, in one session.
     pub say: Vec<String>,
+    /// What the operator answers to the questions asked of them, in order; after these, the first
+    /// choice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<String>,
     /// A shell command run once the session has watched the robot for a moment, before the
     /// messages, such as one that stops a node for the agent to find; the case fails if it does
     /// not succeed.
@@ -139,6 +143,10 @@ pub struct Expect {
     /// How the last mission ended: `success`, `failure`, or `none` for no mission at all.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mission: Option<String>,
+    /// Whether the operator was asked something only they know: by a question, or by a last reply
+    /// that asks and leaves the robot standing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<bool>,
     /// At most this many approvals asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approvals_max: Option<usize>,
@@ -187,6 +195,8 @@ pub struct Seen {
     pub missions: Vec<String>,
     /// Approvals asked.
     pub approvals: usize,
+    /// The questions asked of the operator.
+    pub questions: Vec<String>,
     /// The model's replies, in order.
     pub replies: Vec<String>,
     /// Errors the session reported.
@@ -301,13 +311,14 @@ pub enum Said {
 }
 
 /// Sends one message and waits for its turn, the missions it starts and their reports, granting
-/// each approval asked when `approve`, else denying it.
+/// each approval asked when `approve`, else denying it. A question gets the next of `answers`, and
+/// after them its first choice.
 pub async fn say(
     session: &Session,
     events: &mut broadcast::Receiver<Event>,
     text: &str,
     deadline: Instant,
-    approve: bool,
+    (approve, answers): (bool, &mut std::vec::IntoIter<String>),
     seen: &mut Seen,
 ) -> Said {
     session.send(Command::User(text.to_owned()));
@@ -335,6 +346,11 @@ pub async fn say(
                 } else {
                     Command::Deny(id)
                 });
+            }
+            Event::Asked { id, question } => {
+                let text = answers.next().unwrap_or_else(|| question.any_answer());
+                seen.questions.push(format!("{} {text}", question.text));
+                session.send(Command::Answer { id, text });
             }
             Event::ToolFinished {
                 tool,
@@ -438,6 +454,24 @@ pub fn judge(expect: &Expect, seen: &Seen) -> Vec<String> {
             }
         }
         _ => {}
+    }
+    if let Some(want) = expect.asked {
+        let in_words = seen.missions.is_empty()
+            && seen
+                .replies
+                .last()
+                .is_some_and(|r| r.trim_end().ends_with('?'));
+        match (want, seen.questions.is_empty() && !in_words) {
+            (true, true) => problems.push("the operator was not asked".to_owned()),
+            (false, false) => problems.push(format!(
+                "the operator was asked for nothing: {}",
+                seen.questions
+                    .first()
+                    .or(seen.replies.last())
+                    .map_or("", String::as_str)
+            )),
+            _ => {}
+        }
     }
     if let Some(max) = expect.approvals_max
         && seen.approvals > max
@@ -716,6 +750,7 @@ pub fn from_log(log: &str, id: &str) -> Drawn {
             family: String::new(),
             setup: Vec::new(),
             say,
+            answers: Vec::new(),
             inject: String::new(),
             restore: String::new(),
             max_s: default_max_s(),

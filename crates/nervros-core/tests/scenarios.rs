@@ -138,7 +138,7 @@ async fn run(path: &Path) -> Result<Vec<String>, String> {
             &mut events,
             text,
             deadline,
-            scenario.approve,
+            (scenario.approve, &mut Vec::new().into_iter()),
             &mut seen,
         )
         .await

@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::builtins::triple;
-use crate::integrations::{Control, NativeSkill};
+use crate::integrations::{Control, Failed, NativeSkill};
 use crate::profile::{MissionConfig, PlanChecks, TurnSkill, WalkSkill};
 
 /// The composite's own services, in place of the executor's.
@@ -35,6 +35,7 @@ const STOP: &str = "/nervros/composite/stop_all";
 const PAUSE: &str = "/nervros/composite/pause_mission";
 const STATE: &str = "/nervros/composite/robot_state";
 const PREVIEW: &str = "/nervros/composite/preview_mission";
+const CHECKPOINT: &str = "/nervros/composite/checkpoint";
 const EXECUTE_TYPE: &str = "nervros_interfaces/action/ExecuteMission";
 const STATE_TYPE: &str = "nervros_interfaces/msg/RobotState";
 const CALL_WAIT: Duration = Duration::from_secs(10);
@@ -46,6 +47,9 @@ const EXECUTOR_VERSION: &str = "executor_catalog_version";
 const MAX_PAUSE: Duration = Duration::from_mins(10);
 /// Lent for the step's runs and this much more, for a pause the deadline moves on by.
 const LEND_MARGIN_S: f64 = 60.0;
+/// The longest a checkpoint after a native step waits for its answer, as the executor's
+/// `checkpoint_wait_s`: without one nobody could tell, and the mission goes on.
+const CHECKPOINT_WAIT: Duration = Duration::from_secs(10);
 /// How often a native step's progress goes out while it runs.
 const TICK: Duration = Duration::from_secs(1);
 /// `NodeEvent` statuses.
@@ -86,6 +90,7 @@ pub(crate) fn config(real: Option<&MissionConfig>) -> MissionConfig {
         catalog: CATALOG.to_owned(),
         stop: STOP.to_owned(),
         pause: Some(PAUSE.to_owned()),
+        checkpoint: Some(CHECKPOINT.to_owned()),
         // Native steps preview themselves, with or without the executor's preview.
         preview: Some(PREVIEW.to_owned()),
         define_skill: real.and_then(|r| r.define_skill.clone()),
@@ -99,6 +104,7 @@ pub(crate) fn config(real: Option<&MissionConfig>) -> MissionConfig {
         teleop_cmd: real.and_then(|r| r.teleop_cmd.clone()),
         teleop_speed: real.map_or([0.5, 0.3, 0.8], |r| r.teleop_speed),
         lend: real.and_then(|r| r.lend.clone()),
+        signals: real.map(|r| r.signals.clone()).unwrap_or_default(),
         checks,
     }
 }
@@ -117,6 +123,8 @@ struct TreeStep {
     timeout: Option<Duration>,
     attempts: u32,
     forced: bool,
+    /// The mission waits after it for its work to be judged.
+    checked: bool,
 }
 
 /// The steps of a tree NervROS wrote.
@@ -129,7 +137,7 @@ fn parse(tree: &str) -> Result<Vec<TreeStep>, String> {
         .ok_or("the mission tree has no mission sequence")?;
     let mut steps = Vec::new();
     for child in sequence.children().filter(roxmltree::Node::is_element) {
-        let (mut timeout, mut attempts, mut forced) = (None, 1, false);
+        let (mut timeout, mut attempts, mut forced, mut checked) = (None, 1, false, false);
         let mut node = child;
         loop {
             match node.tag_name().name() {
@@ -146,6 +154,8 @@ fn parse(tree: &str) -> Result<Vec<TreeStep>, String> {
                         .unwrap_or(1);
                 }
                 "ForceSuccess" => forced = true,
+                // The step itself, then its checkpoint.
+                "Sequence" => checked = node.children().any(|c| c.has_tag_name("Checkpoint")),
                 "SubTree" => break,
                 other => return Err(format!("a mission step may not be a `{other}`")),
             }
@@ -167,6 +177,7 @@ fn parse(tree: &str) -> Result<Vec<TreeStep>, String> {
             timeout,
             attempts,
             forced,
+            checked,
         });
     }
     Ok(steps)
@@ -253,6 +264,8 @@ struct Running {
     paused: watch::Sender<bool>,
     /// The executor's goal while it runs a stretch of the mission.
     executor: Option<CancelFn>,
+    /// The step whose checkpoint waits here, and who waits for its verdict and reason.
+    asked: Option<(String, oneshot::Sender<(u64, String)>)>,
 }
 
 /// The composite executor; see the module.
@@ -317,9 +330,15 @@ impl Composite {
             .collect();
         let mut added = Vec::new();
         if let Some(skills) = catalog["skills"].as_array_mut() {
+            let answers = self.real.as_ref().is_some_and(|r| r.checkpoint.is_some());
+            for skill in skills.iter_mut() {
+                skill["checkpoint"] = json!(answers);
+            }
             for (name, native) in &self.natives {
                 if !has.contains(name) {
-                    skills.push(native.skill());
+                    let mut skill = native.skill();
+                    skill["checkpoint"] = json!(true);
+                    skills.push(skill);
                     added.push(name.clone());
                 }
             }
@@ -428,7 +447,12 @@ impl Composite {
                     }
                     let skill = native.skill();
                     let limit = skill["max_duration_s"].as_f64().unwrap_or(60.0);
-                    let each = step.timeout.map_or(limit, |t| t.as_secs_f64().min(limit));
+                    let wait = if step.checked {
+                        CHECKPOINT_WAIT.as_secs_f64()
+                    } else {
+                        0.0
+                    };
+                    let each = step.timeout.map_or(limit, |t| t.as_secs_f64().min(limit)) + wait;
                     worst += each * f64::from(step.attempts.max(1));
                     for arg in skill["args"].as_array().into_iter().flatten() {
                         let name = arg["name"].as_str().unwrap_or_default();
@@ -572,6 +596,33 @@ impl Composite {
         }
     }
 
+    /// The verdict on a step: for a checkpoint that waits here, or for the executor's.
+    async fn answer(&self, request: &Value) -> Result<Value, RosError> {
+        let step = request["step_id"].as_str().unwrap_or_default();
+        let waiting = crate::lock(&self.running)
+            .as_mut()
+            .and_then(|r| r.asked.take_if(|(asked, _)| asked == step));
+        if let Some((_, waiting)) = waiting {
+            let verdict = request["verdict"].as_u64().unwrap_or(2);
+            let reason = request["reason"].as_str().unwrap_or_default().to_owned();
+            let ok = waiting.send((verdict, reason)).is_ok();
+            return Ok(json!({"ok": ok, "message": ""}));
+        }
+        match self.real.as_ref().and_then(|r| r.checkpoint.as_ref()) {
+            Some(service) => {
+                self.inner
+                    .call(
+                        service,
+                        super::checkpoint::CHECKPOINT,
+                        request.clone(),
+                        CALL_WAIT,
+                    )
+                    .await
+            }
+            None => Ok(json!({"ok": false, "message": format!("no checkpoint waits for {step}")})),
+        }
+    }
+
     async fn pause(&self, request: &Value) -> Result<Value, RosError> {
         let on = request["pause"].as_bool().unwrap_or(false);
         // A step NervROS runs pauses here. The executor pauses its own stretch, and a mission of
@@ -708,6 +759,7 @@ impl Composite {
                 stopped_for: String::new(),
                 paused,
                 executor: None,
+                asked: None,
             });
         }
         let (feedback_tx, feedback_rx) = mpsc::channel(64);
@@ -844,9 +896,15 @@ impl Run {
     }
 
     async fn event(&self, step: &str, prev: u8, status: u8) {
+        self.feedback(step, prev, status, &Map::new()).await;
+    }
+
+    /// One transition, with what the steps have handed on so far.
+    async fn feedback(&self, step: &str, prev: u8, status: u8, outputs: &Map<String, Value>) {
         let _ = self
             .feedback
             .send(json!({
+                "outputs_json": Value::Object(outputs.clone()).to_string(),
                 "elapsed_s": self.elapsed(),
                 "running_nodes": if status == RUNNING { vec![step.to_owned()] } else { Vec::new() },
                 "events": [{"name": step, "path": step, "prev_status": prev, "status": status}],
@@ -855,12 +913,20 @@ impl Run {
             .await;
     }
 
-    fn result(&self, outcome: u8, step: &str, reason: &str, outputs: &Map<String, Value>) -> Value {
+    fn result(
+        &self,
+        outcome: u8,
+        step: &str,
+        failed: impl Into<Failed>,
+        outputs: &Map<String, Value>,
+    ) -> Value {
+        let failed = failed.into();
         json!({
             "outcome": outcome,
             "failed_node": step,
             "failed_step_id": step_id(step),
-            "failure_reason": reason,
+            "failure_reason": failed.why,
+            "failure_code": failed.code,
             "diagnostics_json": "[]",
             "cause": 0,
             "elapsed_s": self.elapsed(),
@@ -1044,7 +1110,7 @@ impl Run {
             let why = crate::lock(&self.running)
                 .as_ref()
                 .map_or_else(String::new, |r| r.stopped_for.clone());
-            return Err(self.result(OUTCOME_CANCELED, first, &format!("stopped: {why}"), outputs));
+            return Err(self.result(OUTCOME_CANCELED, first, format!("stopped: {why}"), outputs));
         }
         Ok(done.result)
     }
@@ -1077,7 +1143,7 @@ impl Run {
                         return Some(self.result(
                             OUTCOME_FAILURE,
                             &step.name,
-                            &format!("`{name}` takes what no earlier step handed on ({key})"),
+                            format!("`{name}` takes what no earlier step handed on ({key})"),
                             outputs,
                         ));
                     }
@@ -1093,9 +1159,9 @@ impl Run {
         let timeout = step.timeout.map_or(limit, |t| t.min(limit));
         let _base = match self.lend_base(&skill, timeout * step.attempts.max(1)).await {
             Ok(lent) => lent,
-            Err(why) => return Some(self.result(OUTCOME_FAILURE, &step.name, &why, outputs)),
+            Err(why) => return Some(self.result(OUTCOME_FAILURE, &step.name, why, outputs)),
         };
-        let mut last = String::new();
+        let mut last = Failed::default();
         let mut timed_out = false;
         for attempt in 0..step.attempts.max(1) {
             if self.ctl.stopped() {
@@ -1112,21 +1178,25 @@ impl Run {
                         }
                     }
                     self.event(&step.name, RUNNING, SUCCESS).await;
-                    return None;
+                    match self.judged(step, outputs).await {
+                        Ok(()) => return None,
+                        Err(why) => last = why.into(),
+                    }
+                    continue;
                 }
                 Ok(Err(why)) => last = why,
-                Err(()) => last = format!("it ran past its {:.0} s", timeout.as_secs_f64()),
+                Err(()) => last = format!("it ran past its {:.0} s", timeout.as_secs_f64()).into(),
             }
             self.event(&step.name, RUNNING, FAILURE).await;
-            tracing::info!(step = %step.name, attempt, %last, "a native step failed");
+            tracing::info!(step = %step.name, attempt, why = %last.why, "a native step failed");
         }
         if self.ctl.stopped() {
             // As an executor words it: "stopped:" and what the stop said.
             let why = crate::lock(&self.running)
                 .as_ref()
                 .map_or_else(String::new, |r| r.stopped_for.clone());
-            let why = format!("stopped: {}", if why.is_empty() { last } else { why });
-            return Some(self.result(OUTCOME_CANCELED, &step.name, &why, outputs));
+            let why = format!("stopped: {}", if why.is_empty() { last.why } else { why });
+            return Some(self.result(OUTCOME_CANCELED, &step.name, why, outputs));
         }
         if step.forced {
             return None;
@@ -1136,7 +1206,37 @@ impl Run {
         } else {
             OUTCOME_FAILURE
         };
-        Some(self.result(outcome, &step.name, &last, outputs))
+        Some(self.result(outcome, &step.name, last, outputs))
+    }
+
+    /// Waits at the checkpoint after a step, if it has one: why it did not do its work, when it
+    /// did not. Nobody's word, or none in time, lets the mission go on.
+    async fn judged(&self, step: &TreeStep, outputs: &Map<String, Value>) -> Result<(), String> {
+        if !step.checked {
+            return Ok(());
+        }
+        let id = step_id(&step.name);
+        let (answer, answered) = oneshot::channel();
+        if let Some(r) = crate::lock(&self.running).as_mut() {
+            r.asked = Some((id.to_owned(), answer));
+        }
+        let name = format!("{}{id}", super::plan::CHECKPOINT_NAME);
+        self.feedback(&name, 0, RUNNING, outputs).await;
+        let mut halted = self.ctl.stop.clone();
+        let verdict = tokio::select! {
+            answer = answered => answer.ok(),
+            () = tokio::time::sleep(CHECKPOINT_WAIT) => None,
+            true = crate::integrations::turns(&mut halted, true) => None,
+        };
+        if let Some(r) = crate::lock(&self.running).as_mut() {
+            r.asked = None;
+        }
+        if let Some((1, why)) = verdict {
+            self.event(&name, RUNNING, FAILURE).await;
+            return Err(why);
+        }
+        self.event(&name, RUNNING, SUCCESS).await;
+        Ok(())
     }
 
     /// The base, borrowed from the executor for a native step that moves it, when the executor
@@ -1182,7 +1282,7 @@ impl Run {
         native: &Arc<dyn NativeSkill>,
         args: &BTreeMap<String, String>,
         timeout: Duration,
-    ) -> Result<Result<BTreeMap<String, String>, String>, ()> {
+    ) -> Result<Result<BTreeMap<String, String>, Failed>, ()> {
         let run = native.run(args, &self.ctl);
         tokio::pin!(run);
         let deadline = tokio::time::sleep(timeout);
@@ -1204,7 +1304,7 @@ impl Run {
                         r.stopped_for.clone_from(&why);
                         r.stop.send_replace(true);
                     }
-                    return Ok(Err(why));
+                    return Ok(Err(why.into()));
                 }
                 true = crate::integrations::turns(&mut paused, paused_at.is_none()) => {
                     match paused_at.take() {
@@ -1279,6 +1379,7 @@ impl RobotPort for Composite {
             VALIDATE => self.validate(&request).await,
             STOP => self.stop(&request).await,
             PAUSE => self.pause(&request).await,
+            CHECKPOINT => self.answer(&request).await,
             PREVIEW => self.preview(&request, service_type, timeout).await,
             _ => {
                 self.inner

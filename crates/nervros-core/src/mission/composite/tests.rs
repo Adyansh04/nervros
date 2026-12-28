@@ -31,14 +31,14 @@ impl NativeSkill for Counting {
         &self,
         args: &BTreeMap<String, String>,
         ctl: &Control,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<BTreeMap<String, String>, crate::integrations::Failed> {
         let n = self.runs.fetch_add(1, Ordering::SeqCst);
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs_f64(self.secs)) => {}
-            () = ctl.until_stopped() => return Err("stopped".to_owned()),
+            () = ctl.until_stopped() => return Err("stopped".into()),
         }
         if n < self.fails {
-            return Err(format!("failed run {n}"));
+            return Err(format!("failed run {n}").into());
         }
         Ok(BTreeMap::from([(
             "said".to_owned(),
@@ -101,6 +101,51 @@ fn a_tree_nervros_wrote_reads_as_its_steps_and_their_wrappers() {
         steps[0].xml
     );
     assert_eq!(steps[1].args["how"], "{s1_said}");
+}
+
+/// A mission of one native step with a checkpoint after it, and a retry.
+const CHECKED: &str = r#"<root BTCPP_format="4" main_tree_to_execute="Mission">
+  <BehaviorTree ID="Mission">
+    <Sequence name="mission">
+      <RetryUntilSuccessful num_attempts="2"><Sequence name="checked_s1"><Timeout msec="5000"><SubTree ID="Walk" name="s1_Walk" how="slowly" said="{s1_said}"/></Timeout><Checkpoint name="check_s1" step="s1"/></Sequence></RetryUntilSuccessful>
+    </Sequence>
+  </BehaviorTree>
+</root>"#;
+
+#[tokio::test]
+async fn a_native_step_that_did_not_do_its_work_runs_again_and_then_fails() {
+    let walk = native("Walk", 0, 0.0);
+    let c = composite(vec![Arc::clone(&walk) as Arc<dyn NativeSkill>]);
+    assert!(parse(CHECKED).unwrap()[0].checked);
+    let goal = json!({"mission_id": "m1", "tree_xml": CHECKED, "tree_sha256": sha(CHECKED)});
+    let mut mission = c
+        .send_goal(EXECUTE, EXECUTE_TYPE, goal, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let answer = |verdict: u8| {
+        let request = json!({"mission_id": "m1", "step_id": "s1", "verdict": verdict,
+                             "reason": "it stands 2 m short"});
+        c.call(CHECKPOINT, "", request, Duration::from_secs(1))
+    };
+    let mut asked = 0;
+    while let Some(feedback) = mission.feedback.recv().await {
+        let event = &feedback["events"][0];
+        if event["name"] == "check_s1" && event["status"] == 1 {
+            asked += 1;
+            assert_eq!(feedback["outputs_json"], r#"{"s1_said":"slowly done"}"#);
+            assert_eq!(answer(1).await.unwrap()["ok"], true);
+        }
+    }
+    let ended = mission.result.await.unwrap().unwrap().result;
+    assert_eq!((asked, walk.runs.load(Ordering::SeqCst)), (2, 2));
+    assert_eq!(ended["outcome"], json!(OUTCOME_FAILURE));
+    assert_eq!(ended["failed_step_id"], "s1");
+    assert_eq!(ended["failure_reason"], "it stands 2 m short");
+    assert_eq!(
+        answer(0).await.unwrap()["ok"],
+        false,
+        "nobody waits any more"
+    );
 }
 
 #[test]

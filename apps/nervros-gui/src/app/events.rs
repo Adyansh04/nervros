@@ -442,6 +442,8 @@ fn row(ui: &mut egui::Ui, line: &Logged) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -452,6 +454,7 @@ mod tests {
             tool: "nav_check".into(),
             status: nervros_core::tools::Status::Failed,
             message: "no path".into(),
+            data: Arc::default(),
             ms: 12,
         })
         .unwrap();
@@ -500,6 +503,7 @@ mod tests {
                 tool: "nav_check".into(),
                 status: nervros_core::tools::Status::Succeeded,
                 message: String::new(),
+                data: Arc::default(),
                 ms: 412,
             },
             Event::ToolFinished {
@@ -508,6 +512,7 @@ mod tests {
                 tool: "geofence".into(),
                 status: nervros_core::tools::Status::Failed,
                 message: "there is no zone called `hallway`".into(),
+                data: Arc::default(),
                 ms: 0,
             },
             Event::Notice {

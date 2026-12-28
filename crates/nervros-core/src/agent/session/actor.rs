@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::Instrument as _;
 
-use super::approval::Answer;
+use super::approval::{Answer, typed};
 use super::calls::Caller;
 use super::config::PULSE_PERIOD;
 use super::event::{Command, Event};
@@ -88,6 +88,19 @@ pub(super) async fn actor(
                         // The operator speaking is a new say on what they want.
                         shared.denials.store(0, Ordering::SeqCst);
                         lock(&shared.denied).clear();
+                        // What waits on the operator takes what they type: the newest question,
+                        // else the newest request.
+                        if shared.config.asks.as_ref().is_some_and(|a| a.answer(None, &text)) {
+                            continue;
+                        }
+                        if let (Some((turn, _)), Some(id)) = (&running, shared.newest_request()) {
+                            let answer = typed(&text);
+                            if matches!(answer, Answer::Change(_)) {
+                                shared.emit(Event::Steer { turn: *turn, text });
+                            }
+                            shared.answer(id, answer);
+                            continue;
+                        }
                         if let Some((turn, _)) = &running {
                             if answering_report {
                                 if queued.is_none() {
@@ -191,6 +204,17 @@ pub(super) async fn actor(
                     Command::AllowForSession(id) => shared.answer(id, Answer::AllowForSession),
                     Command::Deny(id) => shared.answer(id, Answer::Deny),
                     Command::Edit { id, args } => shared.answer(id, Answer::Edit(args)),
+                    Command::Change { id, text } => {
+                        if let Some((turn, _)) = &running {
+                            shared.emit(Event::Steer { turn: *turn, text: text.clone() });
+                        }
+                        shared.answer(id, Answer::Change(text));
+                    }
+                    Command::Answer { id, text } => {
+                        if let Some(asks) = &shared.config.asks {
+                            asks.answer(Some(id), &text);
+                        }
+                    }
                     Command::Run { tool, args } => match registry.get(&tool).cloned() {
                         Some(tool) => {
                             let shared = Arc::clone(&shared);
@@ -261,6 +285,9 @@ fn halt(shared: &Arc<Shared>, robot: bool) {
     let pending: Vec<u64> = lock(&shared.approvals).keys().copied().collect();
     for id in pending {
         shared.answer(id, Answer::Deny);
+    }
+    if let Some(asks) = &shared.config.asks {
+        asks.drop_all();
     }
     let stop = shared.stop.as_ref().filter(|_| robot);
     if robot {

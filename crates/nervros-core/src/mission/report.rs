@@ -1,15 +1,16 @@
 //! What the model reads when a mission ends.
 
 use std::fmt::Write as _;
-use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 
 use super::check::Observed;
 use super::execution::Ended;
+use super::measured::failed_as;
 use super::plan::Compiled;
 use super::plan::PlannedStep;
 use super::{Missions, Outcome, SERVICE_TIMEOUT, check, hands};
+use crate::lock;
 use crate::profile::WorldConfig;
 
 /// What was found out about a mission once it ended, for its report.
@@ -25,6 +26,10 @@ pub(super) struct Evidence<'a> {
     pub(super) camera: &'a [String],
     /// Steps that failed while the mission went on.
     pub(super) passed_over: &'a [String],
+    /// Steps nobody could say did their work.
+    pub(super) unjudged: &'a [String],
+    /// What was measured over the failed step.
+    pub(super) measured: &'a [String],
     /// Objects the plan did not name that moved or went missing.
     pub(super) changes: &'a [String],
     /// When the mission began, seconds on the robot's clock.
@@ -93,6 +98,52 @@ pub(super) fn should_have_left<'c>(
 }
 
 impl Missions {
+    /// Adds to `report` what failed, why, and what happened to its object; how many missions of the
+    /// request have failed, this one among them.
+    fn say_failure(
+        &self,
+        report: &mut String,
+        compiled: &Compiled,
+        ended: &Ended,
+        evidence: &Evidence<'_>,
+    ) -> usize {
+        let (step, reason) = (ended.step.as_str(), ended.reason.as_str());
+        let failed = compiled.steps.iter().find(|s| s.id == step);
+        let n = {
+            let mut failures = lock(&self.run_failures);
+            failures.push(failed.map_or_else(String::new, |s| failed_as(s, ended)));
+            failures.len()
+        };
+        let what = failed.map_or_else(String::new, |s| format!(" {}", s.summary));
+        // With no step named, the failure is the mission's as a whole.
+        if step.is_empty() {
+            let _ = write!(report, " Failed: {reason}.");
+        } else {
+            let _ = write!(report, " Failed at {step}{what}: {reason}.");
+        }
+        // The table below says where its object is.
+        if evidence.measured.is_empty()
+            && let Some(line) = failed.and_then(|s| check::last_seen(s, evidence.seen))
+        {
+            let _ = write!(report, " The world model: {line}.");
+        }
+        if !evidence.story.is_empty() {
+            let _ = write!(
+                report,
+                " What happened to it: {}.",
+                evidence.story.join(". ")
+            );
+        }
+        if !evidence.moves.is_empty() {
+            let _ = write!(
+                report,
+                " Earlier missions with it: {}.",
+                evidence.moves.join("; ")
+            );
+        }
+        n
+    }
+
     /// What the model reads when a mission ends: how it went, the goal checks or why it failed,
     /// where its object was last seen and which earlier missions took it, what else changed, and
     /// what the hands hold now.
@@ -148,33 +199,8 @@ impl Missions {
                 );
             }
         } else {
-            let n = self.run_failures.fetch_add(1, Ordering::SeqCst) + 1;
-            let failed = compiled.steps.iter().find(|s| s.id == step);
-            let what = failed.map_or_else(String::new, |s| format!(" {}", s.summary));
-            // With no step named, the failure is the mission's as a whole.
-            if step.is_empty() {
-                let _ = write!(report, " Failed: {reason}.");
-            } else {
-                let _ = write!(report, " Failed at {step}{what}: {reason}.");
-            }
-            if let Some(line) = failed.and_then(|s| check::last_seen(s, evidence.seen)) {
-                let _ = write!(report, " The world model: {line}.");
-            }
-            if !evidence.story.is_empty() {
-                let _ = write!(
-                    report,
-                    " What happened to it: {}.",
-                    evidence.story.join(". ")
-                );
-            }
-            if !evidence.moves.is_empty() {
-                let _ = write!(
-                    report,
-                    " Earlier missions with it: {}.",
-                    evidence.moves.join("; ")
-                );
-            }
-            next = if n > self.config.max_replans {
+            let n = self.say_failure(&mut report, compiled, ended, evidence);
+            next = if n > self.config.max_replans as usize {
                 "This request has failed too often: do not retry. Tell the operator what went \
                  wrong and what would help."
             } else {
@@ -182,6 +208,13 @@ impl Missions {
                  changed plan can work, run it now: the operator approves it. If not, say what is \
                  needed."
             };
+        }
+        if !evidence.unjudged.is_empty() {
+            let _ = write!(
+                report,
+                " Nobody could check the work of {}: say so, never that it is done.",
+                evidence.unjudged.join("; ")
+            );
         }
         if !evidence.changes.is_empty() {
             let _ = write!(
@@ -192,6 +225,12 @@ impl Missions {
         }
         if let Some(hands) = hands_now(evidence.seen) {
             let _ = write!(report, " Now {hands}.");
+        }
+        if !evidence.measured.is_empty() {
+            let _ = write!(report, "\nMeasured over {step}:");
+            for line in evidence.measured {
+                let _ = write!(report, "\n- {line}");
+            }
         }
         // What the model should do next goes on its own line, after what happened.
         if !next.is_empty() {

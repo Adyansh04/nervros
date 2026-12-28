@@ -14,7 +14,7 @@ use super::Nav2Config;
 use super::shapes::{self, Shapes};
 use crate::builtins::triple;
 use crate::integrations::{
-    Again, Control, Goals, NativeSkill, Spot, run_goal, stamped, stand_at, turns,
+    Again, Control, Failed, Goals, NativeSkill, Spot, run_goal, stamped, stand_at, turns,
 };
 use crate::mission::catalog::GO_TO_PLACE;
 use crate::places::Places;
@@ -159,7 +159,7 @@ impl Motions {
         stamped(&self.profile.ros.map_frame, x, y, yaw)
     }
 
-    async fn walk(&self, pose: Value, ctl: &Control) -> Result<(), String> {
+    async fn walk(&self, pose: Value, ctl: &Control) -> Result<(), Failed> {
         self.clear_of_zones(&pose)?;
         let goal = json!({"pose": pose, "behavior_tree": ""});
         // Paused, the walk stops; resumed, it sets out for the same pose again.
@@ -171,7 +171,7 @@ impl Motions {
     /// Walks to `goal` by the way the robot's route graph gives: through points along it, with
     /// Nav2's planner between them, so that the walk goes round what the graph does not know of and
     /// keeps Nav2's recoveries, which tracking the route's own path does not.
-    async fn walk_graph(&self, goal: Value, ctl: &Control) -> Result<(), String> {
+    async fn walk_graph(&self, goal: Value, ctl: &Control) -> Result<(), Failed> {
         self.clear_of_zones(&goal)?;
         let asked = json!({"goal": goal, "use_poses": true, "use_start": false});
         let types = ("compute_route", "nav2_msgs/action/ComputeRoute");
@@ -182,7 +182,8 @@ impl Motions {
             return Err(format!(
                 "the route graph's way there would {zone}: go with {GO_TO_PLACE}, which plans \
                  around it"
-            ));
+            )
+            .into());
         }
         let mut poses: Vec<Value> = along_lane(path)
             .into_iter()
@@ -259,7 +260,7 @@ impl Motions {
         goal: Value,
         ctl: &Control,
         again: Option<Again<'_>>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Failed> {
         let action = self.config.name(name);
         let types = (action.as_str(), action_type);
         ended(run_goal(self.robot.as_ref(), &self.goals, types, goal, ctl, again).await?)
@@ -384,15 +385,25 @@ impl Drop for Shown<'_> {
 }
 
 /// A finished Nav2 goal: its result, or what went wrong in words.
-fn ended(r: GoalResult) -> Result<Value, String> {
+fn ended(r: GoalResult) -> Result<Value, Failed> {
     let msg = r.result["error_msg"].as_str().unwrap_or_default().trim();
     let code = r.result["error_code"].as_u64().unwrap_or(0);
-    match r.status {
-        GoalStatus::Succeeded if r.result["success"].as_bool() != Some(false) => Ok(r.result),
-        GoalStatus::Canceled => Err("Nav2 cancelled it".to_owned()),
-        _ if !msg.is_empty() => Err(format!("Nav2: {msg}")),
-        _ => Err(format!("Nav2: {}", error_words(code))),
-    }
+    let why = match r.status {
+        GoalStatus::Succeeded if r.result["success"].as_bool() != Some(false) => {
+            return Ok(r.result);
+        }
+        GoalStatus::Canceled => return Err("Nav2 cancelled it".into()),
+        _ if !msg.is_empty() => format!("Nav2: {msg}"),
+        _ => format!("Nav2: {}", error_words(code)),
+    };
+    Err(Failed {
+        why,
+        code: if code == 0 {
+            String::new()
+        } else {
+            format!("nav2:{code}")
+        },
+    })
 }
 
 /// Nav2's error codes in words: the navigators pass on their planner's and controller's.
@@ -421,6 +432,25 @@ fn error_words(code: u64) -> &'static str {
         906 => "it is docked but not charging",
         _ => "it failed",
     }
+}
+
+/// Whether the same walk again may help after `code`, and why.
+pub(crate) fn another_try(code: u64) -> Option<(bool, &'static str)> {
+    Some(match code {
+        204 | 206 => (
+            false,
+            "the goal itself is no place to stand: choose another",
+        ),
+        208 | 405 => (false, "the way is blocked: clear it, or go another way"),
+        203 | 205 => (
+            false,
+            "the robot stands where Nav2 cannot start: step clear, or localise",
+        ),
+        703 | 723 => (false, "something is in the way"),
+        104..=107 | 207 | 404 | 701 | 721 => (true, "it was slow or stuck, not shut out"),
+        102 | 202 | 401 | 702 | 722 => (true, "once the robot knows where it is again"),
+        _ => return None,
+    })
 }
 
 fn number(args: &BTreeMap<String, String>, name: &str) -> Result<f64, String> {
@@ -624,7 +654,7 @@ impl NativeSkill for Native {
         &self,
         args: &BTreeMap<String, String>,
         ctl: &Control,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<BTreeMap<String, String>, Failed> {
         let m = &self.shared;
         let arg = |name: &str| args.get(name).map_or("", |v| v.trim());
         let none = BTreeMap::new();
@@ -699,9 +729,8 @@ impl NativeSkill for Native {
             }
             Kind::Wait => {
                 let seconds = number(args, "seconds")?.clamp(0.0, 600.0);
-                wait(Duration::from_secs_f64(seconds), ctl)
-                    .await
-                    .map(|()| none)
+                wait(Duration::from_secs_f64(seconds), ctl).await?;
+                Ok(none)
             }
             // Paused, the docking stops; resumed, it starts again, as a walk does.
             Kind::Dock => {
@@ -876,23 +905,25 @@ mod tests {
             status: GoalStatus::Aborted,
             result,
         };
+        let failed = ended(aborted(json!({"error_code": 208, "error_msg": ""}))).unwrap_err();
+        assert_eq!(failed.why, "Nav2: no path reaches it");
+        assert_eq!(failed.code, "nav2:208");
         assert_eq!(
-            ended(aborted(json!({"error_code": 208, "error_msg": ""}))),
-            Err("Nav2: no path reaches it".to_owned())
+            crate::integrations::another_try(&failed.code).map(|(helps, _)| helps),
+            Some(false)
         );
+        let occupied = json!({"error_code": 208, "error_msg": "Goal occupied"});
         assert_eq!(
-            ended(aborted(
-                json!({"error_code": 208, "error_msg": "Goal occupied"})
-            )),
-            Err("Nav2: Goal occupied".to_owned())
+            ended(aborted(occupied)).unwrap_err().why,
+            "Nav2: Goal occupied"
         );
         let docked_not_charging = GoalResult {
             status: GoalStatus::Succeeded,
             result: json!({"success": false, "error_code": 906, "error_msg": ""}),
         };
         assert_eq!(
-            ended(docked_not_charging),
-            Err("Nav2: it is docked but not charging".to_owned())
+            ended(docked_not_charging).unwrap_err().why,
+            "Nav2: it is docked but not charging"
         );
     }
 
@@ -1018,7 +1049,7 @@ mod tests {
             .run(&args, &Control { stop, paused })
             .await
             .unwrap_err();
-        assert!(why.contains("wet floor"), "{why}");
+        assert!(why.why.contains("wet floor"), "{why:?}");
         assert_eq!(sent(&fake), ["/compute_route"]);
     }
 

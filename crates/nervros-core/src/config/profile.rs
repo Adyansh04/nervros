@@ -535,6 +535,9 @@ pub struct MissionConfig {
     pub stop: String,
     /// `PauseMission` service, for pausing and resuming a mission from the chat and the window.
     pub pause: Option<String>,
+    /// `Checkpoint` service: the executor's missions wait after each step for NervROS to say
+    /// whether it did its work. Without it the work is judged only when the mission ends.
+    pub checkpoint: Option<String>,
     /// `PreviewMission` service, for the picture of a plan beside its approval card.
     pub preview: Option<String>,
     /// `DefineSkill` and `ForgetSkill` services, for the skills the agent teaches the robot.
@@ -569,6 +572,54 @@ pub struct MissionConfig {
     /// `LendResources` service: the executor lends the arms it holds to the arm moves NervROS
     /// runs itself, and takes them back after.
     pub lend: Option<String>,
+    /// What the robot measures that says how a step went, read before and after each one and shown
+    /// when it fails.
+    #[serde(default, rename = "signal")]
+    pub signals: Vec<SignalConfig>,
+}
+
+/// One number the robot measures, such as how far a hand has closed.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalConfig {
+    /// What it is, for the model: "right hand closed by".
+    pub name: String,
+    /// The topic it is on.
+    pub topic: String,
+    /// The topic's type.
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    /// The number in the message: `force.z`, `data[2]`, or `position[left_finger]`, where the
+    /// message's `name` array says which it is, as in a `JointState`. Of several, their mean.
+    pub fields: Vec<String>,
+    /// What the mean is multiplied by: another unit, or -1 for a finger that closes backwards.
+    #[serde(default = "one")]
+    pub scale: f64,
+    /// Its unit.
+    #[serde(default)]
+    pub unit: String,
+    /// The hand it is about, or `base`; empty for every step.
+    #[serde(default)]
+    pub about: String,
+    /// What a value says, the first that fits.
+    #[serde(default)]
+    pub means: Vec<Meaning>,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+/// What a signal says between two bounds.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Meaning {
+    /// Fits from this value up.
+    pub from: Option<f64>,
+    /// Fits below this value.
+    pub below: Option<f64>,
+    /// In words: "closed on nothing".
+    pub says: String,
 }
 
 /// The executor's skills the plan checks know: names, units and signs are the robot's own, so
@@ -943,10 +994,11 @@ impl Profile {
             || b.tool_calls == 0
             || b.wall_time.is_zero()
             || self.policy.approval_ttl.is_zero()
+            || self.policy.question_ttl.is_zero()
         {
             return Err(ProfileError::Invalid(
-                "[policy] budgets (model_calls, tool_calls, wall_time) and approval_ttl must be \
-                 above 0"
+                "[policy] budgets (model_calls, tool_calls, wall_time), approval_ttl and \
+                 question_ttl must be above 0"
                     .to_owned(),
             ));
         }

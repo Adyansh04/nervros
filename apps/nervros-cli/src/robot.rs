@@ -136,6 +136,7 @@ pub(crate) async fn ros(profile_path: &Path, name: &str, args: &str) -> Result<(
     Ok(())
 }
 
+use nervros_core::mission::check::Work;
 use nervros_core::session::{Command as SessionCommand, Event};
 use tokio::io::AsyncBufReadExt as _;
 use tokio::sync::broadcast::error::RecvError;
@@ -213,10 +214,19 @@ fn print_mission(e: &Event) {
                 println!("  [{step} {node} {status}]");
             }
         }
+        Event::StepJudged { step, judged, .. } => {
+            let what = match judged.work {
+                Work::Done => "checked",
+                Work::NotDone => "did not do its work",
+                Work::Unknown => "could not be checked",
+            };
+            println!("  [{step} {what}: {}]", safe(&judged.detail));
+        }
         Event::MissionFinished {
             outcome,
             failed_step,
             reason,
+            measured,
             elapsed_s,
             fault,
             ..
@@ -228,6 +238,9 @@ fn print_mission(e: &Event) {
             };
             let fault = fault.map_or_else(String::new, |f| format!(", fault: {}", f.as_str()));
             println!("  [mission {outcome}{fault} after {elapsed_s:.0} s{why}]");
+            for line in measured {
+                println!("    {}", safe(line));
+            }
         }
         _ => {}
     }
@@ -324,6 +337,17 @@ fn print_event(e: &Event, logs: &Path) {
             None => println!("  approval #{id}: yes"),
             Some(why) => println!("  approval #{id}: no ({why:?})"),
         },
+        Event::Asked { question, .. } => {
+            println!("  ? {}", safe(&question.text));
+            for (n, choice) in question.choices.iter().enumerate() {
+                println!("    {}. {}", n + 1, safe(&choice.label));
+            }
+            println!("    type the answer, or its number");
+        }
+        Event::Answered { answer, .. } => match answer {
+            Some(answer) => println!("  answered: {}", safe(answer)),
+            None => println!("  nobody answered"),
+        },
         Event::Armed { armed } => println!("  [{}]", if *armed { "armed" } else { "disarmed" }),
         Event::Halted { reason } => println!("  [halted: {}]", safe(reason)),
         Event::Stopped { ok: true, detail } => println!("  [the robot stopped: {}]", safe(detail)),
@@ -337,6 +361,7 @@ fn print_event(e: &Event, logs: &Path) {
         | Event::MissionPreview { .. }
         | Event::MissionStarted { .. }
         | Event::MissionProgress { .. }
+        | Event::StepJudged { .. }
         | Event::MissionPaused { .. }
         | Event::MissionFinished { .. } => print_mission(e),
         Event::JobStarted { .. }
@@ -544,6 +569,12 @@ async fn say_all(
                 } else {
                     agent.session.send(SessionCommand::Approve(*id));
                 }
+            }
+            if let Event::Asked { id, question } = &e
+                && approve
+            {
+                let text = question.any_answer();
+                agent.session.send(SessionCommand::Answer { id: *id, text });
             }
             if exchange.over(&text, &e) {
                 break;

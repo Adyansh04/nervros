@@ -35,6 +35,30 @@ pub struct Verdict {
     pub detail: String,
 }
 
+/// Whether a step did its work, as judged once its skill reported success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Work {
+    /// What it should have left holds.
+    Done,
+    /// It plainly does not hold.
+    NotDone,
+    /// Nobody could tell: not done, and not to be repeated blindly either.
+    Unknown,
+}
+
+/// A step's work, judged.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Judged {
+    /// The verdict.
+    pub work: Work,
+    /// What was found, in words.
+    pub detail: String,
+    /// The verdict waits only for a camera to look: another try a moment later may tell.
+    #[serde(skip)]
+    pub unseen: bool,
+}
+
 /// What the checks read, gathered once after the mission.
 #[derive(Debug, Clone, Default)]
 pub struct Observed {
@@ -116,6 +140,107 @@ pub fn checkable(predicate: &str, hands: &Hands) -> bool {
 #[must_use]
 pub fn check(goal: &[String], seen: &Observed, since_s: f64) -> Vec<Verdict> {
     goal.iter().map(|p| verdict(p, seen, since_s)).collect()
+}
+
+/// Whether [`judge`] judges a step by `predicate`: not by an arm's pose, since one at rest hangs a
+/// little below the pose it was sent to.
+#[must_use]
+pub fn judged(predicate: &str) -> bool {
+    predicate_of(predicate).is_some_and(|(name, _)| name != "arm_at")
+}
+
+/// Judges a step by what it should have left: `expect`, with what earlier steps and it handed on
+/// in `outputs` filled in. It began at `since_s` on the robot's clock.
+///
+/// Stricter than [`check`] about a predicate that does not hold: it ends a running mission, so it
+/// counts only when it was read since the step began, and by more than a tolerance.
+#[must_use]
+pub fn judge(
+    expect: &[String],
+    outputs: &serde_json::Map<String, Value>,
+    seen: &Observed,
+    since_s: f64,
+) -> Judged {
+    let (mut wrong, mut unsure, mut held) = (Vec::new(), Vec::new(), Vec::new());
+    let mut unseen = false;
+    for predicate in expect {
+        let predicate = filled(predicate, outputs);
+        if !judged(&predicate) || !checkable(&predicate, &seen.hands) || predicate.contains('{') {
+            continue;
+        }
+        let verdict = verdict(&predicate, seen, since_s);
+        match (verdict.ok, doubt(&predicate, verdict.ok, seen, since_s)) {
+            (Some(true), None) => held.push(verdict.detail),
+            (Some(false), None) => wrong.push(verdict.detail),
+            (None, _) => unsure.push(verdict.detail),
+            (Some(_), Some(doubt)) => {
+                unseen |= doubt.unseen;
+                unsure.push(doubt.why);
+            }
+        }
+    }
+    let (work, said) = if !wrong.is_empty() {
+        (Work::NotDone, wrong)
+    } else if !unsure.is_empty() || held.is_empty() {
+        (Work::Unknown, unsure)
+    } else {
+        (Work::Done, held)
+    };
+    Judged {
+        work,
+        detail: said.join("; "),
+        unseen: unseen && work == Work::Unknown,
+    }
+}
+
+/// `predicate` with each `{key}` of `outputs` as its value.
+fn filled(predicate: &str, outputs: &serde_json::Map<String, Value>) -> String {
+    outputs
+        .iter()
+        .filter_map(|(key, value)| Some((key, value.as_str()?)))
+        .fold(predicate.to_owned(), |p, (key, value)| {
+            p.replace(&format!("{{{key}}}"), value)
+        })
+}
+
+/// Why a verdict of [`check`] says less than it seems right after a step.
+struct Doubt {
+    why: String,
+    /// A camera has only to look.
+    unseen: bool,
+}
+
+fn doubt(predicate: &str, ok: Option<bool>, seen: &Observed, since_s: f64) -> Option<Doubt> {
+    match predicate_of(predicate)? {
+        ("at", args) if ok == Some(false) => {
+            let (off, tolerance, what) = how_far(args.first()?, seen)?;
+            (off <= 2.0 * tolerance).then(|| Doubt {
+                why: format!("{off:.2} m from {what}: near it, not at it"),
+                unseen: false,
+            })
+        }
+        ("inside" | "on", args) => {
+            let object = object(&seen.objects, args.first()?)?;
+            let id = text(object, "id");
+            // Taken to be there on the word of the hand that let go of it.
+            let guessed = object["expected"].as_array().is_some_and(|places| {
+                places
+                    .iter()
+                    .any(|p| matches!(p["why"].as_str(), Some("put_down" | "rode_along")))
+            });
+            if guessed {
+                return Some(Doubt {
+                    why: format!("{id} was put down there, and no camera has seen it there yet"),
+                    unseen: true,
+                });
+            }
+            (ok == Some(false) && seen_at(object) < since_s).then(|| Doubt {
+                why: format!("no camera has seen {id} since"),
+                unseen: true,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn verdict(predicate: &str, seen: &Observed, since_s: f64) -> Verdict {
@@ -349,29 +474,34 @@ pub fn likeliest(seen: &Observed, id: &str) -> Option<(String, String)> {
     Some((id.to_owned(), said))
 }
 
+/// How far the robot is from a place or an object, m, how near counts as there, and what it is
+/// that far from.
+fn how_far(target: &str, seen: &Observed) -> Option<(f64, f64, String)> {
+    let (x, y) = seen.pose?;
+    if let Some(p) = place(seen, target) {
+        let d = (p.pose.x - x).hypot(p.pose.y - y);
+        return Some((d, AT_PLACE_M, p.name.clone()));
+    }
+    let o = object(&seen.objects, target).filter(|_| room(seen, target).is_none())?;
+    let (ox, oy) = xy(&o["pose"]["position"]);
+    // From its edge: a walk up to a sofa stops beside it, two metres from its middle.
+    let (sx, sy) = xy(&o["size"]);
+    let d = ((ox - x).hypot(oy - y) - sx.max(sy) / 2.0).max(0.0);
+    Some((d, AT_OBJECT_M, format!("{target}'s edge")))
+}
+
 fn at(target: &str, seen: &Observed, out: impl Fn(Option<bool>, String) -> Verdict) -> Verdict {
     let Some((x, y)) = seen.pose else {
         return out(None, "the robot's pose is not available".to_owned());
     };
-    if let Some(p) = place(seen, target) {
-        let d = (p.pose.x - x).hypot(p.pose.y - y);
-        return out(Some(d <= AT_PLACE_M), format!("{d:.2} m from {}", p.name));
+    if let Some((off, near, what)) = how_far(target, seen) {
+        return out(Some(off <= near), format!("{off:.2} m from {what}"));
     }
     if let Some(room) = room(seen, target) {
         let ok = holds(&room["outline"], x, y);
         return out(
             Some(ok),
             format!("the robot is {}in {target}", if ok { "" } else { "not " }),
-        );
-    }
-    if let Some(o) = object(&seen.objects, target) {
-        let (ox, oy) = xy(&o["pose"]["position"]);
-        // From its edge: a walk up to a sofa stops beside it, two metres from its middle.
-        let (sx, sy) = xy(&o["size"]);
-        let d = ((ox - x).hypot(oy - y) - sx.max(sy) / 2.0).max(0.0);
-        return out(
-            Some(d <= AT_OBJECT_M),
-            format!("{d:.2} m from {target}'s edge"),
         );
     }
     out(
@@ -532,6 +662,15 @@ pub fn room_said(seen: &Observed, room_id: &str) -> String {
             (kind, _) => format!("the {} ({room_id})", kind.replace('_', " ")),
         },
     )
+}
+
+/// Whether `name` is a room's id, or what it is called.
+pub(super) fn room_named(seen: &Observed, name: &str) -> bool {
+    let mut rooms = seen.rooms["rooms"].as_array().into_iter().flatten();
+    rooms.any(|r| {
+        text(r, "id") == name
+            || crate::places::room_label(r).is_some_and(|l| crate::places::same_words(l, name))
+    })
 }
 
 /// The id of the room the robot stands in, by the rooms' outlines; none off them or unknown.
@@ -906,6 +1045,60 @@ mod tests {
             renamed("inside(mug_4, O31)", &[("mug_4", "O818".to_owned())]),
             "inside(O818, O31)"
         );
+    }
+
+    #[test]
+    fn a_step_fails_only_on_what_is_plain_and_fresh() {
+        let seen = |objects: Value, pose: (f64, f64)| Observed {
+            pose: Some(pose),
+            objects: json!({"objects": objects}),
+            state: json!({"holding_right": "O17", "holding_left": ""}),
+            places: vec![
+                serde_json::from_value(json!({"name": "dock", "pose": {"x": 0.0, "y": 0.0}}))
+                    .unwrap(),
+            ],
+            ..Observed::default()
+        };
+        let work = |expect: &str, seen: &Observed| {
+            let outputs = json!({"s1_object_id": "O17"}).as_object().cloned().unwrap();
+            judge(&[expect.to_owned()], &outputs, seen, 100.0)
+        };
+        let at = |id: &str, x: f64, seen_s: u32| {
+            json!({"id": id, "label": id, "state": 0, "size": {"x": 0.2, "y": 0.2, "z": 0.1},
+                   "pose": {"position": {"x": x, "y": 0.0, "z": 0.0}},
+                   "last_seen": {"sec": seen_s, "nanosec": 0}})
+        };
+        let nothing = seen(json!([]), (0.0, 0.0));
+        assert_eq!(work("at(dock)", &nothing).work, Work::Done);
+        // Past the tolerance but near: the walk ended short, and nothing says it failed.
+        let short = seen(json!([]), (0.8, 0.0));
+        assert_eq!(work("at(dock)", &short).work, Work::Unknown);
+        let far = seen(json!([]), (3.0, 0.0));
+        assert_eq!(work("at(dock)", &far).work, Work::NotDone);
+        // What a step before it handed on is filled in.
+        let taken = work("holding(right, {s1_object_id})", &nothing);
+        assert_eq!(taken.work, Work::Done, "{taken:?}");
+        let empty = work("holding(left, {s1_object_id})", &nothing);
+        assert_eq!(empty.work, Work::NotDone, "{empty:?}");
+        let open = work("holding(left, {s9_object_id})", &nothing);
+        assert_eq!(open.work, Work::Unknown, "{open:?}");
+        // Off the table in a picture taken since, it is off; in an older one nobody knows.
+        let off = |seen_s| {
+            let objects = json!([at("O17", 2.0, seen_s), at("O31", 0.0, 50)]);
+            work("on(O17, O31)", &seen(objects, (0.0, 0.0)))
+        };
+        assert_eq!(off(130).work, Work::NotDone);
+        assert_eq!((off(50).work, off(50).unseen), (Work::Unknown, true));
+        // On it by the word of the hand that let go: a camera has to see it first.
+        let mut put = at("O17", 0.0, 50);
+        put["expected"] = json!([{"why": "put_down", "share": 0.9}]);
+        let told = work(
+            "on(O17, O31)",
+            &seen(json!([put, at("O31", 0.0, 50)]), (0.0, 0.0)),
+        );
+        assert_eq!((told.work, told.unseen), (Work::Unknown, true), "{told:?}");
+        let there = seen(json!([at("O17", 0.0, 130), at("O31", 0.0, 50)]), (0.0, 0.0));
+        assert_eq!(work("on(O17, O31)", &there).work, Work::Done);
     }
 
     #[test]

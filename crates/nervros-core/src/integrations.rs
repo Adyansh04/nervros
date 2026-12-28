@@ -96,7 +96,43 @@ pub trait NativeSkill: Send + Sync {
         &self,
         args: &std::collections::BTreeMap<String, String>,
         ctl: &Control,
-    ) -> Result<std::collections::BTreeMap<String, String>, String>;
+    ) -> Result<std::collections::BTreeMap<String, String>, Failed>;
+}
+
+/// Why a native step failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Failed {
+    /// In words.
+    pub why: String,
+    /// The stack's error code, as `ExecuteMission`'s `failure_code` has it: `nav2:208`,
+    /// `moveit:-31`; empty for none.
+    pub code: String,
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            code: String::new(),
+        }
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
+    }
+}
+
+/// Whether the same motion again may help after it failed with `code`, a `failure_code`, and why;
+/// none for a code that does not say.
+pub(crate) fn another_try(code: &str) -> Option<(bool, &'static str)> {
+    let (stack, number) = code.split_once(':')?;
+    match stack {
+        "nav2" => nav2::another_try(number.parse().ok()?),
+        "moveit" => moveit::another_try(number.parse().ok()?),
+        _ => None,
+    }
 }
 
 /// What a running native step listens to.

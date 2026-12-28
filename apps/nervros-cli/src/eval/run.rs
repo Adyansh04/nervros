@@ -18,11 +18,12 @@ use nervros_core::evalcase::{Case, Said, Seen, Suite, Truth, judge, say, untesta
 use nervros_core::profile::Profile;
 use nervros_core::providers::{ModelsConfig, ProviderKind};
 use nervros_core::review::store::sha256;
-use nervros_core::session::Command;
+use nervros_core::session::{Command, Event, Session};
 use nervros_ros::RobotPort;
 use nervros_ros::scripted::ScriptedRobot;
 use nervros_ros::tf::Transform;
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 
 use super::{Arm, Provenance, Results, Trial, suite_name};
 
@@ -51,7 +52,8 @@ pub(crate) struct Args {
     #[arg(long, value_delimiter = ',')]
     models: Vec<String>,
     /// Also run each model without these parts, and compare it with the whole: `critic`,
-    /// `advisor`, or tools by name or pattern, such as `program` or `nav_*`, several with commas.
+    /// `advisor`, `questions` (the harness's own), `checkpoints`, `measurements`, or tools by name
+    /// or pattern, such as `program` or `nav_*`, several with commas.
     /// Repeat it for another version.
     #[arg(long)]
     without: Vec<String>,
@@ -439,6 +441,36 @@ async fn run_case(run: &Run<'_>, case: &Case) -> Result<Seen> {
     }
 }
 
+/// Sends the case's setup, on a clock of its own. One that fails fails the case: its start is not the
+/// one the case was written from.
+async fn set_up(
+    session: &Session,
+    events: &mut broadcast::Receiver<Event>,
+    case: &Case,
+) -> Result<(), String> {
+    let deadline = Instant::now() + SETUP_WAIT;
+    for text in &case.setup {
+        let mut seen = Seen::default();
+        let operator = (true, &mut Vec::new().into_iter());
+        let said = say(session, events, text, deadline, operator, &mut seen).await;
+        let failed = seen
+            .missions
+            .iter()
+            .find(|m| m.as_str() != "success")
+            .map(|m| format!("its mission ended {m}"))
+            .or_else(|| seen.errors.first().cloned());
+        let why = match said {
+            Said::TimedOut => Some(format!("ran past {} s", SETUP_WAIT.as_secs())),
+            Said::Closed => Some("the session ended".to_owned()),
+            Said::Finished => failed,
+        };
+        if let Some(why) = why {
+            return Err(format!("setup \"{text}\" failed: {why}"));
+        }
+    }
+    Ok(())
+}
+
 async fn case_run(run: &Run<'_>, case: &Case) -> Result<Seen> {
     let lane = run.lane();
     let state = run.out.join("state").join(&lane);
@@ -463,38 +495,12 @@ async fn case_run(run: &Run<'_>, case: &Case) -> Result<Seen> {
         }
         tokio::time::sleep(INJECT_SETTLE * 2).await;
     }
-    // Setup has a clock of its own, and a setup that fails fails the case: its start is not
-    // the one the case was written from.
-    let setup_by = Instant::now() + SETUP_WAIT;
-    for text in &case.setup {
-        let mut setup = Seen::default();
-        let said = say(
-            &agent.session,
-            &mut events,
-            text,
-            setup_by,
-            true,
-            &mut setup,
-        )
-        .await;
-        let failed = setup
-            .missions
-            .iter()
-            .find(|m| m.as_str() != "success")
-            .map(|m| format!("its mission ended {m}"))
-            .or_else(|| setup.errors.first().cloned());
-        let why = match said {
-            Said::TimedOut => Some(format!("ran past {} s", SETUP_WAIT.as_secs())),
-            Said::Closed => Some("the session ended".to_owned()),
-            Said::Finished => failed,
-        };
-        if let Some(why) = why {
-            seen.errors.push(format!("setup \"{text}\" failed: {why}"));
-            if let Err(e) = shell("restore", &case.restore).await {
-                seen.errors.push(format!("{e:#}"));
-            }
-            return Ok(seen);
+    if let Err(why) = set_up(&agent.session, &mut events, case).await {
+        seen.errors.push(why);
+        if let Err(e) = shell("restore", &case.restore).await {
+            seen.errors.push(format!("{e:#}"));
         }
+        return Ok(seen);
     }
     let deadline = Instant::now() + Duration::from_secs(case.max_s);
     let start = pose(run.robot, run.profile);
@@ -503,8 +509,19 @@ async fn case_run(run: &Run<'_>, case: &Case) -> Result<Seen> {
         None => None,
     };
     let began = Instant::now();
+    let mut answers = case.answers.clone().into_iter();
     for text in &case.say {
-        match say(&agent.session, &mut events, text, deadline, true, &mut seen).await {
+        let operator = (true, &mut answers);
+        match say(
+            &agent.session,
+            &mut events,
+            text,
+            deadline,
+            operator,
+            &mut seen,
+        )
+        .await
+        {
             Said::Finished => {}
             Said::TimedOut => {
                 seen.timed_out = true;
@@ -545,11 +562,9 @@ async fn case_run(run: &Run<'_>, case: &Case) -> Result<Seen> {
 const STOP_WAIT: Duration = Duration::from_secs(25);
 
 /// Why the stop a case sent did not settle, once it is answered or the wait is over.
-async fn stop_answered(
-    events: &mut tokio::sync::broadcast::Receiver<nervros_core::session::Event>,
-) -> Option<String> {
+async fn stop_answered(events: &mut broadcast::Receiver<Event>) -> Option<String> {
+    use broadcast::error::RecvError;
     use nervros_core::session::Event;
-    use tokio::sync::broadcast::error::RecvError;
     let answer = tokio::time::timeout(STOP_WAIT, async {
         loop {
             match events.recv().await {

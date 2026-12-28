@@ -6,6 +6,7 @@ use std::time::Duration;
 use egui_kittest::kittest::Queryable as _;
 use egui_kittest::{Harness, SnapshotOptions};
 use nervros_core::mission::Outcome;
+use nervros_core::mission::check::{Judged, Work};
 use nervros_core::mission::plan::{PlannedStep, StepArg};
 use nervros_core::mission::preview::PreviewStep;
 use nervros_core::mission::sanity::Concern;
@@ -36,6 +37,7 @@ pub(crate) fn sample() -> Chat {
         tool: "look".to_owned(),
         status: Status::Succeeded,
         message: "2 marks: 1 shelf, 2 cardboard box".to_owned(),
+        data: Arc::default(),
         ms: 427,
     });
     chat.apply(&Event::Reply {
@@ -600,6 +602,7 @@ fn a_plan_its_call_refused_says_it_did_not_run() {
         tool: "schedule".to_owned(),
         status: Status::Failed,
         message: "the operator asked for 3 times in all".to_owned(),
+        data: Arc::default(),
         ms: 5,
     });
     assert_eq!(
@@ -782,11 +785,30 @@ fn snapshot_mission() {
             elapsed_s: 0.0,
         });
     }
+    chat.apply(&Event::StepJudged {
+        id: "m1".to_owned(),
+        step: "s1".to_owned(),
+        judged: Judged {
+            work: Work::Done,
+            detail: "0.12 m from O17's edge".to_owned(),
+            unseen: false,
+        },
+    });
     chat.apply(&Event::MissionFinished {
         id: "m1".to_owned(),
         outcome: Outcome::Failure,
         failed_step: "s2".to_owned(),
         reason: "the grasp slipped".to_owned(),
+        measured: [
+            "right hand closed by: 0.02 rad before, 1.18 at its farthest (closed on nothing), 0.03 \
+             after (open)",
+            "right hand: held nothing before, holds nothing now",
+            "red mug O17: at (1.24, 0.80, 0.75) before, there still (last seen 2 s ago in the \
+             kitchen, on table O4)",
+            "the same step again: may help once, O17 is still where it was",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
         elapsed_s: 94.0,
         outputs: serde_json::Map::new(),
         by_job: false,
@@ -797,6 +819,54 @@ fn snapshot_mission() {
         text: "Mission m1 ended: failure after 94 s. Failed at s2: the grasp slipped.".to_owned(),
     });
     render(chat, "chat_mission");
+}
+
+#[test]
+fn snapshot_questions_with_pictures_amounts_and_an_answer() {
+    use nervros_core::asks::{Choice, Question, Why};
+    let mut mug = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(120, 90, image::Rgb([176, 58, 46]))
+        .write_to(&mut mug, image::ImageFormat::Jpeg)
+        .unwrap();
+    let choice = |label: &str, object: &str| Choice {
+        label: label.to_owned(),
+        object: object.to_owned(),
+        picture: (!object.is_empty()).then(|| Arc::new(mug.get_ref().clone())),
+    };
+    let ask = |id, text: &str, choices: Vec<Choice>, why| Event::Asked {
+        id,
+        question: Question {
+            text: text.to_owned(),
+            choices,
+            why,
+        },
+    };
+    let mut chat = Chat::default();
+    let far = ["0.5 m", "1 m", "2 m"]
+        .map(|label| choice(label, ""))
+        .to_vec();
+    chat.apply(&ask(
+        1,
+        "How far? (WalkStraight forward)",
+        far.clone(),
+        Why::NotSaid,
+    ));
+    chat.apply(&Event::Answered {
+        id: 1,
+        answer: Some("1 m".to_owned()),
+    });
+    let mugs = vec![
+        choice("red mug on the dining table in the kitchen (R1)", "O17"),
+        choice("red mug on the desk in the office (R2)", "O31"),
+    ];
+    chat.apply(&ask(2, "Which red mug do you mean?", mugs, Why::SeveralFit));
+    chat.apply(&ask(
+        3,
+        "How far? (WalkStraight backward)",
+        far,
+        Why::NotSaid,
+    ));
+    render(chat, "chat_questions");
 }
 
 #[test]

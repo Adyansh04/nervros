@@ -9,6 +9,7 @@ use rerun::external::egui;
 use rerun::external::egui::{Align, CornerRadius, Frame, Layout, Margin, RichText};
 use rerun::external::re_ui::{ReButton, UiExt as _, icons};
 
+use super::ask::words_field;
 use super::view::{code, pretty, spinner};
 use super::{Action, Approval, PlanCard};
 use crate::plan_edit::EditStep;
@@ -94,6 +95,12 @@ pub(super) fn approval_card(
                 });
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
             });
+            if editing.is_none() && !a.checking {
+                let id = egui::Id::new(("change", a.id));
+                if let Some(text) = words_field(ui, id, "Or say what to change") {
+                    actions.push(Action::Send(Command::Change { id: a.id, text }));
+                }
+            }
         }),
     }
     if let Some(key) = key {
@@ -113,6 +120,7 @@ fn answered(ui: &mut egui::Ui, a: &Approval, plan: Option<&PlanCard>, approved: 
         (true, _) => (&icons::SUCCESS, theme::SUCCESS, "Approved"),
         (false, Some(NotApproved::Unanswered)) => (&icons::CLOSE_SMALL, theme::FAINT, "No answer"),
         (false, Some(NotApproved::Disarmed)) => (&icons::CLOSE_SMALL, theme::FAINT, "Disarmed"),
+        (false, Some(NotApproved::Changed)) => (&icons::EDIT, theme::INFO, "To be changed"),
         (false, _) => (&icons::CLOSE_SMALL, theme::FAINT, "Denied"),
     };
     let what = plan.map_or_else(|| a.tool.clone(), |p| format!("run \"{}\"", p.intent));

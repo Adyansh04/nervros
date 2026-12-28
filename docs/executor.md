@@ -21,8 +21,9 @@ it, and turns it away when:
 - its `<TreeNodesModel>`, if it has one, is anything but exact copies of the library's SubTree
   entries, since a model entry can give a macro's port a default;
 - it uses a node outside the allowlist: the control set (`Sequence`, `Fallback`,
-  `RetryUntilSuccessful`, `Timeout`, `ForceSuccess`) and `SubTree` references to catalog macros.
-  The leaves inside the macros are the executor's own and never appear in a mission;
+  `RetryUntilSuccessful`, `Timeout`, `ForceSuccess`), [`Checkpoint`](#checkpoints) and `SubTree`
+  references to catalog macros. The leaves inside the macros are the executor's own and never
+  appear in a mission;
 - a node carries an attribute starting with `_` (pre- and post-conditions, `_autoremap`), or an
   argument is missing, unknown, longer than 200 characters, not one of its `enum` values, or holds
   a `{blackboard}` reference that is not an earlier step's output of a fitting kind (below);
@@ -43,6 +44,7 @@ it, and turns it away when:
 | `state` | `RobotState` topic | Transient local, on change and at 1 Hz: the running mission and step, whether it is paused, the resources held, what each hand holds, whether a stop is in force, whether the base is driven by hand, and whether the robot can move (its tilt, and why not when it cannot). |
 | `preview` | `PreviewMission` service | Optional. Where each step of a tree would end the robot and the path Nav2's planner finds there, chained from the robot's pose now, with a note when there is none; only the planner runs. The app draws it beside the plan's approval card. |
 | `pause` | `PauseMission` service | Optional. Pauses the running mission, or resumes it; see below. |
+| `checkpoint` | `Checkpoint` service | Optional. The agent's word on whether a step did its work, which the mission waits for after the step; see below. |
 | `heartbeat` | `Heartbeat` topic | Optional. The agent's heartbeats while a mission runs; see the deadman below. |
 | `teleop` | `Teleop` service | Optional. Hands the base to the operator: while on, the executor refuses missions and forwards each `geometry_msgs/Twist` on its `~/teleop_cmd` within its speed limits, stops the base when they pause, and `StopAll` ends it. |
 | `lend` | `LendResources` service | Optional. Lends the arms the executor holds to an arm move NervROS runs itself, and takes them back; see below. |
@@ -71,12 +73,43 @@ A tree that fails its checks ends as `REJECTED` too, with the diagnostics in `di
 | `ERROR` | The executor could not run it, for instance because the arms could not be taken. |
 
 - `failed_step_id` is the step the failed node belongs to, such as `s2`.
+- `failure_code` is the error of the stack below the skill, `nav2:208` (the `error_code` of Nav2's
+  action) or `moveit:-31` (a `MoveItErrorCodes` value). NervROS reads from it whether the same step
+  can help a second time. It is empty when there is none.
 - The goal's own status is `CANCELED` only when the client cancelled it. Any other outcome but
   success arrives as aborted.
 - The watchdog is the goal's `max_duration_s`, or the tree's worst case times 1.2, and never more
   than the executor's cap. Time paused does not count.
 - Feedback carries the running nodes and the transitions since the last message, for the
-  mission's steps and the skills' leaves, and whether the mission is paused.
+  mission's steps and the skills' leaves, whether the mission is paused, and in `outputs_json`
+  what the steps have handed on so far.
+
+## Checkpoints
+
+A skill's success says that its goal was reached, not that the world agrees: a hand can close
+beside a cup and lift. With `[mission] checkpoint` in the profile, the planner puts a checkpoint
+after each step that should leave something behind:
+
+```xml
+<Sequence name="checked_s2">
+  <Timeout msec="420000"><SubTree ID="PickObject" name="s2_PickObject" .../></Timeout>
+  <Checkpoint name="check_s2" step="s2"/>
+</Sequence>
+```
+
+- `Checkpoint` is a leaf of the executor's own. It runs until NervROS answers through the
+  `checkpoint` service, and the feedback event that says so must go out at once, since NervROS
+  starts to judge when it arrives.
+- NervROS compares what the skill's catalog entry declares as its effects with `RobotState` and the
+  world model. `VERDICT_HOLDS` lets the mission go on. `VERDICT_FAILS` fails the leaf, so the step's
+  retry runs, or the mission ends there with `failed_step_id` the step and `failure_reason` the
+  verdict's. `VERDICT_UNKNOWN` goes on too: nobody could tell, and the report says so.
+- A checkpoint nobody answers within the executor's own limit (10 s in the reference executor)
+  succeeds as unknown, so a lost agent does not hold the robot; the deadman stops it if the agent is
+  gone.
+- The executor refuses a checkpoint whose `step` is not a step before it, and an answer for one that
+  does not wait.
+- A catalog entry with `"checkpoint": false` gets none: a skill whose own success is proof enough.
 
 ## Pause and resume
 
@@ -205,6 +238,8 @@ whether the balance controller is active, with some hysteresis, and says why in 
   - `format` (`id`, `phrase`, `station`, `number`, the last with `min` and `max`) is how the
     executor checks the value. A `world_id` with `phrase` also takes plain words the world model
     searches for.
+  - `default` is the value an argument usually has, such as 90 for a turn's degrees. NervROS lets a
+    plan use it without asking the operator, who is asked about any other amount nobody gave.
   - `narrowed: true` marks an argument that had no list and that the robot narrowed to what it can
     do where it is, such as the only names a simulated detector knows. What an earlier step found
     on the robot may stand in for one, though not a world model's id.
@@ -298,7 +333,7 @@ to fix the tree by. The codes: `TOO_LARGE`, `HASH_MISMATCH`, `INCLUDE_FORBIDDEN`
 
 ## Goal checks
 
-After a mission succeeds, the agent checks the plan's `goal` against the robot and the world
+After a mission succeeds, checkpoints or not, the agent checks the plan's `goal` against the robot and the world
 model, and tells the model which predicates hold:
 
 - `at(place)`;

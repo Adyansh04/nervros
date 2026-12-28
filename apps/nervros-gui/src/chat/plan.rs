@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use nervros_core::duration_words;
 use nervros_core::mission::Outcome;
+use nervros_core::mission::check::Work;
 use nervros_core::mission::plan::PlannedStep;
 use nervros_core::session::Command;
 use nervros_core::tools::unfenced;
@@ -14,6 +15,9 @@ use rerun::external::re_ui::{ReButton, UiExt as _, icons};
 
 use super::{Action, PlanCard};
 use crate::theme;
+
+/// The width of what was measured, beside its value.
+const MEASURED_WHAT: f32 = 150.0;
 
 /// The plan's steps with each one's state, how it has gone before, and what the preview warns of:
 /// the mark and the step's id in narrow columns, the step itself wrapping in the rest. A grid's
@@ -57,8 +61,28 @@ fn steps_table(ui: &mut egui::Ui, p: &PlanCard) {
                     summary.on_hover_text(note);
                 }
                 // What is approved with the step: a retried pick or an ignored failure shows here.
-                let wrappers = super::tree::wrappers(s).join(" · ");
-                ui.label(RichText::new(wrappers).small().color(theme::FAINT));
+                let mut wrappers = super::tree::wrappers(s);
+                let judged = p.judged.get(&s.id).filter(|_| status == "success");
+                if judged.is_some_and(|j| j.work == Work::Done) {
+                    wrappers.push("checked".to_owned());
+                }
+                let quiet = ui.label(
+                    RichText::new(wrappers.join(" · "))
+                        .small()
+                        .color(theme::FAINT),
+                );
+                match judged {
+                    Some(j) if j.work == Work::Done => {
+                        quiet
+                            .on_hover_text(format!("Checked as it ended: {}", unfenced(&j.detail)));
+                    }
+                    Some(j) if j.work == Work::Unknown => {
+                        let text = format!("Could not be checked: {}", unfenced(&j.detail));
+                        let text = RichText::new(text).size(12.5).color(theme::DIM);
+                        ui.add(egui::Label::new(text).wrap());
+                    }
+                    _ => {}
+                }
                 track_label(ui, s);
                 if !s.native.is_empty() {
                     let text = format!("NervROS runs it through {}", s.native);
@@ -220,7 +244,34 @@ pub fn plan_card(ui: &mut egui::Ui, p: &PlanCard, can_pause: bool, actions: &mut
                 });
             }
         });
+        measured_table(ui, &p.measured);
     });
+}
+
+/// What was measured over the step that failed: each `what: value` line in two columns, the value
+/// wrapping in the rest.
+fn measured_table(ui: &mut egui::Ui, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.label(RichText::new("Measured").small().color(theme::FAINT));
+    for line in lines {
+        let line = unfenced(line);
+        let (what, value) = line.split_once(": ").unwrap_or(("", &line));
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(MEASURED_WHAT, 0.0),
+                Layout::left_to_right(Align::Min).with_main_wrap(true),
+                |ui| {
+                    ui.set_width(MEASURED_WHAT);
+                    let what = RichText::new(capitalise(what)).size(12.5).color(theme::DIM);
+                    ui.add(egui::Label::new(what).wrap());
+                },
+            );
+            ui.add(egui::Label::new(RichText::new(value).size(12.5)).wrap());
+        });
+    }
 }
 
 /// `word` with its first letter in capitals, unless it begins with a name such as a model's id,

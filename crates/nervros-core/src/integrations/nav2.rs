@@ -12,6 +12,8 @@ mod motion;
 mod shapes;
 mod status;
 
+pub(crate) use motion::another_try;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;

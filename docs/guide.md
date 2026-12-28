@@ -229,6 +229,42 @@ where SAM 3.1 outlines the toy and GraspGen proposes the grasp, the walk to the 
 check saw it on the table, 7 min in all. Naming colour and kind ("orange toy robot") keeps the
 detector off the other toys on the nightstands.
 
+### When it asks you
+
+Some things only you know. NervROS asks before it plans around a guess:
+
+> **You:** Walk forward.
+>
+> **How far?** 0.5 m · 1 m · 2 m
+>
+> **You:** 1 m
+
+- It asks when several things on the map fit your words, with a picture and the place of each; when a
+  plan needs an amount nobody gave; and when a request has failed as often as it may. The agent can
+  ask too.
+- Press an answer, or type one. In the terminal a number picks the choice. "The one in the kitchen"
+  picks the only choice that says kitchen, and other words go to the agent.
+- Say "a little", "until you see it", or "any mug", and it does not ask.
+- Without an answer nothing runs.
+
+A card that waits for your approval takes words as well. Type "yes, but with the left hand" and
+nothing runs: the agent changes the plan and shows you the new one. A plain "yes" or "no" approves
+or denies the newest card.
+
+### Checked as it goes
+
+After each step the robot waits for a moment while NervROS looks whether the step did its work: is the
+robot where it was to go, does the hand hold the mug, is the mug on the tray. The card says "checked"
+beside the step. If the work was not done, the mission ends there instead of carrying an empty hand
+to the next room:
+
+```text
+Failed at s2 PickObject(object_id=mug_4, arm=right): it reported success, but the right hand holds
+nothing.
+```
+
+What nobody could check reads "could not be checked" on the card and in the agent's answer.
+
 ### Stopping
 
 https://github.com/user-attachments/assets/a5b97882-0def-494f-917c-8106eb45d82c
@@ -672,6 +708,20 @@ so it asks every time; a parameter change can be allowed for the rest of the ses
 
 ## When something goes wrong
 
+A step that fails comes with what the robot measured over it, on the card and in the agent's report:
+
+```text
+Measured over s2:
+- right hand closed by: 0.00 rad before, 0.81 at its farthest (closed on nothing), 0.00 after
+- right fingers' force: 0.01 Nm before, 0.03 at its farthest (pressing on nothing), 0.01 after
+- right hand: held nothing before, holds nothing now
+- mug mug_4: at (3.42, 1.10, 0.78) before, there still (last seen)
+- the same step again: may help once, mug_4 is still where it was
+```
+
+The last line follows from rules, not from a model: an arm that cannot reach, or an object that has
+moved, makes the same step pointless.
+
 https://github.com/user-attachments/assets/df2c5600-4c68-4bab-b255-30d26d98203f
 
 > **You:** Why can't the robot find anything with its head camera?
@@ -1091,8 +1141,9 @@ $ nervros-cli --profile nervros.toml eval eval/apartment.toml --live --out eval-
 - `--repeat k` runs the suite k times, for pass^k; a scripted robot starts each run anew.
 - `--models a,b` runs the suite on each model in turn and compares them.
 - `--without critic` also runs each model without a part of the agent, so the report says what the
-  part is worth: `critic`, `advisor`, or tools by name or pattern (`program`, `nav_*`), several
-  with commas. Each `--without` adds one version. `stop` cannot be left out.
+  part is worth: `critic`, `advisor`, `questions` (the harness's own), `checkpoints`,
+  `measurements` (of a failed step), or tools by name or pattern (`program`, `nav_*`), several with
+  commas. Each `--without` adds one version. `stop` cannot be left out.
 - `--settle n` then repeats only the cases on which the versions disagree, or that pass only
   sometimes, until each has n trials.
 
@@ -1141,7 +1192,9 @@ that says what it rests on. Trim it before you rely on it.
 
 A suite is TOML. Each `[[case]]` has an `id`, the `say` messages, optional `setup` and `max_s`,
 and an `expect` table (`tools`, `not_tools`, `tool_said`, `skills`, `steps`, `not_steps`, `mission`,
-`approvals_max`, `reply_has`, `reply_has_all`, `reply_lacks`, `moved_m`, `turned_deg`, `compacted`).
+`asked`, `approvals_max`, `reply_has`, `reply_has_all`, `reply_lacks`, `moved_m`, `turned_deg`,
+`compacted`). `answers` are what the operator answers to the questions asked of them, in order; after
+these, the first choice.
 `steps = ["GoToPlace(target=O14)"]` wants a planned step with at least those arguments, where
 `target` is the place, room or object a walk went to; `not_steps` forbids one. `needs` lists the
 cases whose outcome this one starts from, and `family` names what several cases ask alike.

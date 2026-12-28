@@ -8,8 +8,9 @@ use nervros_ros::{Goal, GoalResult, RosError};
 use serde_json::{Value, json};
 use tracing::Instrument as _;
 
-use super::check::Observed;
+use super::check::{Judged, Observed, Work};
 use super::ledger::{MissionRecord, StepRecord};
+use super::measured::Measuring;
 use super::plan::{Author as By, Compiled, PlannedStep, arg};
 use super::report::Evidence;
 use super::{
@@ -163,13 +164,7 @@ impl Missions {
             .await
             .map_err(|e| format!("the executor did not start the mission: {e}"))?;
         claim.kept = true;
-        if let Some(r) = lock(&self.running).as_mut().filter(|r| r.id == id) {
-            r.cancel = Some(goal.canceller());
-        }
-        self.emit(Event::MissionStarted {
-            id: id.clone(),
-            hash: compiled.sha256.clone(),
-        });
+        self.started(&id, &compiled, goal.canceller());
         let before = self
             .vision
             .get()
@@ -209,6 +204,18 @@ impl Missions {
                 .instrument(span),
         );
         Ok(id)
+    }
+
+    /// Notes that the executor took mission `id`, which `cancel` cancels, and tells it.
+    fn started(&self, id: &str, compiled: &Compiled, cancel: nervros_ros::CancelFn) {
+        if let Some(r) = lock(&self.running).as_mut().filter(|r| r.id == id) {
+            r.cancel = Some(cancel);
+        }
+        self.deals_with(compiled);
+        self.emit(Event::MissionStarted {
+            id: id.to_owned(),
+            hash: compiled.sha256.clone(),
+        });
     }
 
     /// Runs a plan a schedule's approval covers: it repeats on purpose, so the guard against an
@@ -270,9 +277,14 @@ impl Missions {
     ) {
         let started = Instant::now();
         let mut times = StepTimes::default();
-        let result = self.outcome_of(&id, goal, &mut times, &compiled).await;
+        let mut measuring = Measuring::default();
+        let result = self
+            .outcome_of(&id, goal, (&mut times, &mut measuring), &compiled)
+            .await;
+        let unjudged = times.unjudged(&compiled);
         let outputs = outputs_of(&result);
         let ended = summarise(result, started.elapsed().as_secs_f64());
+        let measured = self.measured_at(&compiled, &ended, measuring).await;
         drop(held);
         self.release(&id);
         tracing::Span::current().record("nervros.outcome", ended.outcome.as_str());
@@ -286,6 +298,7 @@ impl Missions {
             outcome: ended.outcome,
             failed_step: ended.step.clone(),
             reason: ended.reason.clone(),
+            measured: measured.clone(),
             elapsed_s: ended.elapsed_s,
             outputs,
             by_job: reported == Reported::ToJob,
@@ -329,10 +342,32 @@ impl Missions {
         // A job hears its mission end from the event; the report, and the failures it counts
         // against the model's request, are the model's.
         if reported == Reported::ToModel {
-            let evidence = (before, passed_over, began_s);
+            let evidence = (before, passed_over, unjudged, measured, began_s);
             self.tell_model(&id, &compiled, &ended, evidence, for_goal)
                 .await;
         }
+    }
+
+    /// The table of what was measured over the step a mission failed at; empty for any other end.
+    async fn measured_at(
+        &self,
+        compiled: &Compiled,
+        ended: &Ended,
+        measuring: Measuring,
+    ) -> Vec<String> {
+        let failed = matches!(ended.outcome, Outcome::Failure | Outcome::Timeout);
+        if !failed || ended.fault.is_some() || self.unmeasured.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Some(step) = compiled.steps.iter().find(|s| s.id == ended.step) else {
+            return Vec::new();
+        };
+        let Some(measured) = measuring.of(&step.id).await else {
+            return Vec::new();
+        };
+        let now = self.observe().await;
+        let before = lock(&self.run_failures).clone();
+        measured.table(step, ended, &now, &before)
     }
 
     /// Finds out what the model needs to know of a mission that ended, and sends it the report.
@@ -341,7 +376,13 @@ impl Missions {
         id: &str,
         compiled: &Compiled,
         ended: &Ended,
-        (before, passed_over, began_s): (camera::Frames, Vec<String>, f64),
+        (before, passed_over, unjudged, measured, began_s): (
+            camera::Frames,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+            f64,
+        ),
         for_goal: Option<u32>,
     ) {
         let seen = self.observe().await;
@@ -388,6 +429,8 @@ impl Missions {
             moves: &moves,
             camera: &camera.lines,
             passed_over: &passed_over,
+            unjudged: &unjudged,
+            measured: &measured,
             changes: &changes,
             began_s,
         };
@@ -397,6 +440,11 @@ impl Missions {
             s.send(Command::Report(report));
         }
         self.propose_fix(id, compiled, ended, &seen);
+        let failed =
+            ended.fault.is_none() && matches!(ended.outcome, Outcome::Failure | Outcome::Timeout);
+        if failed && lock(&self.run_failures).len() > self.config.max_replans as usize {
+            self.ask_what_now(ended);
+        }
     }
 
     /// After a step failed again on a fair run, asks the inbox for a fix, off the report's way:
@@ -486,7 +534,7 @@ impl Missions {
         // run again: its goals wait for the operator too.
         let may_go_on = ended.fault.is_none()
             && ended.outcome != Outcome::Canceled
-            && self.run_failures.load(Ordering::SeqCst) <= self.config.max_replans;
+            && lock(&self.run_failures).len() <= self.config.max_replans as usize;
         let (id, counted, seen) = (id.to_owned(), ended.fault.is_none(), seen.clone());
         // Both write the goals file.
         let settled = tokio::task::spawn_blocking(move || {
@@ -525,10 +573,10 @@ impl Missions {
     /// How mission `id` ends: its result, or an error once the executor no longer says it runs it.
     /// Its steps' progress goes out as it comes, into `times` too.
     async fn outcome_of(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         goal: Goal,
-        times: &mut StepTimes,
+        (times, measuring): (&mut StepTimes, &mut Measuring),
         compiled: &Compiled,
     ) -> Result<GoalResult, RosError> {
         let cancel = goal.canceller();
@@ -547,6 +595,8 @@ impl Missions {
         // with it.
         let mut boot = None;
         let mut restarted = false;
+        // The checkpoints being judged, beside the loop: a look can take seconds.
+        let mut judging = tokio::task::JoinSet::new();
         // A zone drawn while it runs is checked against the steps still to come.
         let mut zones = self
             .guard
@@ -556,12 +606,7 @@ impl Missions {
         let result = loop {
             tokio::select! {
                 Some(()) = changed(zones.as_mut()) => {
-                    let left: Vec<PlannedStep> = compiled
-                        .steps
-                        .iter()
-                        .filter(|s| !times.ended(&s.id))
-                        .cloned()
-                        .collect();
+                    let left = times.left_of(compiled);
                     if let Some(why) = self.fenced_now(&left).await {
                         self.emit(Event::Notice {
                             text: format!("Mission {id} is stopped: {why}"),
@@ -578,7 +623,12 @@ impl Missions {
                         self.paused.store(paused, Ordering::SeqCst);
                         self.emit(Event::MissionPaused { id: id.to_owned(), paused });
                     }
-                    self.progress(id, &fb, times);
+                    let turned = self.progress(id, &fb, times);
+                    measuring.follow(self, compiled, &turned);
+                    self.judge_steps(id, &fb, compiled, times, &mut judging);
+                }
+                Some(judged) = judging.join_next(), if !judging.is_empty() => {
+                    self.note_judged(id, judged, times);
                 }
                 r = &mut result => {
                     break r
@@ -624,9 +674,56 @@ impl Missions {
         while let Ok(Some(fb)) =
             tokio::time::timeout(Duration::from_millis(50), feedback.recv()).await
         {
-            self.progress(id, &fb, times);
+            let _ = self.progress(id, &fb, times);
+        }
+        // The answer that ended the mission can come back just behind its result too.
+        while let Ok(Some(judged)) =
+            tokio::time::timeout(Duration::from_millis(50), judging.join_next()).await
+        {
+            self.note_judged(id, judged, times);
         }
         result
+    }
+
+    /// Judges, beside the mission, the steps whose checkpoints `fb` says have begun to wait.
+    fn judge_steps(
+        self: &Arc<Self>,
+        id: &str,
+        fb: &Value,
+        compiled: &Compiled,
+        times: &StepTimes,
+        judging: &mut tokio::task::JoinSet<(String, Judged)>,
+    ) {
+        for step in asked_about(fb, compiled) {
+            judging.spawn(Arc::clone(self).answer_checkpoint(
+                id.to_owned(),
+                step.clone(),
+                handed_on(&fb["outputs_json"]),
+                times.began_at(&step.id),
+            ));
+        }
+    }
+
+    /// Keeps a step's verdict and tells it.
+    fn note_judged(
+        &self,
+        id: &str,
+        judged: Result<(String, Judged), tokio::task::JoinError>,
+        times: &mut StepTimes,
+    ) {
+        let (step, judged) = match judged {
+            Ok(judged) => judged,
+            Err(e) => {
+                tracing::error!(error = %e, "judging a step failed");
+                return;
+            }
+        };
+        times.judged.insert(step.clone(), judged.clone());
+        self.emit(Event::StepJudged {
+            id: id.to_owned(),
+            step,
+            judged,
+        });
     }
 
     /// Stops mission `id`, which the executor may still run though NervROS lost track of it: its
@@ -699,8 +796,14 @@ impl Missions {
         }
     }
 
-    /// Maps one feedback message's node events onto steps.
-    fn progress(&self, id: &str, feedback: &Value, times: &mut StepTimes) {
+    /// Maps one feedback message's node events onto steps; what the steps themselves turned to.
+    fn progress(
+        &self,
+        id: &str,
+        feedback: &Value,
+        times: &mut StepTimes,
+    ) -> Vec<(String, &'static str)> {
+        let mut turned = Vec::new();
         let elapsed = feedback["elapsed_s"].as_f64().unwrap_or(0.0);
         for e in feedback["events"].as_array().map_or(&[][..], Vec::as_slice) {
             let name = e["name"].as_str().unwrap_or_default();
@@ -718,7 +821,8 @@ impl Missions {
                 continue;
             }
             let node = if step_of(name).is_some() {
-                times.note(&step, status, elapsed);
+                times.note(&step, status, elapsed, self.robot.ros_now_s());
+                turned.push((step.clone(), status));
                 String::new()
             } else {
                 name.to_owned()
@@ -732,6 +836,7 @@ impl Missions {
                 elapsed_s: elapsed,
             });
         }
+        turned
     }
 
     /// The executor's state, if it sent one lately.
@@ -771,14 +876,37 @@ pub(super) enum Reported {
 fn outputs_of(result: &Result<GoalResult, RosError>) -> serde_json::Map<String, Value> {
     result
         .as_ref()
-        .ok()
-        .and_then(|r| r.result["outputs_json"].as_str())
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .and_then(|v| match v {
-            Value::Object(map) => Some(map),
-            _ => None,
-        })
+        .map(|r| handed_on(&r.result["outputs_json"]))
         .unwrap_or_default()
+}
+
+/// The keys and values in an `outputs_json`; none where it holds none.
+fn handed_on(outputs: &Value) -> serde_json::Map<String, Value> {
+    outputs
+        .as_str()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
+}
+
+/// The steps whose checkpoints `feedback` says have begun to wait.
+fn asked_about<'c>(
+    feedback: &Value,
+    compiled: &'c Compiled,
+) -> impl Iterator<Item = &'c PlannedStep> {
+    feedback["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            e["status"]
+                .as_u64()
+                .and_then(|s| STATUSES.get(usize::try_from(s).ok()?))
+                == Some(&"running")
+        })
+        .filter_map(|e| super::checkpoint::judged_by(e["name"].as_str()?))
+        .filter_map(|id| compiled.steps.iter().find(|s| s.id == id))
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 /// The ids of the steps that failed, those the mission went on past included: a draft taught
@@ -812,6 +940,8 @@ pub(super) struct Ended {
     pub(super) step: String,
     /// Why, in the executor's words.
     pub(super) reason: String,
+    /// The stack's error code, such as `nav2:208`; empty for none.
+    pub(super) code: String,
     pub(super) fault: Option<Fault>,
     /// How long it ran.
     pub(super) elapsed_s: f64,
@@ -873,6 +1003,7 @@ fn summarise(result: Result<GoalResult, RosError>, elapsed_s: f64) -> Ended {
                 outcome,
                 step: text("failed_step_id"),
                 reason,
+                code: text("failure_code"),
                 fault,
                 elapsed_s,
             }
@@ -881,6 +1012,7 @@ fn summarise(result: Result<GoalResult, RosError>, elapsed_s: f64) -> Ended {
             outcome: Outcome::Error,
             step: String::new(),
             reason: e.to_string(),
+            code: String::new(),
             fault: Some(Fault::ExecutorLost),
             elapsed_s,
         },
@@ -899,6 +1031,8 @@ async fn changed(zones: Option<&mut tokio::sync::watch::Receiver<u64>>) -> Optio
 #[derive(Debug, Clone, Copy)]
 struct StepTime {
     start: f64,
+    /// The start on the robot's clock, s.
+    began_s: f64,
     end: Option<(f64, &'static str)>,
 }
 
@@ -907,12 +1041,20 @@ struct StepTime {
 #[derive(Debug, Default)]
 struct StepTimes {
     steps: std::collections::BTreeMap<String, StepTime>,
+    /// What each step's checkpoint found, by step.
+    judged: std::collections::BTreeMap<String, Judged>,
     /// Seconds paused so far, and since when it is paused now.
     paused: f64,
     paused_at: Option<f64>,
 }
 
 impl StepTimes {
+    /// The steps of `compiled` that have not ended.
+    fn left_of(&self, compiled: &Compiled) -> Vec<PlannedStep> {
+        let steps = compiled.steps.iter();
+        steps.filter(|s| !self.ended(&s.id)).cloned().collect()
+    }
+
     /// Notes that the mission paused, or went on, `elapsed` seconds in.
     fn pause(&mut self, on: bool, elapsed: f64) {
         match (on, self.paused_at.take()) {
@@ -927,13 +1069,40 @@ impl StepTimes {
         self.steps.get(step).is_some_and(|t| t.end.is_some())
     }
 
-    /// Notes a step event: its first one starts the step, a success or failure ends it.
-    fn note(&mut self, step: &str, status: &'static str, elapsed: f64) {
+    /// When `step` began on the robot's clock, s; zero before it has.
+    fn began_at(&self, step: &str) -> f64 {
+        self.steps.get(step).map_or(0.0, |t| t.began_s)
+    }
+
+    /// The steps that went on with nobody able to say whether they did their work, and why.
+    fn unjudged(&self, compiled: &Compiled) -> Vec<String> {
+        compiled
+            .steps
+            .iter()
+            .filter_map(|s| Some((s, self.judged.get(&s.id)?)))
+            .filter(|(_, judged)| judged.work == Work::Unknown)
+            .map(|(s, judged)| {
+                if judged.detail.is_empty() {
+                    format!("{} {}", s.id, s.summary)
+                } else {
+                    format!("{} {} ({})", s.id, s.summary, judged.detail)
+                }
+            })
+            .collect()
+    }
+
+    /// Notes a step event: its first one starts the step, a success or failure ends it. `now_s` is
+    /// the robot's clock.
+    fn note(&mut self, step: &str, status: &'static str, elapsed: f64, now_s: f64) {
         let elapsed = elapsed - self.paused;
         let time = self.steps.entry(step.to_owned()).or_insert(StepTime {
             start: elapsed,
+            began_s: now_s,
             end: None,
         });
+        if status == "running" && time.end.take().is_some() {
+            time.began_s = now_s; // Another try.
+        }
         if matches!(status, "success" | "failure") {
             time.end = Some((elapsed, status));
         }
@@ -948,7 +1117,16 @@ impl StepTimes {
             Some(&StepTime {
                 start,
                 end: Some((end, status)),
-            }) => (Some(end - start), if stopped { "stopped" } else { status }),
+                ..
+            }) => (
+                Some(end - start),
+                match status {
+                    _ if stopped => "stopped",
+                    // Its skill succeeded and its checkpoint did not.
+                    _ if step.id == failed => "failure",
+                    status => status,
+                },
+            ),
             _ if stopped => (None, "stopped"),
             _ if step.id == failed => (None, "failure"),
             _ => (None, "skipped"),
@@ -995,10 +1173,10 @@ mod tests {
     #[test]
     fn time_spent_paused_is_no_steps() {
         let mut times = StepTimes::default();
-        times.note("s1", "running", 1.0);
+        times.note("s1", "running", 1.0, 0.0);
         times.pause(true, 3.0);
         times.pause(false, 303.0);
-        times.note("s1", "success", 304.0);
+        times.note("s1", "success", 304.0, 0.0);
         let s1 = &times.steps["s1"];
         let end = s1.end.map_or(f64::NAN, |(at, _)| at);
         assert!((end - s1.start - 3.0).abs() < 1e-9, "{s1:?}");

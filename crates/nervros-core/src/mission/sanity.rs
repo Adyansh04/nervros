@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::amounts::{CM, METRES, amount, single, words};
 use super::catalog::{Catalog, GO_TO_PLACE};
 use super::plan::{PlannedStep, StepArg};
 use crate::profile::{PlanChecks, TurnSkill, WalkSkill};
@@ -286,32 +287,6 @@ fn hands(side: Side, name: &str, steps: &[PlannedStep], out: &mut Vec<Concern>) 
     }
 }
 
-/// The request's words, lower case, with a number glued to its unit split off ("2m", "90°").
-fn words(request: &str) -> Vec<String> {
-    let mut text = String::with_capacity(request.len() + 8);
-    let mut previous = ' ';
-    for c in request.to_lowercase().chars() {
-        match c {
-            '°' => text.push_str(" degrees "),
-            '-' => text.push(' '),
-            c if c.is_alphabetic() && previous.is_ascii_digit() => {
-                text.push(' ');
-                text.push(c);
-            }
-            c => text.push(c),
-        }
-        previous = c;
-    }
-    text.split(|c: char| !c.is_alphanumeric() && c != '.')
-        .map(|w| w.trim_matches('.'))
-        .filter(|w| !w.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-const METRES: [&str; 5] = ["m", "metre", "metres", "meter", "meters"];
-const CM: [&str; 4] = ["cm", "centimetre", "centimetres", "centimeters"];
-
 fn read(request: &str) -> Asked {
     let words = words(request);
     let has = |w: &str| words.iter().any(|x| x == w);
@@ -403,52 +378,6 @@ fn backs(words: &[String]) -> (bool, bool) {
         }
     }
     (direction, returning)
-}
-
-/// The one number before one of `units`, as in "90 degrees", "two metres" or "half a metre";
-/// none when there is no such number, several, or words that do not read as a single number
-/// ("forty five").
-fn single(words: &[String], units: &[&str]) -> Option<f64> {
-    let mut found = words
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter(|(_, w)| units.contains(&w.as_str()))
-        .map(|(i, _)| {
-            let word = words[i - 1].as_str();
-            match i.checked_sub(2).map(|p| words[p].as_str()) {
-                Some("half") if matches!(word, "a" | "an") => Some(0.5),
-                Some(before) if before == "and" || is_number(before) => None,
-                _ => amount(word),
-            }
-        });
-    let first = found.next()?;
-    if found.next().is_some() {
-        return None;
-    }
-    first
-}
-
-fn amount(word: &str) -> Option<f64> {
-    match word {
-        "a" | "an" | "one" => Some(1.0),
-        "two" => Some(2.0),
-        "three" => Some(3.0),
-        "four" => Some(4.0),
-        "five" => Some(5.0),
-        "ten" => Some(10.0),
-        "ninety" => Some(90.0),
-        w => w.parse().ok().filter(|n: &f64| n.is_finite()),
-    }
-}
-
-/// A word that is a number or part of one, read or not.
-fn is_number(word: &str) -> bool {
-    const MORE: [&str; 12] = [
-        "six", "seven", "eight", "nine", "twenty", "thirty", "forty", "fifty", "sixty", "seventy",
-        "eighty", "hundred",
-    ];
-    amount(word).is_some() || MORE.contains(&word)
 }
 
 /// Verbs that act on the thing named right after them.

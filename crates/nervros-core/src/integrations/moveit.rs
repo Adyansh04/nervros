@@ -535,6 +535,25 @@ pub(crate) fn error_words(code: i64) -> &'static str {
     }
 }
 
+/// Whether the same arm move again may help after `code`, and why.
+pub(crate) fn another_try(code: i64) -> Option<(bool, &'static str)> {
+    Some(match code {
+        -31 => (
+            false,
+            "the arm cannot reach it from here: move the base first",
+        ),
+        -12 => (
+            false,
+            "the arm would touch something there: move the base, or clear the scene",
+        ),
+        -10 | -17 | -26 => (false, "the arm has to come free first"),
+        -14 | -16 => (false, "it asks for a pose the arm cannot take"),
+        -1 | -2 | -6 => (true, "the planner is random and may find a way next time"),
+        -3 => (true, "once what moved in is out of the way"),
+        _ => return None,
+    })
+}
+
 /// The procedures MoveIt's faults call for.
 pub(crate) const PROCEDURES: [&str; 1] = [include_str!("moveit/procedures/arm-cannot-reach.md")];
 

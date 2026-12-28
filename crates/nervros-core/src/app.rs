@@ -566,7 +566,8 @@ pub struct StartOptions {
     /// operator's nor leave theirs behind. The quota ledger stays where it is, so free-tier
     /// counts hold.
     pub state: Option<PathBuf>,
-    /// Parts to do without, so an eval can say what each is worth: `critic`, `advisor`, and
+    /// Parts to do without, so an eval can say what each is worth: `critic`, `advisor`, `questions`
+    /// (the harness's own), `checkpoints` (after each step), `measurements` (of a failed step), and
     /// tools by name or pattern, such as `nav_*`.
     pub without: Vec<String>,
 }
@@ -684,11 +685,21 @@ fn missions(
     critic: Option<Arc<dyn crate::mission::sanity::Critic>>,
     advisor: Option<Arc<dyn crate::mission::advice::Advisor>>,
     vision: Option<crate::mission::camera::Vision>,
+    asks: &Arc<crate::asks::Asks>,
+    unaided: &Unaided,
 ) -> Option<Arc<Missions>> {
     let goals = crate::mission::goals::Goals::new(robot_file(profile, ledger, "goals"));
-    let mut m = Missions::with_config(profile, config?, places, robot)
+    let mut config = config?;
+    config.checkpoint.take_if(|_| unaided.checkpoints);
+    let mut m = Missions::with_config(profile, config, places, robot)
         .with_guard(Arc::clone(guard))
         .with_goals(goals);
+    if !unaided.questions {
+        m = m.with_asks(Arc::clone(asks));
+    }
+    if unaided.measurements {
+        m = m.without_measurements();
+    }
     if let Some(l) = mission_ledger(profile, ledger) {
         m = m.with_ledger(l);
     }
@@ -722,6 +733,29 @@ fn say_orphan(
             handle.emit(crate::session::Event::Notice { text });
         }
     });
+}
+
+/// What the missions do without, for an eval.
+struct Unaided {
+    questions: bool,
+    checkpoints: bool,
+    measurements: bool,
+}
+
+impl Unaided {
+    /// Takes the names of these parts out of `without`.
+    fn take(without: &mut Vec<String>) -> Self {
+        let mut named = |part: &str| {
+            let before = without.len();
+            without.retain(|p| p != part);
+            without.len() < before
+        };
+        Self {
+            questions: named("questions"),
+            checkpoints: named("checkpoints"),
+            measurements: named("measurements"),
+        }
+    }
 }
 
 /// The model layer and the second opinions it gives on plans.
@@ -983,6 +1017,7 @@ struct Parts {
     schedules: Option<Arc<crate::schedule::Schedules>>,
     background: InBackground,
     inbox: Option<Arc<crate::mission::inbox::Inbox>>,
+    asks: Arc<crate::asks::Asks>,
 }
 
 impl Parts {
@@ -993,8 +1028,9 @@ impl Parts {
         (robot, guard): (&Arc<dyn RobotPort>, &Arc<Guard>),
         ledger: &Path,
         mut models: ModelLayer,
-        without: Vec<String>,
+        mut without: Vec<String>,
     ) -> Result<Self, StartError> {
+        let unaided = Unaided::take(&mut without);
         let tools_out = models.do_without(without)?;
         let llm = models.llm;
         let schemas: Arc<dyn SchemaSource> = Arc::new(RosidlSchemas::load(profile)?);
@@ -1012,6 +1048,12 @@ impl Parts {
         let skills = skill_tools(profile, &mut registry)?;
         let halts = (ledger, &integrations);
         let (memory, stop) = memory_and_stop(profile, &port, halts, &mut registry)?;
+        let pictures = seeing
+            .editor
+            .clone()
+            .map(|e| e as Arc<dyn crate::asks::Pictures>);
+        let asks = crate::asks::Asks::new(profile.policy.question_ttl).with_pictures(pictures);
+        let asks = Arc::new(asks);
         let missions = missions(
             profile,
             Arc::clone(&places),
@@ -1021,7 +1063,10 @@ impl Parts {
             models.critic,
             models.advisor,
             seeing.vision.take(),
+            &asks,
+            &unaided,
         );
+        registry.add(Arc::new(crate::asks::AskTool::new(Arc::clone(&asks))))?;
         let schedules = mission_tools(missions.as_ref(), (guard, &incidents), &mut registry)?;
         let watching = (watches.as_ref(), missions.as_ref());
         camera_memory(
@@ -1056,6 +1101,7 @@ impl Parts {
             schedules,
             background,
             inbox,
+            asks,
         })
     }
 
@@ -1065,6 +1111,7 @@ impl Parts {
             m.attach(session.clone());
             m.set_arm_poses(Arc::clone(&self.integrations) as Arc<dyn crate::mission::ArmPoses>);
         }
+        self.asks.attach(session.clone());
         self.watches.attach(session.clone());
         self.background.bags.attach(session.clone());
         if let Some(s) = &self.schedules {
@@ -1166,6 +1213,7 @@ fn session_config(profile: &Profile, parts: &Parts) -> SessionConfig {
         max_model_calls: usize::try_from(profile.policy.budgets.model_calls).unwrap_or(6),
         approval_ttl: profile.policy.approval_ttl,
         turn_time: profile.policy.budgets.wall_time,
+        asks: Some(Arc::clone(&parts.asks)),
         notes: notes.into_iter().flatten().collect(),
         pulse: Some(Arc::new(Pulses(pulses.into_iter().flatten().collect()))),
         ..SessionConfig::default()

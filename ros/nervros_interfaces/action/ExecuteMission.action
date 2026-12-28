@@ -43,6 +43,9 @@ string failed_node
 string failed_step_id
 # The skill server's own words for the failure. For people and models, not for parsing.
 string failure_reason
+# The error code of the stack below the skill, as "<stack>:<code>": "nav2:208" (the error_code of
+# Nav2's action), "moveit:-31" (a MoveItErrorCodes value). Empty when there is none.
+string failure_code
 # For REJECTED: a JSON array of {code, line, node, message}.
 string diagnostics_json
 # Set when the robot or the executor, not the plan, ended the mission: a client then counts the
@@ -79,3 +82,5 @@ NodeEvent[] events
 # True while the mission is paused (PauseMission): once the running step has halted, not while a
 # pick or a place the pause waits for still runs.
 bool paused
+# What the steps have handed on so far, as in the result; {} when nothing.
+string outputs_json

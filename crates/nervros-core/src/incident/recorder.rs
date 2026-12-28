@@ -493,6 +493,7 @@ mod tests {
             outcome: Outcome::Failure,
             failed_step: "s2".into(),
             reason: reason.into(),
+            measured: Vec::new(),
             elapsed_s: 30.0,
             outputs: serde_json::Map::new(),
             by_job,

@@ -98,10 +98,13 @@ pub(super) async fn limited(
         tokio::select! {
             out = &mut task => return out,
             () = tokio::time::sleep_until(deadline.into()) => {
-                if !lock(&shared.approvals).is_empty() {
+                let asks = shared.config.asks.as_ref();
+                if !lock(&shared.approvals).is_empty() || asks.is_some_and(|a| a.waiting()) {
                     deadline = Instant::now() + Duration::from_secs(1);
                     continue;
                 }
+                let waited = asks.map_or(0, |a| a.take_waited());
+                shared.waited_ms.fetch_add(waited, Ordering::Relaxed);
                 let credited = started + limit + Duration::from_millis(shared.waited_ms.load(Ordering::Relaxed));
                 if credited > Instant::now() {
                     deadline = credited;

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nervros_core::mission::Outcome;
+use nervros_core::mission::check::Judged;
 use nervros_core::mission::plan::PlannedStep;
 use nervros_core::mission::preview::PreviewStep;
 use nervros_core::mission::sanity::Concern;
@@ -19,6 +20,7 @@ use serde_json::Value;
 use crate::theme;
 
 mod approval;
+mod ask;
 mod job;
 mod plan;
 mod report;
@@ -34,6 +36,7 @@ pub(crate) use view::{decode, spinner, thousands};
 
 use approval::approval_card;
 use approval::unanswered_card;
+use ask::ask_card;
 pub(crate) use plan::capitalise;
 use report::report;
 pub use tree::tree_tab;
@@ -54,6 +57,16 @@ const SUGGESTIONS: [&str; 3] = [
     "Where are you?",
     "Which places can you go to?",
 ];
+
+/// Why a plan did not run, for its card.
+fn why_not(not_approved: Option<NotApproved>) -> &'static str {
+    match not_approved {
+        Some(NotApproved::Unanswered) => "nobody answered in time",
+        Some(NotApproved::Disarmed) => "the robot was disarmed",
+        Some(NotApproved::Changed) => "you asked for a change",
+        Some(NotApproved::Denied) | None => "not approved",
+    }
+}
 
 /// What a click in the chat asks the app to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -161,6 +174,8 @@ pub enum Item {
     },
     /// An approval request.
     Approval(Approval),
+    /// A question only the operator can answer.
+    Ask(ask::Ask),
     /// Something the operator should know.
     Notice(String),
     /// A failure.
@@ -173,7 +188,7 @@ pub enum Item {
     /// A report from the robot, which the agent then answers.
     Report(String),
     /// A plan, and the mission that runs it.
-    Plan(PlanCard),
+    Plan(Box<PlanCard>),
     /// A program or a search the operator approved once.
     Job(job::JobCard),
     /// An object's review.
@@ -195,8 +210,12 @@ pub struct PlanCard {
     started: Option<Instant>,
     /// Per step: its status and the node running inside it.
     progress: HashMap<String, (String, String)>,
+    /// What was found of each step's work once its skill reported success.
+    judged: HashMap<String, Judged>,
     /// `(outcome, failed step, reason, seconds)` once it ended.
     finished: Option<(Outcome, String, String, f64)>,
+    /// What was measured over the step it failed at, as `what: value` lines.
+    measured: Vec<String>,
     /// Where each step would take the robot, once the executor has said.
     preview: Vec<PreviewStep>,
     /// Ways it may not do what the operator asked.
@@ -212,6 +231,27 @@ pub struct PlanCard {
 }
 
 impl PlanCard {
+    /// Notes that the tree's node at `path` turned to `status`, `at_s` seconds into the mission.
+    fn node_turned(&mut self, path: &str, status: &str, at_s: f64) {
+        let done = (status != "running").then_some(at_s);
+        match self.nodes.iter_mut().find(|n| n.path == path) {
+            Some(n) => {
+                // A retried node starts again.
+                if status == "running" && n.ended_s.is_some() {
+                    n.started_s = at_s;
+                }
+                status.clone_into(&mut n.status);
+                n.ended_s = done;
+            }
+            None => self.nodes.push(Node {
+                path: path.to_owned(),
+                status: status.to_owned(),
+                started_s: at_s,
+                ended_s: done,
+            }),
+        }
+    }
+
     /// Whether its mission runs now.
     #[must_use]
     pub fn running(&self) -> bool {
@@ -294,6 +334,7 @@ impl Item {
                 | Self::Tool(_)
                 | Self::Image { .. }
                 | Self::Approval(_)
+                | Self::Ask(_)
                 | Self::Plan(_)
                 | Self::Job(_)
         )
@@ -438,10 +479,12 @@ impl Chat {
             | Event::ApprovalEdited { .. }
             | Event::EditRejected { .. }
             | Event::ApprovalResolved { .. } => self.apply_tool(event),
+            Event::Asked { .. } | Event::Answered { .. } => self.apply_question(event),
             Event::MissionPlanned { .. }
             | Event::MissionPreview { .. }
             | Event::MissionStarted { .. }
             | Event::MissionProgress { .. }
+            | Event::StepJudged { .. }
             | Event::MissionPaused { .. }
             | Event::MissionFinished { .. } => self.apply_mission(event),
             Event::JobStarted { job } => self.items.push(Item::Job(job::JobCard::new(job.clone()))),
@@ -602,12 +645,28 @@ impl Chat {
                     && let Some(hash) = asked_for.filter(|h| !h.is_empty())
                     && let Some(p) = self.plan_mut(|p| p.hash.starts_with(&hash))
                 {
-                    let why = match not_approved {
-                        Some(NotApproved::Unanswered) => "nobody answered in time",
-                        Some(NotApproved::Disarmed) => "the robot was disarmed",
-                        _ => "not approved",
-                    };
-                    p.not_run.get_or_insert_with(|| why.to_owned());
+                    p.not_run
+                        .get_or_insert_with(|| why_not(*not_approved).to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A question of the operator's, and its answer.
+    fn apply_question(&mut self, event: &Event) {
+        match event {
+            Event::Asked { id, question } => {
+                self.items
+                    .push(Item::Ask(ask::Ask::new(*id, question.clone())));
+            }
+            Event::Answered { id, answer } => {
+                let asked = self.items.iter_mut().rev().find_map(|i| match i {
+                    Item::Ask(a) if a.id == *id => Some(a),
+                    _ => None,
+                });
+                if let Some(ask) = asked {
+                    ask.answer = Some(answer.clone().unwrap_or_default());
                 }
             }
             _ => {}
@@ -725,7 +784,9 @@ impl Chat {
                     mission: None,
                     started: None,
                     progress: HashMap::new(),
+                    judged: HashMap::new(),
                     finished: None,
+                    measured: Vec::new(),
                     preview: Vec::new(),
                     concerns: concerns.clone(),
                     replaced: false,
@@ -741,7 +802,7 @@ impl Chat {
                     matches!(i, Item::Plan(p) if p.hash == *hash && p.mission.is_none()
                         && p.finished.is_none() && !p.replaced && p.not_run.is_none())
                 }) {
-                    self.items.push(Item::Plan(card));
+                    self.items.push(Item::Plan(Box::new(card)));
                 }
             }
             Event::MissionPreview { hash, steps } => {
@@ -765,23 +826,7 @@ impl Chat {
             } => {
                 if let Some(p) = self.plan_mut(|p| p.mission.as_ref() == Some(id)) {
                     if !path.is_empty() {
-                        let done = (status != "running").then_some(*elapsed_s);
-                        match p.nodes.iter_mut().find(|n| n.path == *path) {
-                            Some(n) => {
-                                // A retried node starts again.
-                                if status == "running" && n.ended_s.is_some() {
-                                    n.started_s = *elapsed_s;
-                                }
-                                n.status.clone_from(status);
-                                n.ended_s = done;
-                            }
-                            None => p.nodes.push(Node {
-                                path: path.clone(),
-                                status: status.clone(),
-                                started_s: *elapsed_s,
-                                ended_s: done,
-                            }),
-                        }
+                        p.node_turned(path, status, *elapsed_s);
                     }
                     let entry = p.progress.entry(step.clone()).or_default();
                     if node.is_empty() {
@@ -789,6 +834,11 @@ impl Chat {
                     } else if status == "running" {
                         entry.1.clone_from(node);
                     }
+                }
+            }
+            Event::StepJudged { id, step, judged } => {
+                if let Some(p) = self.plan_mut(|p| p.mission.as_ref() == Some(id)) {
+                    p.judged.insert(step.clone(), judged.clone());
                 }
             }
             Event::MissionPaused { id, paused } => {
@@ -801,11 +851,13 @@ impl Chat {
                 outcome,
                 failed_step,
                 reason,
+                measured,
                 elapsed_s,
                 ..
             } => {
                 if let Some(p) = self.plan_mut(|p| p.mission.as_ref() == Some(id)) {
                     p.finished = Some((*outcome, failed_step.clone(), reason.clone(), *elapsed_s));
+                    p.measured.clone_from(measured);
                     p.paused = false;
                 }
             }
@@ -827,7 +879,7 @@ impl Chat {
             return self.job_plan.as_mut().map(|(_, p)| p);
         }
         self.items.iter_mut().rev().find_map(|i| match i {
-            Item::Plan(p) if which(p) => Some(p),
+            Item::Plan(p) if which(p) => Some(&mut **p),
             _ => None,
         })
     }
@@ -852,7 +904,7 @@ impl Chat {
     fn plan_for(&self, a: &Approval) -> Option<&PlanCard> {
         let hash = a.args["hash"].as_str()?;
         self.items.iter().rev().find_map(|i| match i {
-            Item::Plan(p) if !hash.is_empty() && p.hash.starts_with(hash) => Some(p),
+            Item::Plan(p) if !hash.is_empty() && p.hash.starts_with(hash) => Some(&**p),
             _ => None,
         })
     }
@@ -875,7 +927,7 @@ impl Chat {
                 .map(|(at, p)| (*at, p))
                 .into_iter()
                 .chain(self.items.iter().enumerate().filter_map(|(at, i)| match i {
-                    Item::Plan(p) => Some((at, p)),
+                    Item::Plan(p) => Some((at, &**p)),
                     _ => None,
                 }))
         };
@@ -960,6 +1012,7 @@ impl Chat {
                         Item::Approval(a) => {
                             approval_card(ui, a, self.plan_for(a), approval_ttl, actions);
                         }
+                        Item::Ask(a) => ask_card(ui, a, actions),
                         Item::Notice(text) => notice(ui, text),
                         Item::Error { text, retry } => {
                             error_card(ui, text, retry.as_deref(), actions);

@@ -1,0 +1,443 @@
+//! Questions to the operator, each with answers to choose from.
+//!
+//! The model asks through the `ask` tool. The harness asks by itself where a rule says that only
+//! the operator knows: several things fit their words, an amount was never given, a request has
+//! failed as often as it may. A model asked to choose between acting and asking mostly acts.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use crate::lock;
+use crate::session::{Event, SessionHandle};
+use crate::tools::{Risk, Tool, ToolOutcome, ToolSpec};
+
+/// The most answers a question offers: a list to read, not to search.
+const MOST_CHOICES: usize = 6;
+/// How long a question is held back for the pictures of its choices.
+const PICTURE_WAIT: Duration = Duration::from_secs(1);
+
+/// An answer to choose.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    /// The answer, as its button says it: "the red mug on the dining table".
+    pub label: String,
+    /// The world model's object it means, by id, for its picture and its place on the map.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub object: String,
+    /// A picture of that object, JPEG, when there is one; not logged.
+    #[serde(skip)]
+    pub picture: Option<Arc<Vec<u8>>>,
+}
+
+/// Where the pictures of objects come from.
+#[async_trait]
+pub trait Pictures: Send + Sync {
+    /// Object `id` as it was last seen well, JPEG; none without a picture of it.
+    async fn picture(&self, id: &str) -> Option<Vec<u8>>;
+}
+
+/// Why the operator is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Why {
+    /// The model asks.
+    Model,
+    /// Several things fit what the operator said.
+    SeveralFit,
+    /// A plan needs an amount nobody gave.
+    NotSaid,
+    /// The request failed as often as it may.
+    RetriesUsed,
+}
+
+/// A question for the operator.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Question {
+    /// What is asked.
+    pub text: String,
+    /// The answers to choose from; the operator may always answer in words of their own.
+    pub choices: Vec<Choice>,
+    /// Why it is asked.
+    pub why: Why,
+}
+
+impl Question {
+    /// What a typed answer means: "2" is the second choice, unless a number can be the answer
+    /// itself, and "the kitchen one" the only choice that says kitchen. Anything else is as typed.
+    fn read(&self, typed: &str) -> String {
+        let typed = typed.trim();
+        let amounts = self.why == Why::NotSaid
+            || self
+                .choices
+                .iter()
+                .any(|c| c.label.starts_with(|c: char| c.is_ascii_digit()));
+        if amounts {
+            return typed.to_owned();
+        }
+        let chosen = match typed.parse::<usize>() {
+            Ok(n) => n.checked_sub(1).and_then(|n| self.choices.get(n)),
+            Err(_) => self.only_one_saying(typed),
+        };
+        chosen.map_or_else(|| typed.to_owned(), |c| c.label.clone())
+    }
+
+    /// The one choice whose label has every telling word of `typed`.
+    fn only_one_saying(&self, typed: &str) -> Option<&Choice> {
+        const TELL_NOTHING: [&str; 12] = [
+            "the", "one", "in", "on", "at", "of", "a", "an", "that", "please", "is", "it",
+        ];
+        let words = |text: &str| -> Vec<String> {
+            text.to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty() && !TELL_NOTHING.contains(w))
+                .map(str::to_owned)
+                .collect()
+        };
+        let telling = words(typed);
+        let mut saying = self.choices.iter().filter(|c| {
+            let label = words(&c.label);
+            !telling.is_empty() && telling.iter().all(|w| label.contains(w))
+        });
+        let first = saying.next()?;
+        saying.next().is_none().then_some(first)
+    }
+
+    /// An answer for a run with no operator, as an eval's: the first choice, or to go on.
+    #[must_use]
+    pub fn any_answer(&self) -> String {
+        self.choices.first().map_or_else(
+            || "whatever you think is best".to_owned(),
+            |c| c.label.clone(),
+        )
+    }
+}
+
+/// A question that waits: what was asked, and who waits for the answer.
+type Waiting = (Question, oneshot::Sender<String>);
+
+/// The questions waiting on the operator.
+pub struct Asks {
+    session: OnceLock<SessionHandle>,
+    pictures: Option<Arc<dyn Pictures>>,
+    open: Mutex<BTreeMap<u64, Waiting>>,
+    asked: AtomicU64,
+    /// Milliseconds spent waiting since [`Self::take_waited`] last asked.
+    waited_ms: AtomicU64,
+    /// How long a question waits for its answer.
+    wait: Duration,
+}
+
+impl std::fmt::Debug for Asks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Asks")
+            .field("open", &self.open())
+            .field("wait", &self.wait)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Closes a question however its wait ends: answered, run out, or dropped by a stop.
+struct Asking<'a> {
+    asks: &'a Asks,
+    id: u64,
+    since: Instant,
+    answer: Option<String>,
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        lock(&self.asks.open).remove(&self.id);
+        let waited = u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.asks.waited_ms.fetch_add(waited, Ordering::Relaxed);
+        self.asks.emit(Event::Answered {
+            id: self.id,
+            answer: self.answer.take(),
+        });
+    }
+}
+
+impl Asks {
+    /// None waiting; each will wait `wait` for its answer.
+    #[must_use]
+    pub fn new(wait: Duration) -> Self {
+        Self {
+            session: OnceLock::new(),
+            pictures: None,
+            open: Mutex::default(),
+            asked: AtomicU64::new(0),
+            waited_ms: AtomicU64::new(0),
+            wait,
+        }
+    }
+
+    /// Shows the objects of a question's choices by `pictures`.
+    #[must_use]
+    pub fn with_pictures(mut self, pictures: Option<Arc<dyn Pictures>>) -> Self {
+        self.pictures = pictures;
+        self
+    }
+
+    /// Puts a picture to each choice that names an object, as far as they come in time.
+    async fn illustrate(&self, choices: &mut [Choice]) {
+        let Some(pictures) = &self.pictures else {
+            return;
+        };
+        let shown = choices.iter_mut().filter(|c| !c.object.is_empty());
+        futures::future::join_all(shown.map(|choice| async {
+            let picture = tokio::time::timeout(PICTURE_WAIT, pictures.picture(&choice.object));
+            choice.picture = picture.await.ok().flatten().map(Arc::new);
+        }))
+        .await;
+    }
+
+    /// Shows questions in the session behind `session`.
+    pub fn attach(&self, session: SessionHandle) {
+        let _ = self.session.set(session);
+    }
+
+    fn emit(&self, event: Event) {
+        if let Some(session) = self.session.get() {
+            session.emit(event);
+        }
+    }
+
+    /// Asks the operator and waits; their answer, or `None` when nobody answered in time or
+    /// nobody could be asked.
+    pub async fn ask(&self, mut question: Question) -> Option<String> {
+        self.session.get()?;
+        self.illustrate(&mut question.choices).await;
+        let id = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
+        let (answer, answered) = oneshot::channel();
+        lock(&self.open).insert(id, (question.clone(), answer));
+        let mut asking = Asking {
+            asks: self,
+            id,
+            since: Instant::now(),
+            answer: None,
+        };
+        self.emit(Event::Asked { id, question });
+        let answer = tokio::time::timeout(self.wait, answered).await.ok()?.ok()?;
+        asking.answer = Some(answer.clone());
+        Some(answer)
+    }
+
+    /// Answers question `id`, or the newest one with none given; false when no such question
+    /// waits.
+    pub fn answer(&self, id: Option<u64>, answer: &str) -> bool {
+        let waiting = {
+            let mut open = lock(&self.open);
+            let id = id.or_else(|| open.keys().next_back().copied());
+            id.and_then(|id| open.remove(&id))
+        };
+        waiting.is_some_and(|(question, w)| w.send(question.read(answer)).is_ok())
+    }
+
+    /// Whether a question waits on the operator.
+    #[must_use]
+    pub fn waiting(&self) -> bool {
+        !lock(&self.open).is_empty()
+    }
+
+    /// The questions that wait, for a window that fell behind.
+    #[must_use]
+    pub fn open(&self) -> Vec<u64> {
+        lock(&self.open).keys().copied().collect()
+    }
+
+    /// Drops every question, as a stop does: nothing waits for its answer any more.
+    pub fn drop_all(&self) {
+        lock(&self.open).clear();
+    }
+
+    /// The time spent waiting for answers since it was last asked, ms.
+    pub(crate) fn take_waited(&self) -> u64 {
+        self.waited_ms.swap(0, Ordering::Relaxed)
+    }
+}
+
+/// `ask`: the model's own questions.
+pub(crate) struct AskTool {
+    asks: Arc<Asks>,
+    spec: ToolSpec,
+}
+
+impl AskTool {
+    pub(crate) fn new(asks: Arc<Asks>) -> Self {
+        let spec = ToolSpec {
+            // The wait for a person is the question's own, not the tool's.
+            timeout: asks.wait + Duration::from_secs(5),
+            ..ToolSpec::new(
+                "ask",
+                "Asks the operator a question and waits for the answer. Use it before acting when \
+                 only they can know: several things fit what they said, an amount or a choice is \
+                 missing, or a plan failed and there are two ways on. Do not ask what a tool can \
+                 tell you, what they already said, or whether to go ahead: a plan is shown to them \
+                 anyway. Offer the answers you can foresee.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string", "description": "One short question"},
+                        "choices": {
+                            "type": "array",
+                            "maxItems": MOST_CHOICES,
+                            "description": "Answers to choose from; they can also answer in their own words",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "label": {"type": "string", "description": "The answer, such as \"the mug on the dining table\""},
+                                    "object": {"type": "string", "description": "The object it means, by its id: shown with its picture"},
+                                },
+                                "required": ["label"],
+                                "additionalProperties": false,
+                            },
+                        },
+                    },
+                    "required": ["question"],
+                    "additionalProperties": false,
+                }),
+                Risk::Observe,
+            )
+        };
+        Self { asks, spec }
+    }
+}
+
+#[async_trait]
+impl Tool for AskTool {
+    fn spec(&self) -> Cow<'_, ToolSpec> {
+        Cow::Borrowed(&self.spec)
+    }
+
+    async fn call(&self, args: Value) -> ToolOutcome {
+        let text = args["question"].as_str().unwrap_or_default().trim();
+        if text.is_empty() {
+            return ToolOutcome::failed("give the question");
+        }
+        let mut choices: Vec<Choice> =
+            serde_json::from_value(args["choices"].clone()).unwrap_or_default();
+        choices.retain(|c| !c.label.trim().is_empty());
+        choices.truncate(MOST_CHOICES);
+        let question = Question {
+            text: text.to_owned(),
+            choices,
+            why: Why::Model,
+        };
+        match self.asks.ask(question).await {
+            Some(answer) => ToolOutcome::ok(json!({"operator": answer})),
+            None => unanswered(),
+        }
+    }
+}
+
+/// What the model is told of a question nobody answered.
+pub(crate) fn unanswered() -> ToolOutcome {
+    ToolOutcome::refused(
+        "nobody answered: do not guess and do not go on; tell the operator what you need to know",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Questions shown in a session of bare channels, whose events come out of the receiver.
+    fn asks(wait: Duration) -> (Arc<Asks>, tokio::sync::broadcast::Receiver<Event>) {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (events, rx) = tokio::sync::broadcast::channel(16);
+        let asks = Arc::new(Asks::new(wait));
+        asks.attach(SessionHandle::for_tests(&tx, events));
+        (asks, rx)
+    }
+
+    #[tokio::test]
+    async fn the_models_question_waits_for_the_operators_answer() {
+        let (asks, mut events) = asks(Duration::from_secs(5));
+        let tool = AskTool::new(Arc::clone(&asks));
+        let call = tokio::spawn(async move {
+            tool.call(json!({"question": "Which mug?", "choices": [
+                {"label": "the red one", "object": "O17"}, {"label": " "}]}))
+                .await
+        });
+        let Ok(Event::Asked { id, question }) = events.recv().await else {
+            panic!("nothing was asked")
+        };
+        assert_eq!(question.text, "Which mug?");
+        assert_eq!(question.choices.len(), 1, "an empty choice is none");
+        assert!(asks.waiting());
+        assert!(!asks.answer(Some(id + 1), "the blue one"));
+        // Typed rather than chosen, an answer is for the newest question.
+        assert!(asks.answer(None, "the red one"));
+        let out = call.await.unwrap();
+        assert_eq!(out.data["operator"], "the red one");
+        assert!(matches!(
+            events.recv().await,
+            Ok(Event::Answered { answer: Some(a), .. }) if a == "the red one"
+        ));
+        assert!(!asks.waiting());
+    }
+
+    #[test]
+    fn a_number_picks_a_choice_unless_it_is_an_answer() {
+        let question = |labels: &[&str], why| Question {
+            text: String::new(),
+            choices: labels
+                .iter()
+                .map(|label| Choice {
+                    label: (*label).to_owned(),
+                    ..Choice::default()
+                })
+                .collect(),
+            why,
+        };
+        let mugs = question(&["the red one", "the blue one"], Why::SeveralFit);
+        assert_eq!(mugs.read(" 2 "), "the blue one");
+        assert_eq!(mugs.read("3"), "3");
+        assert_eq!(mugs.read("the blue one please"), "the blue one");
+        assert_eq!(mugs.read("the one on the desk"), "the one on the desk");
+        assert_eq!(mugs.read("the one"), "the one", "which says nothing");
+        assert_eq!(question(&["0.5 m", "1 m"], Why::NotSaid).read("2"), "2");
+        assert_eq!(question(&["2 cups", "3 cups"], Why::Model).read("2"), "2");
+        assert_eq!(mugs.any_answer(), "the red one");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_an_answer_the_model_is_told_not_to_guess() {
+        let (asks, mut events) = asks(Duration::from_secs(30));
+        let out = AskTool::new(Arc::clone(&asks))
+            .call(json!({"question": "How far?"}))
+            .await;
+        assert_eq!(out.status, crate::tools::Status::Refused);
+        assert!(out.message.contains("do not guess"), "{}", out.message);
+        assert!(asks.take_waited() < 1000, "tokio's clock is not the wall's");
+        assert!(matches!(events.recv().await, Ok(Event::Asked { .. })));
+        assert!(matches!(
+            events.recv().await,
+            Ok(Event::Answered { answer: None, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_wait() {
+        let (asks, _events) = asks(Duration::from_secs(30));
+        let waiting = Arc::clone(&asks);
+        let question = Question {
+            text: "Which?".to_owned(),
+            choices: Vec::new(),
+            why: Why::SeveralFit,
+        };
+        let asked = tokio::spawn(async move { waiting.ask(question).await });
+        while !asks.waiting() {
+            tokio::task::yield_now().await;
+        }
+        asks.drop_all();
+        assert_eq!(asked.await.unwrap(), None);
+    }
+}

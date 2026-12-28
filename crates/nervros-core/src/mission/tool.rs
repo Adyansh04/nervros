@@ -13,6 +13,9 @@ use super::{Missions, SERVICE_TIMEOUT, plan, sanity};
 use crate::lock;
 use crate::tools::{Assessment, Risk, Status, Tool, ToolOutcome, ToolSpec};
 
+/// The tool's name.
+pub(super) const NAME: &str = "run_mission";
+
 impl Missions {
     /// `run_mission`'s spec, its skill list read off the catalog as it is now.
     fn run_spec(&self) -> ToolSpec {
@@ -70,7 +73,7 @@ impl Missions {
         });
         ToolSpec {
             timeout: SERVICE_TIMEOUT * 2,
-            ..ToolSpec::new("run_mission", &description, parameters, Risk::Manipulation)
+            ..ToolSpec::new(NAME, &description, parameters, Risk::Manipulation)
         }
     }
 }

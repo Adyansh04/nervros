@@ -10,7 +10,7 @@ use tokio::sync::broadcast;
 
 use super::approval::{Unanswered, take_unanswered};
 use super::config::SessionConfig;
-use super::event::{Command, Event, is_stop_word, only_pause_word, pause_word};
+use super::event::{Command, Event, NotApproved, is_stop_word, only_pause_word, pause_word};
 use super::*;
 use crate::guard::{Guard, Policy};
 use crate::llm::{AgentBuilder, AgentSource, History, LlmError};
@@ -1780,4 +1780,105 @@ async fn a_profile_rule_refuses_one_value_and_asks_before_another() {
     assert!(events.iter().any(
         |e| matches!(e, Event::ApprovalRequested { reason, .. } if reason == "the bedroom is private")
     ));
+}
+
+/// Two calls of a tool that moves the robot, then a reply, with the robot armed.
+fn moves_twice() -> (MockCompletionModel, Session) {
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call("c1", "find_objects", json!({"query": "right"})),
+        MockTurn::tool_call("c2", "find_objects", json!({"query": "left"})),
+        MockTurn::text("Done."),
+    ]);
+    let guard = Arc::new(Guard::new(Policy::default()));
+    guard.set_armed(true);
+    let session = Session::start(
+        Arc::new(Scripted::new(model.clone())),
+        registry(Risk::Motion),
+        guard,
+        None,
+        SessionConfig::default(),
+    );
+    (model, session)
+}
+
+#[tokio::test]
+async fn words_typed_at_a_request_change_it_and_a_yes_approves_it() {
+    let (model, session) = moves_twice();
+    let mut rx = session.subscribe();
+    session.send(Command::User("Pick it up".into()));
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let operator = |e: &Event| match e {
+        Event::ApprovalRequested { .. } => {
+            let said = ["With the left hand, please", "Yes!"][asked.fetch_add(1, Ordering::SeqCst)];
+            Some(Command::User(said.into()))
+        }
+        _ => None,
+    };
+    let events = collect_until_finished(&mut rx, operator, &session).await;
+    let resolved: Vec<(bool, Option<NotApproved>)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ApprovalResolved {
+                approved,
+                not_approved,
+                ..
+            } => Some((*approved, *not_approved)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resolved,
+        [(false, Some(NotApproved::Changed)), (true, None)]
+    );
+    let told = format!("{:?}", model.requests()[1].chat_history);
+    assert!(
+        told.contains("With the left hand, please") && told.contains("Nothing ran"),
+        "{told}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Steer { text, .. } if text.contains("left hand"))),
+        "the words stay in the conversation: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn what_is_typed_while_a_question_waits_answers_it() {
+    let asks = Arc::new(crate::asks::Asks::new(Duration::from_secs(5)));
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call(
+            "c1",
+            "ask",
+            json!({"question": "Which mug?", "choices": [{"label": "red"}, {"label": "blue"}]}),
+        ),
+        MockTurn::text("The blue one it is."),
+    ]);
+    let mut tools = Registry::default();
+    tools
+        .add(Arc::new(crate::asks::AskTool::new(Arc::clone(&asks))))
+        .unwrap();
+    let session = Session::start(
+        Arc::new(Scripted::new(model.clone())),
+        Arc::new(tools),
+        Arc::new(Guard::new(Policy::default())),
+        None,
+        SessionConfig {
+            asks: Some(Arc::clone(&asks)),
+            ..SessionConfig::default()
+        },
+    );
+    asks.attach(session.handle());
+    let mut rx = session.subscribe();
+    session.send(Command::User("Take the mug".into()));
+    let operator = |e: &Event| matches!(e, Event::Asked { .. }).then(|| Command::User("2".into()));
+    let events = collect_until_finished(&mut rx, operator, &session).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Answered { answer: Some(a), .. } if a == "blue")),
+        "{events:?}"
+    );
+    let told = format!("{:?}", model.requests()[1].chat_history);
+    assert!(told.contains("blue"), "{told}");
 }

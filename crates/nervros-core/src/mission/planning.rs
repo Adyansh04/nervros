@@ -123,10 +123,7 @@ impl Missions {
             )
             .await
             .map_err(|e| format!("the robot's skill catalog is not available: {e}"))
-            .and_then(|reply| {
-                let text = reply["catalog_json"].as_str().unwrap_or_default();
-                Catalog::parse(text).map_err(|e| format!("the skill catalog is malformed: {e}"))
-            });
+            .and_then(|reply| self.read_catalog(&reply));
         match fetched {
             Ok(catalog) => {
                 let catalog = Arc::new(catalog);
@@ -139,6 +136,19 @@ impl Missions {
                 Err(e)
             }
         }
+    }
+
+    /// The catalog in a `GetCatalog` reply. Where a skill does not say whether a mission can wait
+    /// after it, it can when the executor takes the answers.
+    fn read_catalog(&self, reply: &Value) -> Result<Catalog, String> {
+        let text = reply["catalog_json"].as_str().unwrap_or_default();
+        let mut catalog =
+            Catalog::parse(text).map_err(|e| format!("the skill catalog is malformed: {e}"))?;
+        for skill in &mut catalog.skills {
+            let answers = self.config.checkpoint.is_some();
+            skill.checkpoint.get_or_insert(answers);
+        }
+        Ok(catalog)
     }
 
     /// Waits for the catalog before a turn, unless it is in hand or failed lately.
@@ -258,15 +268,15 @@ impl Missions {
             Ok(c) => c,
             Err(e) => return ToolOutcome::failed(e),
         };
-        let world = self.world_of(&self.observe().await);
-        let mut compiled = match plan::compile(&plan, &catalog, &world, by) {
-            Ok(c) => c,
-            Err(problems) => return self.rejected(&json!(problems), &sent, by).await,
+        let seen = self.observe().await;
+        let world = self.world_of(&seen);
+        let mut compiled = match self
+            .sound(plan, &catalog, (&seen, &world), (by, &sent))
+            .await
+        {
+            Ok(compiled) => compiled,
+            Err(answer) => return answer,
         };
-        let fenced = self.fenced(&compiled, &world, &catalog);
-        if !fenced.is_empty() {
-            return self.rejected(&json!(fenced), &sent, by).await;
-        }
         let reply = match self
             .robot
             .call(
@@ -312,6 +322,37 @@ impl Missions {
         self.checked(compiled, worst, concerns, by)
     }
 
+    /// `plan` compiled and clear of every zone, with what only the operator knows asked of them; the
+    /// model's answer when it cannot be.
+    async fn sound(
+        &self,
+        mut plan: Plan,
+        catalog: &Catalog,
+        (seen, world): (&Observed, &World),
+        (by, sent): (By, &Value),
+    ) -> Result<Compiled, ToolOutcome> {
+        if by == By::Model {
+            self.name_things(&mut plan, catalog, seen).await?;
+        }
+        let mut settled = by != By::Model;
+        loop {
+            let compiled = match plan::compile(&plan, catalog, world, by) {
+                Ok(c) => c,
+                Err(problems) => return Err(self.rejected(&json!(problems), sent, by).await),
+            };
+            let fenced = self.fenced(&compiled, world, catalog);
+            if !fenced.is_empty() {
+                return Err(self.rejected(&json!(fenced), sent, by).await);
+            }
+            // Asked only about a sound plan, and once: with the answers in it, it is checked again.
+            if std::mem::replace(&mut settled, true)
+                || !self.settle_amounts(&mut plan, catalog).await?
+            {
+                return Ok(compiled);
+            }
+        }
+    }
+
     /// Why a plan checked earlier may not run now, if it may not: a zone added since, or a
     /// straight walk that now starts somewhere else.
     pub(super) async fn still_clear(&self, compiled: &Compiled) -> Result<(), String> {
@@ -339,8 +380,7 @@ impl Missions {
             )
             .await
             .map_err(|e| format!("the robot's skill catalog is not available: {e}"))?;
-        let now = Catalog::parse(reply["catalog_json"].as_str().unwrap_or_default())
-            .map_err(|e| format!("the skill catalog is malformed: {e}"))?;
+        let now = self.read_catalog(&reply)?;
         if now.catalog_version == compiled.catalog_version {
             return Ok(());
         }
@@ -636,7 +676,7 @@ impl Missions {
                 "{MAX_PLAN_ATTEMPTS} plans in a row failed their checks; tell the operator what is missing instead"
             )));
         }
-        let failed = self.run_failures.load(Ordering::SeqCst);
+        let failed = u32::try_from(lock(&self.run_failures).len()).unwrap_or(u32::MAX);
         if failed > self.config.max_replans {
             return Some(ToolOutcome::refused(format!(
                 "this request already failed {failed} times; tell the operator what went wrong instead of retrying"
@@ -646,7 +686,7 @@ impl Missions {
         let unnamed = sanity::unnamed(&lock(&self.request));
         if let Some(word) = unnamed.filter(|_| self.said.load(Ordering::SeqCst) <= 1) {
             return Some(ToolOutcome::refused(format!(
-                "the operator said \"{word}\" and nothing before it says what that is; ask \
+                "the operator said \"{word}\" and nothing before it says what that is; `ask` \
                  them which thing they mean"
             )));
         }

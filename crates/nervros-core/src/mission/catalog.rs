@@ -115,6 +115,10 @@ pub struct Skill {
     /// skill of the name; empty for the executor's own.
     #[serde(default)]
     pub native: String,
+    /// Whether a mission can wait after it for its work to be judged. Unsaid, as in the executor's
+    /// own catalog, it is as the profile says of the executor.
+    #[serde(default)]
+    pub checkpoint: Option<bool>,
 }
 
 /// One input of a skill, or one of its outputs.
@@ -142,6 +146,10 @@ pub struct Arg {
     /// detector knows: what an earlier step found may stand in for one.
     #[serde(default)]
     pub narrowed: bool,
+    /// The value it has when nobody says, as a turn is a quarter turn unless told otherwise. An
+    /// amount without one is the operator's to give.
+    #[serde(default)]
+    pub default: Option<String>,
     /// Filled in by the planner instead of the model, as `label(<arg>)`: the world model's label
     /// of the object another argument names.
     #[serde(default)]

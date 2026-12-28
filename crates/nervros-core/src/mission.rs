@@ -8,9 +8,11 @@
 //! and when it ends the model gets a report with the outcome and the goal checks.
 
 pub mod advice;
+mod amounts;
 pub mod camera;
 pub mod catalog;
 pub mod check;
+mod checkpoint;
 pub(crate) mod composite;
 pub mod digest;
 pub mod goals;
@@ -25,13 +27,14 @@ pub mod sanity;
 pub(crate) mod schedule;
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nervros_ros::{Publisher, RobotPort};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use self::catalog::Catalog;
 use self::ledger::Ledger;
@@ -45,7 +48,9 @@ use crate::tools::Tool;
 mod awaited;
 mod execution;
 mod fence;
+mod measured;
 mod planning;
+mod questions;
 mod report;
 #[cfg(test)]
 mod tests;
@@ -275,8 +280,8 @@ pub struct Missions {
     /// Told whenever the slot is freed.
     freed: tokio::sync::Notify,
     plan_failures: AtomicU32,
-    /// Missions of the operator's latest request that failed.
-    run_failures: AtomicU32,
+    /// How each failed mission of the operator's latest request failed.
+    run_failures: Mutex<Vec<String>>,
     /// The operator's messages in this session.
     said: AtomicU32,
     /// The plan that ran last in this request, and how it ended: run again unchanged on the
@@ -292,6 +297,17 @@ pub struct Missions {
     ledger: OnceLock<Arc<Ledger>>,
     /// What the operator said last: the request a mission is for.
     request: Mutex<String>,
+    /// Failed steps are reported without what was measured over them.
+    unmeasured: AtomicBool,
+    /// All they said in this session, the newest part of it.
+    heard: Mutex<String>,
+    /// What tools found for the request, the newest of it.
+    results: Mutex<Vec<Arc<Value>>>,
+    /// The objects that need no asking about: those the operator chose, and those missions of this
+    /// session dealt with.
+    meant: Mutex<std::collections::BTreeSet<String>>,
+    /// Where the operator is asked what only they know.
+    asks: OnceLock<Arc<crate::asks::Asks>>,
     /// A second opinion on the model's plans, when a model has the role.
     critic: OnceLock<Arc<dyn Critic>>,
     /// A stronger model to ask when the model's plans keep failing, when one has the role.
@@ -397,7 +413,7 @@ impl Missions {
             running: Mutex::default(),
             freed: tokio::sync::Notify::new(),
             plan_failures: AtomicU32::new(0),
-            run_failures: AtomicU32::new(0),
+            run_failures: Mutex::default(),
             said: AtomicU32::new(0),
             last: Mutex::default(),
             session: OnceLock::new(),
@@ -405,6 +421,11 @@ impl Missions {
             client: client_id(),
             ledger: OnceLock::new(),
             request: Mutex::default(),
+            unmeasured: AtomicBool::new(false),
+            heard: Mutex::default(),
+            results: Mutex::default(),
+            meant: Mutex::default(),
+            asks: OnceLock::new(),
             critic: OnceLock::new(),
             advisor: OnceLock::new(),
             vision: OnceLock::new(),
@@ -424,6 +445,14 @@ impl Missions {
     pub fn with_ledger(self: Arc<Self>, ledger: Arc<Ledger>) -> Arc<Self> {
         // Set once, at start-up.
         let _ = self.ledger.set(ledger);
+        self
+    }
+
+    /// Reports a failed step without what was measured over it, for an eval to say what that is
+    /// worth.
+    #[must_use]
+    pub fn without_measurements(self: Arc<Self>) -> Arc<Self> {
+        self.unmeasured.store(true, Ordering::Relaxed);
         self
     }
 
@@ -556,19 +585,38 @@ impl Missions {
                 let event = events.recv().await;
                 let Some(me) = me.upgrade() else { return };
                 match event {
-                    // Said while the agent works, it adds to the request rather than replacing it.
-                    Ok(Event::Steer { text, .. }) => {
+                    // Said while the agent works, or in answer to a question, it adds to the
+                    // request rather than replacing it.
+                    Ok(
+                        Event::Steer { text, .. }
+                        | Event::Answered {
+                            answer: Some(text), ..
+                        },
+                    ) => {
+                        me.hear(&text);
                         let mut request = lock(&me.request);
-                        request.push(' ');
-                        request.push_str(&text);
+                        let said = request.trim_end_matches([' ', '.', '!']).len();
+                        request.truncate(said);
+                        let _ = write!(request, " ({text})");
+                        me.said.fetch_add(1, Ordering::SeqCst);
                     }
                     Ok(Event::User { text, .. }) => {
+                        me.hear(&text);
                         *lock(&me.request) = text;
                         me.said.fetch_add(1, Ordering::SeqCst);
                         me.plan_failures.store(0, Ordering::SeqCst);
-                        me.run_failures.store(0, Ordering::SeqCst);
+                        lock(&me.run_failures).clear();
                         me.questioned.store(false, Ordering::SeqCst);
+                        lock(&me.results).clear();
                         *lock(&me.last) = None;
+                    }
+                    // Its own answers repeat a plan's amounts, given or not.
+                    Ok(Event::ToolFinished { tool, data, .. }) if tool != tool::NAME => {
+                        me.found(data);
+                    }
+                    Ok(Event::Restored { exchanges }) => {
+                        let theirs = exchanges.iter().filter(|(operator, _)| *operator);
+                        theirs.for_each(|(_, text)| me.hear(text));
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,

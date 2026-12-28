@@ -109,8 +109,9 @@ plotted. Waits and walks are sped up.*
    with a local or cloud model.
 3. **Anything that moves the robot is a mission.** The agent plans with the robot's own skills,
    NervROS compiles the plan to a behaviour tree, the robot's executor checks it, and you approve
-   it.
-4. **The executor runs it** and reports each step; standard Nav2 and MoveIt motions the executor
+   it. Where only you know, which of two mugs or how far, it asks before it plans on.
+4. **The executor runs it**, and each step is checked as it ends: a hand that closed on nothing ends
+   the mission there, with what the robot measured. Standard Nav2 and MoveIt motions the executor
    has no skill for, NervROS runs itself in the same mission. The agent then tells you how it went,
    checked against the world model and the camera.
 

@@ -693,7 +693,7 @@ impl NativeSkill for ReviewStep {
         &self,
         args: &BTreeMap<String, String>,
         ctl: &Control,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<BTreeMap<String, String>, crate::integrations::Failed> {
         let object = args
             .get("object")
             .filter(|id| super::safe_id(id))

@@ -77,6 +77,7 @@ impl Drop for Calling<'_> {
             tool,
             status,
             message: message.to_owned(),
+            data: Arc::default(),
             ms: millis(self.started.elapsed()),
         });
     }
@@ -213,7 +214,12 @@ impl Shared {
     /// What the model is told of a request that did not run, and why, in so many words: a small
     /// model read a bare refusal as a request still waiting for approval.
     fn not_run(&self, why: NotApproved, request: String) -> ToolOutcome {
-        let n = self.denials.fetch_add(1, Ordering::SeqCst) + 1;
+        // Words are no refusal: they say what the operator wants.
+        let n = if why == NotApproved::Changed {
+            0
+        } else {
+            self.denials.fetch_add(1, Ordering::SeqCst) + 1
+        };
         if n >= DENIAL_BREAK {
             return ToolOutcome::refused(format!(
                 "the operator did not approve this, {n} times in a row, so nothing ran: stop \
@@ -229,6 +235,12 @@ impl Shared {
                  them it was not done"
                     .to_owned()
             }
+            NotApproved::Changed => format!(
+                "the operator neither approved nor refused it, but said: \"{}\". Nothing ran. \
+                 Change your request to that and send it again: they see the new one before it \
+                 runs",
+                std::mem::take(&mut *lock(&self.changed))
+            ),
             NotApproved::Disarmed => "the robot was disarmed while this waited for approval, so \
                                       nothing ran and nothing waits"
                 .to_owned(),
@@ -383,18 +395,17 @@ impl Shared {
         let image = self.show(&mut outcome, caller, flags).await;
         self.took_effect(&spec, &outcome, flags);
         calling.done = true;
+        let data = self.for_model(&spec.name, &outcome, caller, flags);
         self.emit(Event::ToolFinished {
             turn,
             call,
             tool: spec.name.clone(),
             status: outcome.status,
             message: crate::tools::clip(&outcome.message, 2000),
+            data: Arc::new(data.clone()),
             ms: millis(calling.started.elapsed()),
         });
-        ToolReply {
-            data: self.for_model(&spec.name, &outcome, caller, flags),
-            image,
-        }
+        ToolReply { data, image }
     }
 
     /// Has the model see what a tool saw: the image itself where it sees images in results, and

@@ -68,6 +68,51 @@ impl Default for ScriptedRun {
     }
 }
 
+/// The checkpoints a scripted mission waits at: the newest verdict and reason per step.
+#[derive(Debug, Default)]
+struct Checkpoints {
+    answers: Mutex<HashMap<String, (u64, String)>>,
+    answered: tokio::sync::Notify,
+}
+
+impl Checkpoints {
+    /// The longest a scripted mission waits for a verdict; without one it goes on.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// The answer to `request`, taken as the executor takes one.
+    fn take(&self, request: &Value) -> Value {
+        let text = |key: &str| request[key].as_str().unwrap_or_default().to_owned();
+        let verdict = request["verdict"].as_u64().unwrap_or(2);
+        lock(&self.answers).insert(text("step_id"), (verdict, text("reason")));
+        self.answered.notify_waiters();
+        serde_json::json!({"ok": true, "message": ""})
+    }
+
+    /// Waits at the checkpoints `feedback` says have begun, named `check_<step>`: the step whose
+    /// work did not hold, and why.
+    async fn wait(&self, feedback: &Value) -> Option<(String, String)> {
+        let events = feedback["events"].as_array().into_iter().flatten();
+        for step in events
+            .filter(|e| e["status"] == 1)
+            .filter_map(|e| e["name"].as_str()?.strip_prefix("check_"))
+        {
+            let answer = async {
+                loop {
+                    let answered = self.answered.notified();
+                    if let Some(answer) = lock(&self.answers).remove(step) {
+                        return answer;
+                    }
+                    answered.await;
+                }
+            };
+            if let Ok((1, why)) = tokio::time::timeout(Self::WAIT, answer).await {
+                return Some((step.to_owned(), why));
+            }
+        }
+        None
+    }
+}
+
 /// A scripted action: goal in, run out.
 pub type ActionFn = Arc<dyn Fn(&Value) -> ScriptedRun + Send + Sync>;
 
@@ -105,6 +150,8 @@ pub struct FakeRobot {
     live_stamps: Option<Duration>,
     /// How far its clock is behind the wall's, seconds.
     clock_behind_s: f64,
+    /// Where its missions' checkpoints are answered.
+    checkpoints: Option<Arc<Checkpoints>>,
 }
 
 /// `now` on a grid of `period`: cameras of one period stamp their frames alike, and a message
@@ -188,6 +235,15 @@ impl FakeRobot {
     ) -> Self {
         self.actions.insert(name.to_owned(), Arc::new(f));
         self
+    }
+
+    /// Has its actions wait at a checkpoint their feedback names (`check_s1`, running) for the
+    /// verdict `service` takes: one that says the step's work does not hold ends the run there.
+    #[must_use]
+    pub fn with_checkpoints(mut self, service: &str) -> Self {
+        let checkpoints = Arc::new(Checkpoints::default());
+        self.checkpoints = Some(Arc::clone(&checkpoints));
+        self.with_service(service, move |request| Ok(checkpoints.take(request)))
     }
 
     /// Sets a topic's newest message.
@@ -391,20 +447,35 @@ impl RobotPort for FakeRobot {
         let ended = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&ended);
         let refuse = run.refuse_cancel;
+        let checkpoints = self.checkpoints.clone();
         tokio::spawn(async move {
+            let mut failed = None;
             for item in run.feedback {
                 tokio::time::sleep(run.step).await;
                 if flag.load(Ordering::SeqCst) {
                     break;
                 }
                 // A dropped receiver only means nobody watches the feedback.
-                let _ = fb_tx.send(item).await;
+                let _ = fb_tx.send(item.clone()).await;
+                if let Some(checkpoints) = &checkpoints {
+                    failed = checkpoints.wait(&item).await;
+                    if failed.is_some() {
+                        break;
+                    }
+                }
             }
             tokio::time::sleep(run.step).await;
             let result = if flag.load(Ordering::SeqCst) {
                 Ok(GoalResult {
                     status: GoalStatus::Canceled,
                     result: Value::Null,
+                })
+            } else if let Some((step, why)) = failed {
+                Ok(GoalResult {
+                    status: GoalStatus::Aborted,
+                    result: serde_json::json!({
+                        "outcome": 1, "failed_step_id": step, "failure_reason": why,
+                    }),
                 })
             } else {
                 if let Some(end) = &run.on_end {

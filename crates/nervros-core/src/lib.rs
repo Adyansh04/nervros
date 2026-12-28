@@ -26,7 +26,7 @@ pub mod voice;
 pub mod whoami;
 
 pub(crate) use agent::{argcheck, context};
-pub use agent::{evalcase, guard, log, session};
+pub use agent::{asks, evalcase, guard, log, session};
 pub(crate) use config::secret;
 pub use config::{profile, schemas};
 pub use mission::check::{ago, how_long};

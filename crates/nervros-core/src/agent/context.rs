@@ -20,6 +20,11 @@ const LOOK_RULES: &str = "\
 operator sees the marked image. Judge the frame itself where it comes with the result; otherwise \
 its `answer` is a vision model's that saw it. Ask `look` a `question` rather than guess from labels.";
 
+/// Added when the agent can ask the operator.
+const ASK_RULES: &str = "\
+- When you need something only the operator knows, call `ask` with the answers you can foresee: they \
+answer there and you go on. A question at the end of a reply stops the work instead.";
+
 /// The rest of the rules every robot shares.
 const CLOSING_RULES: &str = "\
 - Acting needs the robot armed and, when supervised, the operator's approval. If a tool is refused, \
@@ -106,6 +111,7 @@ pub fn system_prompt(
     let mut out = [
         Some(OPENING_RULES),
         has("look").then_some(LOOK_RULES),
+        has("ask").then_some(ASK_RULES),
         Some(CLOSING_RULES),
         has("run_mission").then_some(MISSION_RULES),
         has("teach_skill").then_some(TEACHING_RULES),

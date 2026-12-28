@@ -18,6 +18,8 @@ use crate::profile::PlaceConfig;
 
 /// Plans longer than this are split by the model into several missions.
 pub const MAX_STEPS: usize = 12;
+/// What a `Checkpoint` in the tree is named by, before the id of the step it judges: `check_s2`.
+pub(super) const CHECKPOINT_NAME: &str = "check_";
 const MAX_RETRIES: u8 = 2;
 /// The longest id a plan may give a step.
 const MAX_ID: usize = 24;
@@ -147,6 +149,35 @@ impl Links<'_> {
     fn taken(&self, step: &Step) -> Option<&BTreeSet<String>> {
         step.id.as_ref().and_then(|id| self.taken.get(id))
     }
+
+    /// What a walk to a label leaves the robot at, `at(red mug)`, when a later step takes the
+    /// object it chose.
+    fn chosen(&self, step: &Step, spot: Option<&Spot>) -> Option<String> {
+        spot.filter(|s| s.xy.is_none())
+            .filter(|_| self.taken(step).is_some_and(|t| t.contains("target_id")))
+            .map(|s| format!("at({})", s.id))
+    }
+
+    /// What step `id` should leave, by the keys the tree hands things on under: a walk to a label
+    /// ends at whichever object it chose, which it hands on.
+    fn expected(&self, id: &str, left: Vec<String>, chosen: Option<&str>) -> Vec<String> {
+        left.into_iter()
+            .map(|p| match chosen {
+                Some(at) if at == p => format!("at({{{id}_target_id}})"),
+                _ => self.keyed(&p),
+            })
+            .collect()
+    }
+
+    /// `predicate` with each `{look.object_id}` of the plan as the key the tree hands it on under,
+    /// `{s1_object_id}`.
+    fn keyed(&self, predicate: &str) -> String {
+        self.produced
+            .iter()
+            .fold(predicate.to_owned(), |p, (name, by)| {
+                p.replace(&format!("{{{name}."), &format!("{{{}_", by.compiled))
+            })
+    }
 }
 
 /// Checks the plan's step ids, and gathers which outputs later steps take from each.
@@ -267,6 +298,17 @@ struct Sim {
 }
 
 impl Sim {
+    /// The robot as a plan begins.
+    fn of(world: &World) -> Self {
+        Self {
+            at: None,
+            xy: world.robot,
+            holding: world.holding.clone(),
+            placed: Vec::new(),
+            arms: BTreeMap::new(),
+        }
+    }
+
     fn near(&self, target: &str, world: &World) -> bool {
         if self.at.as_deref() == Some(target) {
             return true;
@@ -441,9 +483,16 @@ impl Sim {
         self.holding.get(arm).cloned().unwrap_or_default()
     }
 
-    /// What holds once every step has run: where the last walk leaves the robot, what each hand
-    /// still holds and what went into what.
+    /// What holds once every step has run, of what can be named beforehand: what a step finds is
+    /// known only once it runs, so nothing can be checked against it.
     fn end_state(&self) -> Vec<String> {
+        let mut out = self.state();
+        out.retain(|p| !p.contains('{'));
+        out
+    }
+
+    /// Where the last walk leaves the robot, what each hand still holds and what went into what.
+    fn state(&self) -> Vec<String> {
         let mut out: Vec<String> = self.at.iter().map(|p| format!("at({p})")).collect();
         out.extend(
             self.holding
@@ -453,14 +502,12 @@ impl Sim {
         );
         out.extend(self.placed.iter().map(|(o, c, r)| format!("{r}({o}, {c})")));
         out.extend(self.arms.iter().map(|(a, p)| format!("arm_at({a}, {p})")));
-        // What a step finds is known only once it runs, so nothing can be checked against it.
-        out.retain(|p| !p.contains('{'));
         out
     }
 
-    /// What holds now that did not in `before`, an earlier [`Self::end_state`].
+    /// What holds now that did not in `before`, an earlier [`Self::state`].
     fn since(&self, before: &[String]) -> Vec<String> {
-        self.end_state()
+        self.state()
             .into_iter()
             .filter(|p| !before.contains(p))
             .collect()
@@ -558,10 +605,14 @@ pub struct PlannedStep {
     #[serde(skip)]
     pub may_take: Vec<StepArg>,
     /// What should hold once it succeeds, from its effects: `at(R3)` after a walk, `holding(right,
-    /// O17)` after a pick, `inside(O17, tray_1)` after a place. Code derives it from the plan, so
-    /// no model can weaken it; an end check that fails names the step that should have made it.
+    /// O17)` after a pick, `inside(O17, tray_1)` after a place, with `{s1_object_id}` for what is
+    /// known only once a step hands it on. Code derives it from the plan, so no model can weaken
+    /// it; an end check that fails names the step that should have made it.
     #[serde(skip)]
     pub expect: Vec<String>,
+    /// The mission waits after it for its work to be judged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub checked: bool,
     /// The arguments the planner filled in, which the tree carries though the model left them
     /// out: a `phrase` from an object's label, the one value an argument allows.
     #[serde(skip)]
@@ -694,13 +745,7 @@ pub fn compile(
     let mut body = String::new();
     let mut steps = Vec::new();
     let mut worst = 0.0;
-    let mut sim = Sim {
-        at: None,
-        xy: world.robot,
-        holding: world.holding.clone(),
-        placed: Vec::new(),
-        arms: BTreeMap::new(),
-    };
+    let mut sim = Sim::of(world);
     let mut links = links(plan, &mut problems);
     let mut n = 0;
     for planned in &plan.steps {
@@ -722,17 +767,20 @@ pub fn compile(
                     }
                     let target = spot.as_ref().map(|s| s.id.clone());
                     let may_take = may_take(step, spot.as_ref(), world, &steps);
-                    let before = sim.end_state();
+                    let before = sim.state();
+                    let chosen = links.chosen(step, spot.as_ref());
                     if let Some(spot) = spot {
                         sim.at = Some(spot.id);
                         sim.xy = spot.xy;
                     } else if let Some(skill) = catalog.skill(&step.skill) {
                         problems.append(&mut sim.run(&id, step, skill, world));
                     }
-                    let expect = sim.since(&before);
+                    let expect = links.expected(&id, sim.since(&before), chosen.as_deref());
+                    let checked = skill.checkpoint == Some(true)
+                        && expect.iter().any(|p| super::check::judged(p));
                     let attempts = f64::from(step.retries) + 1.0;
                     worst += timeout_s * attempts;
-                    body.push_str(&wrap(&node, step, timeout_s));
+                    body.push_str(&wrap(&node, step, timeout_s, checked.then_some(&id)));
                     steps.push(PlannedStep {
                         id,
                         name: if added { None } else { step.id.clone() },
@@ -750,6 +798,7 @@ pub fn compile(
                             .map(|s| s.learned.clone())
                             .unwrap_or_default(),
                         native: skill.native.clone(),
+                        checked,
                         may_take,
                         expect,
                         filled,
@@ -1307,8 +1356,16 @@ fn port(skill: &Skill, conventional: &str) -> String {
         .map_or_else(|| conventional.to_owned(), |a| a.name.clone())
 }
 
-fn wrap(node: &str, step: &Step, timeout_s: f64) -> String {
+/// A step's element with its limits around it. With `checked`, its id, the mission waits after it
+/// for its work to be judged: inside the retries, which a step that did not do its work uses.
+fn wrap(node: &str, step: &Step, timeout_s: f64, checked: Option<&str>) -> String {
     let mut inner = format!("<Timeout msec=\"{}\">{node}</Timeout>", msec(timeout_s));
+    if let Some(id) = checked {
+        inner = format!(
+            "<Sequence name=\"checked_{id}\">{inner}<Checkpoint name=\"{CHECKPOINT_NAME}{id}\" \
+             step=\"{id}\"/></Sequence>"
+        );
+    }
     if step.retries > 0 {
         inner = format!(
             "<RetryUntilSuccessful num_attempts=\"{}\">{inner}</RetryUntilSuccessful>",
@@ -1746,6 +1803,34 @@ mod tests {
             "{}",
             c.xml
         );
+    }
+
+    #[test]
+    fn the_mission_waits_after_each_step_whose_work_can_be_judged() {
+        let mut c = outputs_json();
+        for skill in c["skills"].as_array_mut().unwrap() {
+            skill["checkpoint"] = json!(true);
+        }
+        let catalog = Catalog::parse(&c.to_string()).unwrap();
+        let plan = plan(&json!([
+            {"id": "look", "skill": "FindInView", "args": {"phrase": "red mug"}},
+            {"skill": "PickObject", "optional": true,
+             "args": {"object_id": "{look.object_id}", "phrase": "red mug", "arm": "right"}},
+        ]));
+        let c = compile(&plan, &catalog, &world(), Author::Model).unwrap();
+        // A look leaves nothing behind to judge; the pick is judged by what the look finds.
+        assert!(!c.steps[0].checked && c.steps[1].checked, "{:?}", c.steps);
+        assert_eq!(c.steps[1].expect, ["holding(right, {s1_object_id})"]);
+        assert!(
+            c.goal.is_empty(),
+            "nothing can be named beforehand: {:?}",
+            c.goal
+        );
+        let (before, after) = (
+            r#"<ForceSuccess><Sequence name="checked_s2"><Timeout msec="420000"><SubTree ID="PickObject""#,
+            r#"</Timeout><Checkpoint name="check_s2" step="s2"/></Sequence></ForceSuccess>"#,
+        );
+        assert!(c.xml.contains(before) && c.xml.contains(after), "{}", c.xml);
     }
 
     #[test]
