@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::Missions;
-use super::check::how_long;
+use super::check::{content_words, how_long};
 use super::ledger::{Ledger, MissionRecord};
 use crate::tools::{Assessment, Risk, Tool, ToolOutcome, ToolSpec};
 
@@ -49,18 +49,6 @@ async fn read<T: Send + 'static>(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
-}
-
-/// The words of a request that say what it is about, for matching it against earlier ones.
-fn words(text: &str) -> Vec<String> {
-    const SMALL: [&str; 12] = [
-        "the", "and", "please", "from", "into", "onto", "with", "then", "that", "this", "can",
-        "you",
-    ];
-    text.split(|c: char| !c.is_alphanumeric())
-        .map(str::to_lowercase)
-        .filter(|w| w.len() > 2 && !SMALL.contains(&w.as_str()))
-        .collect()
 }
 
 /// A step of a recorded mission as a planner writes it: `PickObject(object_id=mug_4)`.
@@ -125,7 +113,7 @@ fn proven(wanted: &[String], missions: &[MissionRecord]) -> Vec<String> {
         .iter()
         .filter(|m| m.outcome == "success")
         .map(|m| {
-            let said = words(&format!("{} {}", m.request, m.intent));
+            let said = content_words(&format!("{} {}", m.request, m.intent));
             (wanted.iter().filter(|w| said.contains(w)).count(), m)
         })
         .filter(|(score, _)| *score > 0)
@@ -246,7 +234,7 @@ impl Tool for Plans {
                 Err(e) => ToolOutcome::failed(e),
             },
             Some("find") => {
-                let wanted = words(args["request"].as_str().unwrap_or_default());
+                let wanted = content_words(args["request"].as_str().unwrap_or_default());
                 match read(&self.missions, |l| l.recent(SEARCHED)).await {
                     Ok(missions) => ToolOutcome::ok(json!({"worked": proven(&wanted, &missions)})),
                     Err(e) => ToolOutcome::failed(e),
@@ -315,14 +303,6 @@ fn newest_success(ledger: &Ledger) -> rusqlite::Result<Option<(String, Value)>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_request_keeps_the_words_that_say_what_it_is_about() {
-        assert_eq!(
-            words("Please bring the small white mug to the tray!"),
-            ["bring", "small", "white", "mug", "tray"]
-        );
-    }
 
     #[test]
     fn save_without_a_hash_takes_the_newest_mission_that_worked() {

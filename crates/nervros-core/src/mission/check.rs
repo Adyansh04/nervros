@@ -770,6 +770,47 @@ pub(crate) fn singular(word: &str) -> &str {
     }
 }
 
+/// The words of `text` that say what it is about, for matching it against another: lower case,
+/// "published" and "publishing" one word, and none of the small ones that any text has.
+pub(crate) fn content_words(text: &str) -> Vec<String> {
+    const SMALL: [&str; 118] = [
+        "a", "about", "after", "again", "all", "also", "am", "an", "and", "any", "are", "as",
+        "ask", "asked", "at", "be", "been", "before", "but", "by", "can", "could", "did", "do",
+        "does", "each", "every", "for", "from", "get", "give", "go", "had", "has", "have", "he",
+        "her", "here", "his", "how", "if", "in", "into", "is", "it", "its", "just", "let", "make",
+        "many", "may", "me", "more", "most", "much", "must", "my", "no", "not", "now", "of", "off",
+        "on", "one", "only", "onto", "or", "other", "our", "out", "own", "please", "robot", "said",
+        "same", "say", "she", "should", "show", "so", "some", "such", "tell", "than", "that",
+        "the", "their", "them", "then", "there", "these", "they", "thing", "things", "this",
+        "those", "to", "told", "tool", "up", "use", "very", "want", "was", "we", "were", "what",
+        "when", "where", "which", "while", "who", "why", "will", "with", "would", "you", "your",
+    ];
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| w.len() > 1 && !SMALL.contains(&w.as_str()))
+        .map(|w| stem(&w).to_owned())
+        .collect()
+}
+
+/// `word` without its ending: "publishes", "published" and "publishing" are all "publish".
+fn stem(word: &str) -> &str {
+    let word = singular(word);
+    let short = ["ing", "ed"]
+        .iter()
+        .find_map(|ending| word.strip_suffix(ending))
+        .filter(|rest| rest.len() > 2)
+        .unwrap_or(word);
+    // "move" and "moved", "stop" and "stopped".
+    let mut last = short.chars().rev();
+    match (last.next(), last.next()) {
+        (Some('e'), Some(_)) if short.len() > 3 => &short[..short.len() - 1],
+        (Some(a), Some(b)) if a == b && short.len() < word.len() && !matches!(a, 'l' | 's') => {
+            &short[..short.len() - a.len_utf8()]
+        }
+        _ => short,
+    }
+}
+
 /// The words of a name such as `mug_4` or `small_white_mug`, without its number.
 pub(crate) fn words_of(name: &str) -> String {
     name.split(['_', ' '])
@@ -831,6 +872,23 @@ mod tests {
             hands: Hands::default(),
             arms: [("right_arm".to_owned(), "ready".to_owned())].into(),
         }
+    }
+
+    #[test]
+    fn text_keeps_the_words_that_say_what_it_is_about() {
+        assert_eq!(
+            content_words("Please bring the small white mugs to the tray!"),
+            ["bring", "small", "whit", "mug", "tray"]
+        );
+        for same in ["publish", "publishes", "Published", "publishing"] {
+            assert_eq!(content_words(same), ["publish"], "{same}");
+        }
+        assert_eq!(content_words("stop stopped stopping"), ["stop"; 3]);
+        assert_eq!(content_words("move, moved, moving"), ["mov"; 3]);
+        assert_eq!(
+            content_words("the red bed, a glass"),
+            ["red", "bed", "glass"]
+        );
     }
 
     #[test]

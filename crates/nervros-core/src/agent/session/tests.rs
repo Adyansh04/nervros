@@ -13,7 +13,7 @@ use super::config::SessionConfig;
 use super::event::{Command, Event, NotApproved, is_stop_word, only_pause_word, pause_word};
 use super::*;
 use crate::guard::{Guard, Policy};
-use crate::llm::{AgentBuilder, AgentSource, History, LlmError};
+use crate::llm::{AgentBuilder, AgentSource, History, LlmError, ModelSettings};
 use crate::lock;
 use crate::providers::Role;
 use crate::providers::router::Need;
@@ -36,6 +36,8 @@ struct Scripted {
     parked: Mutex<Vec<Duration>>,
     /// Sees images in tool results.
     sees: bool,
+    /// Its own tools and advice.
+    settings: ModelSettings,
 }
 
 impl Scripted {
@@ -49,6 +51,7 @@ impl Scripted {
             ready_after: None,
             parked: Mutex::default(),
             sees: false,
+            settings: ModelSettings::default(),
         }
     }
 }
@@ -87,6 +90,9 @@ impl AgentSource for Scripted {
     }
     fn sees_results(&self, _id: &str) -> bool {
         self.sees
+    }
+    fn settings(&self, _id: &str) -> ModelSettings {
+        self.settings.clone()
     }
 }
 
@@ -630,6 +636,71 @@ async fn a_turn_calls_a_tool_and_replies() {
             .iter()
             .any(|e| matches!(e, Event::Reply { text, .. } if text.contains("kitchen")))
     );
+}
+
+#[tokio::test]
+async fn a_model_with_a_short_tool_list_finds_the_others_and_calls_them() {
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call(
+            "c1",
+            "find_tool",
+            json!({"need": "write a topic to a file"}),
+        ),
+        MockTurn::tool_call(
+            "c2",
+            "use_tool",
+            json!({"tool": "bag", "args": {"topics": ["/odom"]}}),
+        ),
+        MockTurn::text("Recorded."),
+    ]);
+    let mut registry = Registry::default();
+    for (name, about) in [
+        ("find_objects", "Finds things."),
+        ("bag", "Records topics to a file."),
+        ("tf", "Where one frame is in another."),
+    ] {
+        let spec = ToolSpec::new(name, about, json!({"type": "object"}), Risk::Observe);
+        registry.add(Arc::new(Echo(spec))).unwrap();
+    }
+    let source = Scripted {
+        settings: ModelSettings {
+            tool_list: vec!["find_*".to_owned()],
+            tool_search: true,
+            advice: "Answer in one line.".to_owned(),
+        },
+        ..Scripted::new(model.clone())
+    };
+    let session = Session::start(
+        Arc::new(source),
+        Arc::new(registry),
+        Arc::new(Guard::new(Policy::default())),
+        None,
+        SessionConfig::default(),
+    );
+    let mut rx = session.subscribe();
+    session.send(Command::User("Record a bag of two topics to a file".into()));
+    let events = collect_until_finished(&mut rx, |_| None, &session).await;
+    let called: Vec<(&str, &Value)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted { tool, args, .. } => Some((tool.as_str(), args)),
+            _ => None,
+        })
+        .collect();
+    let search = json!({"need": "write a topic to a file"});
+    let record = json!({"topics": ["/odom"]});
+    assert_eq!(called, [("find_tool", &search), ("bag", &record)]);
+    let requests = model.requests();
+    let given: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(given, ["find_objects", "find_tool", "use_tool"]);
+    let asked = format!("{:?}", requests[0]);
+    assert!(asked.contains("Answer in one line."), "{asked}");
+    assert!(
+        asked.contains("Of your other tools these may fit"),
+        "{asked}"
+    );
+    let found = format!("{:?}", requests[1].chat_history);
+    assert!(found.contains("Records topics to a file."), "{found}");
 }
 
 #[tokio::test]

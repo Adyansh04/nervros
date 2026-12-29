@@ -24,6 +24,7 @@ mod config;
 mod event;
 #[cfg(test)]
 mod tests;
+mod toolset;
 mod turn;
 mod window;
 

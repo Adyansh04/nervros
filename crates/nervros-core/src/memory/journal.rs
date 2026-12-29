@@ -13,9 +13,9 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 use super::clock::Period;
-use super::recall::content_words;
 use super::store::Store;
 use crate::builtins::holds;
+use crate::mission::check::content_words;
 use crate::profile::{Profile, TopicRef};
 use crate::session::Event;
 

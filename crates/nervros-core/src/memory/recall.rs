@@ -18,8 +18,8 @@ use super::journal::{Entry, Stand, Who, stand_at};
 use super::notes::Note;
 use crate::incident::Incident;
 use crate::mission::check::{
-    Observed, describe_seen, event_doubts, event_says_where, event_verb, find_object, object,
-    singular,
+    Observed, content_words, describe_seen, event_doubts, event_says_where, event_verb,
+    find_object, object,
 };
 use crate::mission::history::step_text;
 use crate::mission::ledger::MissionRecord;
@@ -62,7 +62,7 @@ struct Moment {
 
 /// What is asked about.
 struct Question<'a> {
-    /// Words, in lower case and singular; none for everything.
+    /// What it is about, as `content_words` gives it; none for everything.
     words: Vec<String>,
     /// The objects those name, by id.
     things: BTreeSet<String>,
@@ -93,20 +93,6 @@ impl Question<'_> {
             )
         })
     }
-}
-
-/// The words of a question or a line that say what it is about, lower case and singular.
-pub(super) fn content_words(said: &str) -> Vec<String> {
-    const SMALL: [&str; 34] = [
-        "the", "and", "please", "from", "into", "onto", "with", "then", "that", "this", "can",
-        "you", "your", "what", "when", "where", "who", "did", "was", "were", "has", "have", "had",
-        "about", "for", "are", "any", "there", "say", "said", "tell", "told", "ask", "asked",
-    ];
-    said.split(|c: char| !c.is_alphanumeric())
-        .map(str::to_lowercase)
-        .filter(|w| w.len() > 1 && !SMALL.contains(&w.as_str()))
-        .map(|w| singular(&w).to_owned())
-        .collect()
 }
 
 /// The rooms `place` names: by id, name or kind, or the one that holds a named place.

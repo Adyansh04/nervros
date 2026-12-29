@@ -4,7 +4,7 @@
 //! quarter of cases, so code reads the words.
 
 use super::journal::{Entry, Who};
-use super::recall::content_words;
+use crate::mission::check::content_words;
 
 /// Words that make a sentence hold from now on.
 const STANDING: [&str; 26] = [

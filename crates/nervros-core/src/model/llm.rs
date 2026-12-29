@@ -25,6 +25,7 @@ mod roles;
 mod tests;
 mod turn;
 
+pub use crate::providers::ModelSettings;
 pub use client::Llm;
 use client::describe;
 pub(crate) use history::REPORT_MARK;

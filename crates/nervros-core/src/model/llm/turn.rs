@@ -20,7 +20,7 @@ use super::history::{History, RESERVE_TOKENS, cut_old, fit, size, tokens_of};
 use super::{ImageInput, LlmError, Setback};
 use crate::providers::budget::Tokens;
 use crate::providers::router::{Need, Skip};
-use crate::providers::{ProviderKind, Role};
+use crate::providers::{ModelSettings, ProviderKind, Role};
 
 /// What a tool gives the model: JSON to read, and an image to see where it is one that can.
 #[derive(Debug, Clone, Default)]
@@ -144,6 +144,11 @@ pub trait AgentSource: Send + Sync {
         None
     }
 
+    /// The tools the model is given and what it is told beyond the rules every model gets.
+    fn settings(&self, _model_id: &str) -> ModelSettings {
+        ModelSettings::default()
+    }
+
     /// Whether the model may be given images and sees one in a tool's result.
     fn sees_results(&self, _model_id: &str) -> bool {
         false
@@ -251,6 +256,11 @@ impl AgentSource for Llm {
 
     fn context(&self, model_id: &str) -> Option<usize> {
         self.router.config().model(model_id).and_then(|m| m.context)
+    }
+
+    fn settings(&self, model_id: &str) -> ModelSettings {
+        let model = self.router.config().model(model_id);
+        model.map(ModelSettings::from).unwrap_or_default()
     }
 
     fn sees_results(&self, model_id: &str) -> bool {

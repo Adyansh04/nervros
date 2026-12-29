@@ -104,11 +104,22 @@ privacy = { trains = true }                     # free endpoints may train on wh
 | `price` | none | US dollars per million tokens: `input`, `output`, `cache_read`, `cache_write`; needed on a budgeted provider. |
 | `max_tokens` | none | The longest reply, in tokens; needed on `anthropic`, and the bound on a streamed reply. |
 | `max_tokens_field` | none | The request field `max_tokens` goes out in when the API names it otherwise: `"max_completion_tokens"` for OpenAI's reasoning models, which refuse `max_tokens`. Their `reasoning_effort` goes in `params`. |
+| `tool_list` | all | The agent's tools this model is given, by name or pattern (`"nav_*"`), for one that chooses badly among many; see below. |
+| `tool_search` | `true` | It can look up the tools `tool_list` leaves out, and call them. |
+| `advice` | none | What it is told beyond the rules every model gets: what it, or this robot with it, gets wrong. |
+| `examples` | none | Requests and the calls they should lead to, `{ ask = "Where are my keys?", call = 'recall {"query": "keys"}' }`, told after `advice`. |
 
 A conversation is only added to: the system prompt, the tools and every earlier message go out as
 they were, and what has changed meanwhile, such as what Nav2 is doing, is told with the newest
 message. A provider's cache then holds all but the newest message, and Claude keeps the reasoning
 of its earlier replies, which it loses after anything that changes.
+
+With a `tool_list`, the model gets two tools more: `find_tool` looks up the others by what they do,
+and `use_tool` calls one, checked, approved and logged as a call of its own. What the operator asks
+is looked up for it as well: the definitions of tools that fit the words well come with the request,
+since a small model seldom looks for what it does not see. The list and both tools stay the same
+through a session, so a local server's prompt cache holds. Measure before you shorten: Qwen3.5-9B
+did better with all 59 of the G1's tools than with 21 of them, search or not.
 
 With `context` set, the conversation is condensed before a turn once it passes half the window (or
 200 messages, with or without `context`). Tool results before the operator's newest message are cut
