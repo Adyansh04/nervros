@@ -682,6 +682,11 @@ pub async fn states(profile: &Profile, robot: &dyn RobotPort) -> Vec<(String, Va
     out
 }
 
+/// The frame the profile's `MoveIt` plans in, if it has one and says so.
+pub async fn planning_frame(profile: &Profile, robot: &dyn RobotPort) -> Option<String> {
+    moveit::planning_frame(profile.moveit.as_ref()?, robot).await
+}
+
 /// `name` under `namespace` when it is relative, as a node in that namespace resolves it.
 pub(crate) fn resolve(namespace: &str, name: &str) -> String {
     if name.starts_with('/') {

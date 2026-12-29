@@ -102,6 +102,24 @@ impl MoveItConfig {
         let namespace = self.move_group.rsplit_once('/').map_or("", |(ns, _)| ns);
         resolve(namespace, name)
     }
+
+    /// The frame plans are drawn in: the profile's, or else the SRDF's.
+    fn frame(&self, srdf: &Srdf) -> Option<String> {
+        self.planning_frame
+            .clone()
+            .or_else(|| srdf.root_frame.clone())
+    }
+}
+
+/// The frame MoveIt plans in, read from `move_group` where the profile does not give it; none
+/// when neither says.
+pub(crate) async fn planning_frame(config: &MoveItConfig, robot: &dyn RobotPort) -> Option<String> {
+    if config.planning_frame.is_some() {
+        return config.planning_frame.clone();
+    }
+    let names = ["robot_description_semantic".to_owned()];
+    let values = get_params(robot, &config.move_group, &names).await.ok()?;
+    config.frame(&Srdf::parse(values.first()?.0.as_str()?).ok()?)
 }
 
 /// What MoveIt's tools share: the robot, where MoveIt is, and its SRDF once read.
@@ -218,14 +236,10 @@ impl Arms {
 
     /// The frame MoveIt plans in.
     pub(crate) fn planning_frame(&self, srdf: &Srdf) -> Result<String, String> {
-        self.config
-            .planning_frame
-            .clone()
-            .or_else(|| srdf.root_frame.clone())
-            .ok_or_else(|| {
-                "the profile gives no [moveit] planning_frame and the SRDF has no virtual joint"
-                    .to_owned()
-            })
+        self.config.frame(srdf).ok_or_else(|| {
+            "the profile gives no [moveit] planning_frame and the SRDF has no virtual joint"
+                .to_owned()
+        })
     }
 
     /// A `moveit_msgs/msg/RobotState` of these joints, over the state MoveIt keeps.
@@ -337,7 +351,12 @@ impl Arms {
                 .into_iter()
                 .flatten()
                 .find(|o| o["id"].as_str() == Some(id))
-                .ok_or_else(|| format!("the world model has no object `{id}`"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "the world model has no object `{id}`, so where it is is not known here; a \
+                         skill whose arguments name it can still find and take it"
+                    )
+                })?;
             let p = &found["pose"]["position"];
             let label = found["label"].as_str().unwrap_or(id).to_owned();
             // Its centre is inside it: a tall bottle's would put the hand in the bottle.

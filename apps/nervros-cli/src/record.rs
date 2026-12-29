@@ -92,13 +92,20 @@ pub(crate) async fn record(profile_path: &Path, out: &Path) -> Result<()> {
     if let Some(motion) = motion(&profile, &doc) {
         doc.insert("motion".into(), motion);
     }
-    if let Ok(pose) = robot.transform(&profile.ros.map_frame, &profile.ros.base_frame) {
-        let (x, y, yaw) = pose.planar();
-        doc.insert(
-            "transforms".into(),
-            json!([{"parent": profile.ros.map_frame, "child": profile.ros.base_frame, "x": x, "y": y, "yaw": yaw}]),
-        );
-    }
+    // Where it stands, and where on it the arms' plans are drawn.
+    let arms = nervros_core::integrations::planning_frame(&profile, robot.as_ref()).await;
+    let base = &profile.ros.base_frame;
+    let frames = [(&profile.ros.map_frame, Some(base)), (base, arms.as_ref())];
+    let transforms: Vec<Value> = frames
+        .into_iter()
+        .filter_map(|(parent, child)| {
+            let child = child.filter(|c| *c != parent)?;
+            let pose = robot.transform(parent, child).ok()?;
+            let ((x, y, yaw), z) = (pose.planar(), pose.translation[2]);
+            Some(json!({"parent": parent, "child": child, "x": x, "y": y, "z": z, "yaw": yaw}))
+        })
+        .collect();
+    doc.insert("transforms".into(), json!(transforms));
     let text = toml::to_string_pretty(&without_nulls(Value::Object(doc)))
         .context("writing the recording as TOML")?;
     let header = format!(
