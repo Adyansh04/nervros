@@ -203,9 +203,10 @@ impl Missions {
                 "This request has failed too often: do not retry. Tell the operator what went \
                  wrong and what would help."
             } else {
-                "Find out why (robot_state, look, log_tail) and say it in one sentence. If a \
-                 changed plan can work, run it now: the operator approves it. If not, say what is \
-                 needed."
+                "Find out why (robot_state, look, log_tail) and say it in one sentence. If the \
+                 operator said what to do when it fails, such as to stop, do only that. If not, and \
+                 a changed plan can work, run it now: the operator approves it. Otherwise say what \
+                 is needed."
             };
         }
         if !evidence.unjudged.is_empty() {
