@@ -1331,6 +1331,20 @@ turn = { skill = "TurnInPlace", degrees = "degrees" }
 places = { kitchen = { x = 3.0, y = 4.0 } }   # a step's argument naming one goes there
 ```
 
+A mission can fail as well: `fails` names the skill whose first step in a plan fails, with the skill
+server's words and the stack's error code, `during` what topics hold while that step runs and `after`
+what they hold from then on. A case takes such a robot for itself with `robot = "failures/slipped.toml"`,
+a file beside the suite that is laid over the run's `--robot`:
+
+```toml
+[actions."/executor/execute_mission"]
+status = "succeeded"
+result = { outcome = 0 }                  # of a plan without the skill
+fails = { skill = "PickObject", reason = "the hand closed on nothing", code = "moveit:-4" }
+during = { "/joint_states" = { name = ["finger"], position = [0.5], effort = [0.1] } }
+after = { "/joint_states" = { name = ["finger"], position = [0.8], effort = [0.0] } }
+```
+
 A step's `x;y;yaw` station argument moves the robot there too.
 
 `nervros-cli record robot.toml` writes such a file from the live robot: the graph, the

@@ -3,6 +3,7 @@
 //! real conversation becomes one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -91,6 +92,10 @@ pub struct Case {
     /// versions are compared.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub family: String,
+    /// A scripted robot's file beside the suite, laid over the robot of a run with `--robot` for
+    /// this case alone, such as one whose hand closes on nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub robot: Option<PathBuf>,
     /// Sent first and not judged, such as walking back to the start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup: Vec<String>,
@@ -748,6 +753,7 @@ pub fn from_log(log: &str, id: &str) -> Drawn {
             id: id.to_owned(),
             needs: Vec::new(),
             family: String::new(),
+            robot: None,
             setup: Vec::new(),
             say,
             answers: Vec::new(),

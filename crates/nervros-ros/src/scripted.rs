@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::fake::{FakeRobot, OnEnd, ScriptedRun};
+use crate::fake::{FakeRobot, OnEnd, OnFeedback, ScriptedRun, Topics};
 use crate::image::Frame;
 use crate::lock;
 use crate::tf::TfBuffer;
@@ -275,8 +275,14 @@ pub struct Spot {
 }
 
 impl Motion {
-    /// Where the plan in `tree` leaves a robot at `(x, y, yaw)`; an unreadable tree moves nothing.
-    fn after(&self, tree: &str, (mut x, mut y, mut yaw): (f64, f64, f64)) -> (f64, f64, f64) {
+    /// Where the plan in `tree`, up to the step named `until`, leaves a robot at `(x, y, yaw)`; an
+    /// unreadable tree moves nothing.
+    fn after(
+        &self,
+        tree: &str,
+        until: Option<&str>,
+        (mut x, mut y, mut yaw): (f64, f64, f64),
+    ) -> (f64, f64, f64) {
         let Ok(doc) = roxmltree::Document::parse(tree) else {
             return (x, y, yaw);
         };
@@ -286,7 +292,8 @@ impl Motion {
                 .ok()
                 .filter(|v| v.is_finite())
         };
-        for node in doc.descendants().filter(roxmltree::Node::is_element) {
+        let steps = doc.descendants().filter(roxmltree::Node::is_element);
+        for node in steps.take_while(|n| until.is_none() || n.attribute("name") != until) {
             // NervROS writes each step as a `SubTree` that names its skill.
             let skill = node
                 .attribute("ID")
@@ -328,14 +335,14 @@ impl Motion {
         (x, y, yaw)
     }
 
-    /// Moves the robot in `tf` as `goal`'s plan says.
-    fn apply(&self, tf: &Mutex<TfBuffer>, goal: &Value) {
+    /// Moves the robot in `tf` as `goal`'s plan says, up to the step named `until`.
+    fn apply(&self, tf: &Mutex<TfBuffer>, goal: &Value, until: Option<&str>) {
         let mut tf = lock(tf);
         let Ok(now) = tf.lookup(&self.parent, &self.child) else {
             return;
         };
         let tree = goal["tree_xml"].as_str().unwrap_or_default();
-        let (x, y, yaw) = self.after(tree, now.planar());
+        let (x, y, yaw) = self.after(tree, until, now.planar());
         tf.insert(
             &self.parent,
             &self.child,
@@ -454,6 +461,78 @@ pub struct Run {
     /// The result message.
     #[serde(default)]
     pub result: Value,
+    /// Messages that topics hold while it runs, or while the step that fails does, by topic: a hand
+    /// that closes.
+    #[serde(default)]
+    pub during: BTreeMap<String, Value>,
+    /// And from its end: the hand found empty.
+    #[serde(default)]
+    pub after: BTreeMap<String, Value>,
+    /// For the mission action: the skill whose first step in a plan fails. A plan without it runs
+    /// as the rest of this says, with neither `during` nor `after`.
+    pub fails: Option<Fails>,
+}
+
+/// How a mission's step fails.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fails {
+    /// The step's skill, as the plan names it.
+    pub skill: String,
+    /// The skill server's words for it.
+    pub reason: String,
+    /// The error code of the stack below, such as `moveit:-31`.
+    #[serde(default)]
+    pub code: String,
+}
+
+impl Fails {
+    /// The steps of the plan in `goal` up to the one that fails, by their names in the tree; none
+    /// when the plan has no such step.
+    fn steps(&self, goal: &Value) -> Option<Vec<String>> {
+        let doc = roxmltree::Document::parse(goal["tree_xml"].as_str()?).ok()?;
+        let steps = doc.descendants().filter(|n| n.has_tag_name("SubTree"));
+        let mut names = Vec::new();
+        for name in steps.filter_map(|step| step.attribute("name")) {
+            names.push(name.to_owned());
+            // A step is named by its number and its skill, `s1_GoToPlace`; the tree that runs it may
+            // have another name.
+            if name
+                .split_once('_')
+                .is_some_and(|(_, skill)| skill == self.skill)
+            {
+                return Some(names);
+            }
+        }
+        None
+    }
+
+    /// The feedback of a mission that gets as far as the last of `steps`, and its result.
+    fn run(&self, steps: &[String]) -> (Vec<Value>, Value) {
+        const RUNNING: u8 = 1;
+        const SUCCESS: u8 = 2;
+        const FAILURE: u8 = 3;
+        let event = |name: &str, status: u8| json!({"name": name, "path": name, "status": status});
+        let mut feedback = Vec::new();
+        for (at, name) in steps.iter().enumerate() {
+            let mut events = vec![event(name, RUNNING)];
+            if at > 0 {
+                events.insert(0, event(&steps[at - 1], SUCCESS));
+            }
+            feedback.push(json!({"elapsed_s": 1.0, "events": events, "outputs_json": "{}"}));
+        }
+        let failed = steps.last().map_or("", String::as_str);
+        // One while it runs, for what it changes by then, and one as it fails.
+        for events in [json!([]), json!([event(failed, FAILURE)])] {
+            feedback.push(json!({"elapsed_s": 1.0, "events": events, "outputs_json": "{}"}));
+        }
+        let step = failed.split('_').next().unwrap_or_default();
+        let result = json!({"outcome": 1, "failed_node": failed, "failed_step_id": step,
+                            "failure_reason": self.reason, "failure_code": self.code,
+                            "diagnostics_json": "[]", "elapsed_s": 1.0, "cause": 0,
+                            "outputs_json": "{}"});
+        (feedback, result)
+    }
 }
 
 /// Types by name, and nodes.
@@ -761,7 +840,7 @@ fn with_actions(
     actions: BTreeMap<String, Run>,
     motion: Option<&Motion>,
 ) -> FakeRobot {
-    let tf = robot.tf();
+    let (tf, topics) = (robot.tf(), robot.topics());
     if let Some(motion) = motion.cloned() {
         for planner in [motion.planner.clone(), motion.route.clone()]
             .into_iter()
@@ -789,32 +868,82 @@ fn with_actions(
         }
     }
     for (name, run) in actions {
-        let status = GoalStatus::from(run.status);
         let motion = motion.cloned().filter(|m| m.action == name);
-        let tf = Arc::clone(&tf);
+        let (tf, topics) = (Arc::clone(&tf), Arc::clone(&topics));
         robot = robot.with_action(&name, move |goal| {
-            let mut step = ScriptedRun::default().step;
-            let mut on_end = None;
-            if let Some(motion) = motion.as_ref().filter(|_| status == GoalStatus::Succeeded) {
-                // Moved as the mission ends, not as it starts: a stop half way leaves it put.
-                let (motion, tf, goal) = (motion.clone(), Arc::clone(&tf), goal.clone());
-                // An endless or unreadable time is the default step, not a panic.
-                step = Duration::try_from_secs_f64(motion.seconds.max(0.0)).unwrap_or(step);
-                on_end = Some(OnEnd(Arc::new(move || motion.apply(&tf, &goal))));
-            }
-            ScriptedRun {
-                feedback: run.feedback.clone(),
-                result: Ok(GoalResult {
-                    status,
-                    result: run.result.clone(),
-                }),
-                step,
-                on_end,
-                ..ScriptedRun::default()
-            }
+            run.runs(motion.as_ref(), (&tf, &topics), goal)
         });
     }
     robot
+}
+
+impl Run {
+    /// How a goal goes: as the file says, moving the robot as `motion` reads the plan.
+    fn runs(
+        &self,
+        motion: Option<&Motion>,
+        (tf, topics): (&Arc<Mutex<TfBuffer>>, &Arc<Topics>),
+        goal: &Value,
+    ) -> ScriptedRun {
+        // An endless or unreadable time is the default step, not a panic.
+        let seconds = motion.map(|m| m.seconds.max(0.0));
+        let step = seconds
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+            .unwrap_or(ScriptedRun::default().step);
+        let failing = self.fails.as_ref().map(|f| (f, f.steps(goal)));
+        let set = |messages: &BTreeMap<String, Value>| {
+            let (topics, messages) = (Arc::clone(topics), messages.clone());
+            move || {
+                for (topic, message) in &messages {
+                    topics.set(topic, message.clone());
+                }
+            }
+        };
+        let mut run = ScriptedRun {
+            feedback: self.feedback.clone(),
+            result: Ok(GoalResult {
+                status: GoalStatus::from(self.status),
+                result: self.result.clone(),
+            }),
+            step,
+            ..ScriptedRun::default()
+        };
+        // Moved as the mission ends, not as it starts: a stop half way leaves it put.
+        let mut moves = motion.filter(|_| self.status == Ended::Succeeded).cloned();
+        let mut until = None;
+        let mut leaves = set(&self.after);
+        match failing {
+            Some((fails, Some(mut steps))) => {
+                let (feedback, result) = fails.run(&steps);
+                (run.feedback, run.result) = (
+                    feedback,
+                    Ok(GoalResult {
+                        status: GoalStatus::Succeeded,
+                        result,
+                    }),
+                );
+                let (at, shows) = (steps.len(), set(&self.during));
+                run.on_feedback = Some(OnFeedback(Arc::new(move |number| {
+                    if number == at {
+                        shows();
+                    }
+                })));
+                moves = motion.cloned();
+                until = steps.pop();
+            }
+            // The step that would fail is not in this plan.
+            Some((_, None)) => leaves = set(&BTreeMap::new()),
+            None => set(&self.during)(),
+        }
+        let (tf, goal) = (Arc::clone(tf), goal.clone());
+        run.on_end = Some(OnEnd(Arc::new(move || {
+            if let Some(motion) = &moves {
+                motion.apply(&tf, &goal, until.as_deref());
+            }
+            leaves();
+        })));
+        run
+    }
 }
 
 /// A node's parameter services, answering from `params`; a set is refused, since the file is the
@@ -913,6 +1042,59 @@ mod tests {
             .unwrap()
             .build()
             .unwrap()
+    }
+
+    /// A robot whose picks fail with an empty hand, and its left fingers after each message of a
+    /// mission of `tree`.
+    async fn picks_and_drops(tree: &str) -> (Value, Vec<f64>) {
+        let robot: ScriptedRobot = toml::from_str(
+            r#"
+            [topics]
+            "/fingers" = { closed = 0.0 }
+            [actions."/run"]
+            status = "succeeded"
+            result = { outcome = 0 }
+            during = { "/fingers" = { closed = 0.5 } }
+            after = { "/fingers" = { closed = 0.8 } }
+            fails = { skill = "PickObject", reason = "it slipped", code = "moveit:-4" }
+            "#,
+        )
+        .unwrap();
+        let robot = robot.build().unwrap();
+        let goal = json!({"tree_xml": tree});
+        let wait = Duration::from_secs(1);
+        let mut run = robot.send_goal("/run", "x", goal, wait).await.unwrap();
+        let mut closed = Vec::new();
+        while run.feedback.recv().await.is_some() {
+            tokio::task::yield_now().await;
+            let message = robot.latest("/fingers", "x", wait).await.unwrap();
+            closed.push(message["closed"].as_f64().unwrap());
+        }
+        let result = run.result.await.unwrap().unwrap().result;
+        let message = robot.latest("/fingers", "x", wait).await.unwrap();
+        closed.push(message["closed"].as_f64().unwrap());
+        (result, closed)
+    }
+
+    #[tokio::test]
+    async fn a_mission_fails_at_the_first_step_of_the_skill_named() {
+        let tree = r#"<root><Sequence><SubTree ID="GoToTarget" name="s1_GoToPlace"/><SubTree
+            ID="PickObject" name="s2_PickObject"/><SubTree ID="PlaceInto" name="s3_PlaceInto"/>
+            </Sequence></root>"#;
+        let (result, closed) = picks_and_drops(tree).await;
+        assert_eq!(result["outcome"], 1);
+        assert_eq!(result["failed_step_id"], "s2");
+        assert_eq!(result["failure_reason"], "it slipped");
+        assert_eq!(result["failure_code"], "moveit:-4");
+        assert_eq!(
+            closed,
+            [0.0, 0.0, 0.5, 0.5, 0.8],
+            "closed while it picks, empty after"
+        );
+        let walk = r#"<root><SubTree ID="GoToPlace" name="s1_GoToPlace"/></root>"#;
+        let (result, closed) = picks_and_drops(walk).await;
+        assert_eq!(result["outcome"], 0, "a plan without a pick succeeds");
+        assert_eq!(closed, [0.0], "and closes no hand");
     }
 
     #[tokio::test]

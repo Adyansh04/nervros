@@ -193,6 +193,11 @@ async fn run(profile_path: &Path, args: &Args, out: &Path) -> Result<usize> {
             };
             live_through(&suite.past, suite_path, &run).context("writing the suite's past")?;
             for case in &cases {
+                let own = robot_of(case, suite_path, &args.robot, &suite)?;
+                let run = Run {
+                    robot: own.as_ref().unwrap_or(&robot),
+                    ..run.clone()
+                };
                 results.trials.push(run_trial(&run, case).await?);
                 results.save(out)?;
             }
@@ -238,6 +243,26 @@ async fn robot_for(
         return crate::live(profile).await;
     }
     scripted_robot(files, suite)
+}
+
+/// The robot of its own that a case asks for: its file laid over the run's.
+fn robot_of(
+    case: &Case,
+    suite_path: &Path,
+    files: &[PathBuf],
+    suite: &Suite,
+) -> Result<Option<Arc<dyn RobotPort>>> {
+    let Some(own) = &case.robot else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        !files.is_empty(),
+        "case {} has a scripted robot of its own: run the suite with --robot",
+        case.id
+    );
+    let folder = suite_path.parent().unwrap_or(Path::new("."));
+    let files: Vec<PathBuf> = files.iter().cloned().chain([folder.join(own)]).collect();
+    scripted_robot(&files, suite).map(Some)
 }
 
 /// The robot `files` describe, whose world model saw what the suite's past says.
@@ -367,6 +392,7 @@ fn prepare(out: &Path) -> Result<()> {
 }
 
 /// One arm's round of the suite.
+#[derive(Clone)]
 struct Run<'a> {
     profile_path: &'a Path,
     profile: &'a Profile,
