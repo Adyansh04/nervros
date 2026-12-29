@@ -11,6 +11,7 @@ use super::store::{Saved, Store};
 use super::{api, engine, host::RobotHost, skills};
 use crate::job::envelope::{DEFAULT_MINUTES, MAX_MINUTES};
 use crate::job::{Approval, Envelope, JobKind, Jobs};
+use crate::memory::worth::Kind;
 use crate::mission::Missions;
 use crate::mission::catalog::{Catalog, GO_TO_PLACE};
 use crate::tools::{Assessment, Risk, Status, Tool, ToolOutcome, ToolSpec};
@@ -210,7 +211,15 @@ impl ProgramTool {
             .store
             .list()
             .iter()
-            .map(|p| json!({"name": p.name, "runs": p.runs, "max_minutes": p.max_minutes}))
+            .map(|p| {
+                let tried = self.missions.tried(Kind::Program, &p.name, p.saved_s);
+                let mut kept =
+                    json!({"name": p.name, "runs": p.runs, "max_minutes": p.max_minutes});
+                if !tried.is_empty() {
+                    kept["tried"] = json!(tried.trim());
+                }
+                kept
+            })
             .collect();
         ToolOutcome::ok(json!({"kept": kept}))
     }

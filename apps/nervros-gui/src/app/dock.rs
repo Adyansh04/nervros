@@ -166,8 +166,9 @@ impl Gui {
     /// What the robot keeps from before: programs, taught skills, its missions and saved plans.
     fn library_tab(&mut self, ui: &mut egui::Ui) {
         let mut actions = Vec::new();
+        let trials = &self.agent.memory.kept.trials;
         if let Some(store) = &self.agent.programs {
-            crate::programs::show(ui, store, &self.agent.jobs, &mut actions);
+            crate::programs::show(ui, store, trials, &self.agent.jobs, &mut actions);
         }
         if let Some(catalog) = self
             .agent
@@ -175,7 +176,7 @@ impl Gui {
             .as_ref()
             .and_then(|m| m.cached_catalog())
         {
-            crate::taught::show(ui, &catalog, &mut actions);
+            crate::taught::show(ui, &catalog, trials, &mut actions);
         }
         let ledger = self.agent.missions.as_ref().and_then(|m| m.ledger());
         crate::history::show(ui, &mut self.records, ledger, &mut actions);

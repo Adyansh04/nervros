@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use serde_json::Value;
 
@@ -24,7 +25,10 @@ impl Missions {
         ran: &BTreeMap<String, Value>,
     ) {
         // A stop is the operator's, not the skill's failure.
-        if self.config.define_skill.is_none() || outcome == Outcome::Canceled {
+        if self.config.define_skill.is_none()
+            || self.taught_stay.load(Ordering::Relaxed)
+            || outcome == Outcome::Canceled
+        {
             return;
         }
         let Ok(catalog) = self.catalog().await else {

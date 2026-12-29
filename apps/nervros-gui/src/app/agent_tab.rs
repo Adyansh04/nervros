@@ -465,6 +465,9 @@ impl Gui {
                         .on_hover_text(said);
                 },
             );
+            let trials = &self.agent.memory.kept.trials;
+            let kind = nervros_core::memory::worth::Kind::Note;
+            crate::worth::line(ui, trials, kind, &n.id.to_string(), n.at);
         }
         if let Some(id) = forget {
             self.send(Command::Run {

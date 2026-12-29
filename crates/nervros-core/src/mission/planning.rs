@@ -145,6 +145,8 @@ impl Missions {
         let text = reply["catalog_json"].as_str().unwrap_or_default();
         let mut catalog =
             Catalog::parse(text).map_err(|e| format!("the skill catalog is malformed: {e}"))?;
+        let left_out = lock(&self.left_out);
+        catalog.skills.retain(|s| !left_out.contains(&s.name));
         for skill in &mut catalog.skills {
             let answers = self.config.checkpoint.is_some();
             skill.checkpoint.get_or_insert(answers);

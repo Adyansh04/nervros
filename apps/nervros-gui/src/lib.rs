@@ -18,6 +18,7 @@ mod taught;
 mod testkit;
 mod theme;
 mod toasts;
+mod worth;
 
 use std::path::PathBuf;
 

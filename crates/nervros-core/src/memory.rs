@@ -20,6 +20,7 @@ pub mod store;
 mod tests;
 mod views;
 mod world;
+pub mod worth;
 
 pub use clock::Period;
 pub(crate) use forget::ForgetTool;
@@ -55,6 +56,8 @@ pub struct Kept {
     pub ledger: Arc<Ledger>,
     /// The operator's standing rules.
     pub rules: Arc<Rules>,
+    /// What trials said of the skills, programs and notes kept.
+    pub trials: Arc<worth::Trials>,
 }
 
 impl Kept {
@@ -80,10 +83,12 @@ impl Kept {
     fn over(store: Arc<Store>, notes: Option<&Path>) -> rusqlite::Result<Self> {
         let journal = Journal::new(Arc::clone(&store))?;
         journal.prune(crate::now_s() - KEEP_S)?;
+        let trials = worth::Trials::new(Arc::clone(&store))?;
         Ok(Self {
-            notebook: Notebook::new(Arc::clone(&store), notes)?,
+            notebook: Notebook::new(Arc::clone(&store), Arc::clone(&trials), notes)?,
             ledger: Ledger::new(Arc::clone(&store))?,
             rules: Rules::new(Arc::clone(&store))?,
+            trials,
             journal,
             store,
         })

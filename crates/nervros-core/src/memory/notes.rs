@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use super::clock::{self, Period};
 use super::journal::Journal;
 use super::store::Store;
+use super::worth::{Kind, Trials};
 use crate::tools::{Assessment, Risk, Tool, ToolOutcome, ToolSpec};
 
 /// A note is a sentence or two, not a document.
@@ -86,16 +87,22 @@ pub struct Notebook {
     store: Arc<Store>,
     /// Those that hold or held, as the file has them: read by the window every frame.
     kept: Mutex<Vec<Note>>,
+    /// What trials showed of them.
+    trials: Arc<Trials>,
 }
 
 impl Notebook {
-    /// The notes in the robot's memory `store`. Those an earlier NervROS kept in the file `before`
-    /// are taken over, and the file goes.
+    /// The notes in the robot's memory `store`, told with what `trials` showed of them. Those an
+    /// earlier NervROS kept in the file `before` are taken over, and the file goes.
     ///
     /// # Errors
     ///
     /// The table cannot be made or read.
-    pub fn new(store: Arc<Store>, before: Option<&Path>) -> rusqlite::Result<Arc<Self>> {
+    pub fn new(
+        store: Arc<Store>,
+        trials: Arc<Trials>,
+        before: Option<&Path>,
+    ) -> rusqlite::Result<Arc<Self>> {
         store.db().execute_batch(SCHEMA)?;
         if let Some(file) = before.filter(|f| f.exists()) {
             let old: Vec<Note> = crate::persist::read_or_default(file);
@@ -116,6 +123,7 @@ impl Notebook {
         Ok(Arc::new(Self {
             store,
             kept: Mutex::new(kept),
+            trials,
         }))
     }
 
@@ -319,7 +327,8 @@ impl Notes for Notebook {
              it adds to this):"
                 .to_owned();
         for n in &notes {
-            let _ = write!(out, "\n- [{}] {}", n.id, n.said(now_s));
+            let tried = self.trials.told(Kind::Note, &n.id.to_string(), n.at);
+            let _ = write!(out, "\n- [{}] {}{tried}", n.id, n.said(now_s));
         }
         out
     }
@@ -487,8 +496,13 @@ mod tests {
         }
     }
 
+    fn in_store(store: Arc<Store>, before: Option<&Path>) -> Arc<Notebook> {
+        let trials = Trials::new(Arc::clone(&store)).unwrap();
+        Notebook::new(store, trials, before).unwrap()
+    }
+
     fn notebook() -> Arc<Notebook> {
-        Notebook::new(Store::in_memory().unwrap(), None).unwrap()
+        in_store(Store::in_memory().unwrap(), None)
     }
 
     /// The tool, after the operator said `words`.
@@ -508,7 +522,7 @@ mod tests {
     fn notes_are_kept_across_sessions_and_put_in_the_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.sqlite3");
-        let open = || Notebook::new(Store::open(&path, None).unwrap(), None).unwrap();
+        let open = || in_store(Store::open(&path, None).unwrap(), None);
         let first = open();
         assert_eq!(first.text(), "");
         let door = first
@@ -565,7 +579,7 @@ mod tests {
             r#"[{"id": 3, "text": "The kitchen door sticks.", "at": 1700000000}]"#,
         )
         .unwrap();
-        let notebook = Notebook::new(Store::in_memory().unwrap(), Some(&file)).unwrap();
+        let notebook = in_store(Store::in_memory().unwrap(), Some(&file));
         assert_eq!(notebook.current()[0].id, 3);
         assert!(!file.exists());
         let next = notebook.remember(&note("Another."), None).unwrap();

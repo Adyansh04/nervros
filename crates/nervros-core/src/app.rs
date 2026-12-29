@@ -561,6 +561,12 @@ pub fn open_memory(profile: &Profile, state: &Path) -> rusqlite::Result<Kept> {
     Kept::open(&memory_file(profile, state), &ledger, &notes)
 }
 
+/// The programs a robot keeps by name under the state folder `state`.
+#[must_use]
+pub fn open_programs(profile: &Profile, state: &Path) -> Arc<crate::program::Store> {
+    crate::program::Store::open(robot_file(profile, &state.join("quota.json"), "programs"))
+}
+
 /// Where the frames of a robot's cameras are kept under the state folder `state`.
 #[must_use]
 pub fn keyframes_dir(profile: &Profile, state: &Path) -> PathBuf {
@@ -657,8 +663,8 @@ pub struct StartOptions {
     pub state: Option<PathBuf>,
     /// Parts to do without, so an eval can say what each is worth: `critic`, `advisor`, `questions`
     /// (the harness's own), `checkpoints` (after each step), `measurements` (of a failed step),
-    /// `pictures` (of the past), `map-memory` (what the world model remembers), and tools by name
-    /// or pattern, such as `nav_*`.
+    /// `pictures` (of the past), `map-memory` (what the world model remembers), a skill of the robot
+    /// (`skill:PointAt`), and tools by name or pattern, such as `nav_*`.
     pub without: Vec<String>,
 }
 
@@ -790,9 +796,13 @@ fn missions(
     if unaided.measurements {
         m = m.without_measurements();
     }
+    if !unaided.skills.is_empty() {
+        m = m.without_skills(unaided.skills.clone());
+    }
     m = m
         .with_ledger(Arc::clone(&kept.ledger))
-        .with_rules(Arc::clone(&kept.rules));
+        .with_rules(Arc::clone(&kept.rules))
+        .with_trials(Arc::clone(&kept.trials));
     if let Some(c) = critic {
         m = m.with_critic(c);
     }
@@ -825,6 +835,9 @@ fn say_orphan(
     });
 }
 
+/// A skill of the robot among the parts an eval does without: `skill:PointAt`.
+const SKILL_PART: &str = "skill:";
+
 /// What the missions and the memory do without, for an eval.
 #[expect(
     clippy::struct_excessive_bools,
@@ -836,11 +849,16 @@ struct Unaided {
     measurements: bool,
     pictures: bool,
     map_memory: bool,
+    skills: Vec<String>,
 }
 
 impl Unaided {
     /// Takes the names of these parts out of `without`.
     fn take(without: &mut Vec<String>) -> Self {
+        let skills = without
+            .extract_if(.., |part| part.starts_with(SKILL_PART))
+            .map(|part| part[SKILL_PART.len()..].to_owned())
+            .collect();
         let mut named = |part: &str| {
             let before = without.len();
             without.retain(|p| p != part);
@@ -852,6 +870,7 @@ impl Unaided {
             measurements: named("measurements"),
             pictures: named("pictures"),
             map_memory: named("map-memory"),
+            skills,
         }
     }
 }
@@ -1203,6 +1222,12 @@ impl Parts {
         )?;
         check_rules(profile, &registry)?;
         leave_out(tools_out, &mut registry)?;
+        if let Some(m) = missions
+            .as_ref()
+            .filter(|_| registry.get("teach_skill").is_none())
+        {
+            m.leave_taught_alone();
+        }
         let inbox = improvement_inbox(profile, ledger, &llm, &registry, missions.as_ref());
         Ok(Self {
             registry,

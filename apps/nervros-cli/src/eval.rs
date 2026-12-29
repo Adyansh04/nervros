@@ -12,6 +12,8 @@ pub(crate) mod compare;
 mod report;
 #[cfg(feature = "ros")]
 pub(crate) mod run;
+#[cfg(feature = "ros")]
+pub(crate) mod worth;
 
 /// One version of the agent under test.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

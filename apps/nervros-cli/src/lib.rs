@@ -84,6 +84,11 @@ enum Command {
     /// a fresh session approving every request, and report which cases did what they expect.
     #[cfg(feature = "ros")]
     Eval(eval::run::Args),
+    /// Try whether a skill the robot was taught, a kept program or a note earns its place: run a
+    /// suite with it and without it, but the cases it was made from, and keep what that showed in
+    /// the robot's memory.
+    #[cfg(feature = "ros")]
+    Worth(eval::worth::Args),
     /// Say whether the runs in one folder did better or worse than those in another, or that the
     /// trials cannot tell, and which cases to run again then.
     Compare {
@@ -326,6 +331,8 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         #[cfg(feature = "ros")]
         Command::Eval(args) => eval::run::eval(&cli.profile, args).await,
+        #[cfg(feature = "ros")]
+        Command::Worth(args) => eval::worth::worth(&cli.profile, args).await,
         Command::Compare {
             before,
             after,

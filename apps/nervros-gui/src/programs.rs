@@ -2,6 +2,7 @@
 //! again or forget.
 
 use nervros_core::job::{JobKind, JobState, Jobs};
+use nervros_core::memory::worth::{Kind, Trials};
 use nervros_core::program::Store;
 use nervros_core::session::Command;
 use rerun::external::egui::{self, RichText};
@@ -11,8 +12,14 @@ use serde_json::json;
 use crate::chat::Action;
 use crate::theme;
 
-/// The running and kept programs.
-pub fn show(ui: &mut egui::Ui, store: &Store, jobs: &Jobs, actions: &mut Vec<Action>) {
+/// The running and kept programs, with what `trials` showed of those kept.
+pub fn show(
+    ui: &mut egui::Ui,
+    store: &Store,
+    trials: &Trials,
+    jobs: &Jobs,
+    actions: &mut Vec<Action>,
+) {
     ui.add_space(16.0);
     theme::section(ui, "Programs");
     let running: Vec<_> = jobs
@@ -105,6 +112,7 @@ pub fn show(ui: &mut egui::Ui, store: &Store, jobs: &Jobs, actions: &mut Vec<Act
                 .on_hover_text(&program.source);
             },
         );
+        crate::worth::line(ui, trials, Kind::Program, &program.name, program.saved_s);
     }
 }
 
@@ -150,6 +158,7 @@ mod tests {
                 runs: 3,
             })
             .unwrap();
+        let trials = Trials::new(nervros_core::memory::Store::in_memory().unwrap()).unwrap();
         let mut harness = egui_kittest::Harness::builder()
             .wgpu()
             .with_size(egui::vec2(380.0, 300.0))
@@ -157,7 +166,7 @@ mod tests {
                 egui::Frame::new()
                     .fill(theme::BG)
                     .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| show(ui, &store, &jobs, &mut Vec::new()));
+                    .show(ui, |ui| show(ui, &store, &trials, &jobs, &mut Vec::new()));
             });
         crate::testkit::style_for_tests(&harness.ctx);
         harness.run_steps(2);

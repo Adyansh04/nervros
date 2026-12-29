@@ -44,6 +44,7 @@ use self::plan::Compiled;
 use self::sanity::Critic;
 use crate::lock;
 use crate::memory::WorldMemory;
+use crate::memory::worth::{Kind, Trials};
 use crate::profile::{MissionConfig, Profile};
 use crate::session::{Event, SessionHandle};
 use crate::tools::Tool;
@@ -307,6 +308,10 @@ pub struct Missions {
     request: Mutex<String>,
     /// Failed steps are reported without what was measured over them.
     unmeasured: AtomicBool,
+    /// Skills kept from the planner, for an eval to say what they are worth.
+    left_out: Mutex<Vec<String>>,
+    /// The robot's taught skills stay as they are, however missions with them end.
+    taught_stay: AtomicBool,
     /// All they said in this session, the newest part of it.
     heard: Mutex<String>,
     /// What tools found for the request, the newest of it.
@@ -340,6 +345,8 @@ pub struct Missions {
     goals: OnceLock<Arc<goals::Goals>>,
     /// The operator's standing rules, which every plan keeps to.
     rules: OnceLock<Arc<rules::Rules>>,
+    /// What trials showed of the taught skills and the programs.
+    trials: OnceLock<Arc<Trials>>,
     /// The plans the operator is asked to approve, and the one they had changed.
     turned: Mutex<corrections::Turned>,
     /// Fixes proposed after a step failed again, when a model drafts them.
@@ -451,6 +458,8 @@ impl Missions {
             ledger: OnceLock::new(),
             request: Mutex::default(),
             unmeasured: AtomicBool::new(false),
+            left_out: Mutex::default(),
+            taught_stay: AtomicBool::new(false),
             heard: Mutex::default(),
             results: Mutex::default(),
             meant: Mutex::default(),
@@ -466,6 +475,7 @@ impl Missions {
             drafts: learn::Drafts::default(),
             goals: OnceLock::new(),
             rules: OnceLock::new(),
+            trials: OnceLock::new(),
             turned: Mutex::default(),
             inbox: OnceLock::new(),
         })
@@ -477,6 +487,21 @@ impl Missions {
         // Set once, at start-up.
         let _ = self.rules.set(rules);
         self
+    }
+
+    /// Tells of the taught skills and the programs what `trials` showed.
+    #[must_use]
+    pub fn with_trials(self: Arc<Self>, trials: Arc<Trials>) -> Arc<Self> {
+        // Set once, at start-up.
+        let _ = self.trials.set(trials);
+        self
+    }
+
+    /// What trials showed of the `kind` called `name`, made at `made_s`, as words behind it.
+    pub(crate) fn tried(&self, kind: Kind, name: &str, made_s: f64) -> String {
+        self.trials
+            .get()
+            .map_or_else(String::new, |t| t.told(kind, name, made_s))
     }
 
     /// Keeps finished missions in `ledger` from now on.
@@ -493,6 +518,20 @@ impl Missions {
     pub fn without_measurements(self: Arc<Self>) -> Arc<Self> {
         self.unmeasured.store(true, Ordering::Relaxed);
         self
+    }
+
+    /// Plans as if the robot had none of the skills called `names`, for an eval to say what they are
+    /// worth.
+    #[must_use]
+    pub fn without_skills(self: Arc<Self>, names: Vec<String>) -> Arc<Self> {
+        *crate::lock(&self.left_out) = names;
+        self
+    }
+
+    /// Keeps and forgets no taught skill, whatever becomes of the missions that use it: for an
+    /// agent that may not teach the robot, such as one that only tries what it was taught.
+    pub fn leave_taught_alone(&self) {
+        self.taught_stay.store(true, Ordering::Relaxed);
     }
 
     /// Asks `critic` about each plan the model makes, before the operator sees it.

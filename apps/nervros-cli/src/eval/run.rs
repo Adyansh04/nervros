@@ -36,7 +36,7 @@ const DRIFT_DEG: f64 = 15.0;
 #[derive(clap::Args)]
 pub(crate) struct Args {
     /// The suite, a TOML file of `[[case]]`s.
-    suite: PathBuf,
+    pub(super) suite: PathBuf,
     /// Only these cases, each by its id or by text that ids hold; the cases they need run with
     /// them.
     #[arg(long, value_delimiter = ',')]
@@ -51,11 +51,11 @@ pub(crate) struct Args {
     /// Run the routine role on each of these `models.toml` ids in turn, instead of the profile's
     /// chain, and compare them.
     #[arg(long, value_delimiter = ',')]
-    models: Vec<String>,
+    pub(super) models: Vec<String>,
     /// Also run each model without these parts, and compare it with the whole: `critic`,
     /// `advisor`, `questions` (the harness's own), `checkpoints`, `measurements`, `pictures` and
-    /// `map-memory` (of what it recalls), or tools by name or pattern, such as `program` or
-    /// `nav_*`, several with commas.
+    /// `map-memory` (of what it recalls), a skill of the robot (`skill:PointAt`), or tools by name
+    /// or pattern, such as `program` or `nav_*`, several with commas.
     /// Repeat it for another version.
     #[arg(long)]
     without: Vec<String>,
@@ -65,16 +65,83 @@ pub(crate) struct Args {
     /// Run against the robot these files describe, merged in order, instead of the live graph:
     /// models compared in seconds, without a simulator (`record` writes one).
     #[arg(long)]
-    robot: Vec<PathBuf>,
+    pub(super) robot: Vec<PathBuf>,
     /// Run against the live graph, approving every request the model makes and arming the agent:
     /// only on a simulator. Required when no `--robot` is given.
     #[arg(long, conflicts_with = "robot")]
     live: bool,
 }
 
+/// A run that says what one thing the robot keeps is worth: the cases with it and without it.
+pub(super) struct Pairing {
+    /// The part that stands for it: `skill:PointAt`, `program:count mugs`, `note:3`.
+    pub part: String,
+    /// What the run with it starts with, when it is of the robot's memory.
+    pub given: Option<Given>,
+    /// Parts both do without, so that neither makes the thing anew.
+    pub neither: Vec<String>,
+    /// Cases left out, by their ids.
+    pub not: Vec<String>,
+}
+
+/// Something of the robot's memory that a run can start with.
+pub(super) enum Given {
+    Note(nervros_core::memory::Note),
+    Program(nervros_core::program::Saved),
+}
+
+impl Pairing {
+    /// Puts the thing into the memory of `run`'s agent, unless its arm does without.
+    fn give(&self, run: &Run<'_>) -> Result<()> {
+        let Some(given) = &self.given else {
+            return Ok(());
+        };
+        if run.arm.without.contains(&self.part) {
+            return Ok(());
+        }
+        let state = run.state();
+        match given {
+            Given::Note(note) => nervros_core::app::open_memory(run.profile, &state)?
+                .notebook
+                .remember(note, None)
+                .map(drop),
+            Given::Program(program) => {
+                nervros_core::app::open_programs(run.profile, &state).save(program.clone())
+            }
+        }
+        .map_err(anyhow::Error::msg)
+    }
+}
+
 impl Args {
-    /// Each model whole and then without each set of parts.
-    fn arms(&self) -> Vec<Arm> {
+    /// Whether a run can be made of these.
+    fn check(&self) -> Result<()> {
+        if self.robot.is_empty() && !self.live {
+            anyhow::bail!(
+                "an eval approves every request the model makes and arms the agent: against the \
+                 live graph that moves whatever robot it reaches. Run it on a simulator with \
+                 --live, or on a scripted robot with --robot"
+            );
+        }
+        if let Some(part) = self.without.iter().find(|p| is_given(p)) {
+            anyhow::bail!("{part}: a run starts with nothing the robot keeps; `worth` tries that");
+        }
+        Ok(())
+    }
+
+    /// Where the report goes.
+    pub(super) fn out_dir(&self) -> PathBuf {
+        self.out.clone().unwrap_or_else(|| {
+            let stamp = nervros_core::unix_secs(std::time::SystemTime::now());
+            nervros_core::app::state_dir()
+                .join("evals")
+                .join(format!("eval-{stamp}"))
+        })
+    }
+
+    /// Each model whole and then without each set of parts; for a `pairing`, each with its thing
+    /// and then without it.
+    fn arms(&self, pairing: Option<&Pairing>) -> Vec<Arm> {
         let models: Vec<Option<String>> = if self.models.is_empty() {
             vec![None]
         } else {
@@ -83,9 +150,18 @@ impl Args {
         let parts = |text: &String| -> Vec<String> {
             text.split(',').map(|p| p.trim().to_owned()).collect()
         };
-        let sets: Vec<Vec<String>> = std::iter::once(Vec::new())
-            .chain(self.without.iter().map(parts))
-            .collect();
+        let sets: Vec<Vec<String>> = match pairing {
+            None => std::iter::once(Vec::new())
+                .chain(self.without.iter().map(parts))
+                .collect(),
+            Some(pairing) => {
+                let mut with = pairing.neither.clone();
+                with.extend(self.without.iter().flat_map(parts));
+                let mut without = with.clone();
+                without.push(pairing.part.clone());
+                vec![with, without]
+            }
+        };
         models
             .into_iter()
             .flat_map(|model| {
@@ -106,21 +182,22 @@ impl Args {
 /// The profile, the suite or the robot cannot be loaded, the report cannot be written, or a trial
 /// failed.
 pub(crate) async fn eval(profile_path: &Path, args: Args) -> Result<()> {
-    if args.robot.is_empty() && !args.live {
-        anyhow::bail!(
-            "eval approves every request the model makes and arms the agent: against the live \
-             graph that moves whatever robot it reaches. Run it on a simulator with --live, or on \
-             a scripted robot with --robot"
-        );
-    }
-    let out = args.out.clone().unwrap_or_else(default_out);
-    let failed = run(profile_path, &args, &out).await?;
+    let out = args.out_dir();
+    let trials = run(profile_path, &args, None, &out).await?;
+    let failed = trials.iter().filter(|t| !t.passed).count();
     anyhow::ensure!(failed == 0, "{failed} trial(s) failed");
     Ok(())
 }
 
-/// Runs the suite into `out`; how many trials failed.
-async fn run(profile_path: &Path, args: &Args, out: &Path) -> Result<usize> {
+/// Runs the suite into `out`, for a `pairing` with its thing and without it, and gives back every
+/// trial.
+pub(super) async fn run(
+    profile_path: &Path,
+    args: &Args,
+    pairing: Option<&Pairing>,
+    out: &Path,
+) -> Result<Vec<Trial>> {
+    args.check()?;
     let suite_path = args.suite.as_path();
     let (repeat, settle) = (usize::from(args.repeat), usize::from(args.settle));
     let text = std::fs::read_to_string(suite_path)
@@ -135,10 +212,14 @@ async fn run(profile_path: &Path, args: &Args, out: &Path) -> Result<usize> {
     }
     let mut cases = chosen(&suite, &args.only)
         .with_context(|| format!("the suite {}", suite_path.display()))?;
+    if let Some(pairing) = pairing {
+        cases.retain(|case| !pairing.not.contains(&case.id));
+        anyhow::ensure!(!cases.is_empty(), "every case asks what it was made from");
+    }
     let robot = robot_for(&profile, &args.robot, &suite).await?;
     prepare(out)?;
     let ledger = nervros_core::app::state_dir().join("quota.json");
-    let arms = args.arms();
+    let arms = args.arms(pairing);
     let provenance = Provenance {
         started: humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string(),
         nervros: checkout(),
@@ -192,6 +273,9 @@ async fn run(profile_path: &Path, args: &Args, out: &Path) -> Result<usize> {
                 round,
             };
             live_through(&suite.past, suite_path, &run).context("writing the suite's past")?;
+            if let Some(pairing) = pairing {
+                pairing.give(&run).context("giving the run what it tries")?;
+            }
             for case in &cases {
                 let own = robot_of(case, suite_path, &args.robot, &suite)?;
                 let run = Run {
@@ -211,7 +295,7 @@ async fn run(profile_path: &Path, args: &Args, out: &Path) -> Result<usize> {
         trials.len(),
         out.join("report.md").display()
     );
-    Ok(failed)
+    Ok(results.trials)
 }
 
 /// The suite's cases that `only` names, each of which tests something: a run of none, or of one
@@ -234,7 +318,7 @@ fn chosen<'a>(suite: &'a Suite, only: &[String]) -> Result<Vec<&'a Case>> {
 
 /// The live robot, once discovery and the cameras have had a moment; or, with `files`, the
 /// scripted robot they describe.
-async fn robot_for(
+pub(super) async fn robot_for(
     profile: &Profile,
     files: &[PathBuf],
     suite: &Suite,
@@ -408,15 +492,29 @@ struct Run<'a> {
 impl Run<'_> {
     /// The arm and the round as a file name.
     fn lane(&self) -> String {
-        let label = self.arm.label();
-        let plain = label.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "-");
-        format!("{plain}-{}", self.round)
+        lane(self.arm, self.round)
     }
 
     /// Where its agents keep their files, from one case to the next.
     fn state(&self) -> PathBuf {
-        self.out.join("state").join(self.lane())
+        state_of(self.out, self.arm, self.round)
     }
+}
+
+fn lane(arm: &Arm, round: usize) -> String {
+    let label = arm.label();
+    let plain = label.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "-");
+    format!("{plain}-{round}")
+}
+
+/// Where the agents of one round of `arm` in the run at `out` kept their files.
+pub(super) fn state_of(out: &Path, arm: &Arm, round: usize) -> PathBuf {
+    out.join("state").join(lane(arm, round))
+}
+
+/// Whether `part` is something a run starts with rather than a part of the agent.
+fn is_given(part: &str) -> bool {
+    part.starts_with("note:") || part.starts_with("program:")
 }
 
 /// An agent on `robot` as `arm` has it, its files in `state`.
@@ -429,7 +527,12 @@ fn start(
 ) -> Result<nervros_core::app::Agent> {
     let options = nervros_core::app::StartOptions {
         model: arm.model.clone(),
-        without: arm.without.clone(),
+        without: arm
+            .without
+            .iter()
+            .filter(|part| !is_given(part))
+            .cloned()
+            .collect(),
         state: Some(state.to_owned()),
         ..Default::default()
     };
@@ -706,14 +809,6 @@ fn notes(seen: &Seen) -> Vec<String> {
     notes
 }
 
-/// Where a run's report goes when `--out` is not given.
-fn default_out() -> PathBuf {
-    let stamp = nervros_core::unix_secs(std::time::SystemTime::now());
-    nervros_core::app::state_dir()
-        .join("evals")
-        .join(format!("eval-{stamp}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,7 +844,7 @@ mod tests {
         let arms = |line: &str| -> Vec<String> {
             let words = std::iter::once("eval").chain(line.split('/'));
             let args = <Line as clap::Parser>::try_parse_from(words).unwrap().args;
-            args.arms().iter().map(Arm::label).collect()
+            args.arms(None).iter().map(Arm::label).collect()
         };
         assert_eq!(
             arms("s.toml/--models/a,b/--without/critic/--without/nav_*, look"),

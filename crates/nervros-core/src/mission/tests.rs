@@ -212,6 +212,73 @@ async fn a_mission_is_kept_recalled_saved_by_name_and_run_again_and_gaps_are_log
     assert_eq!(ledger.gaps(1).unwrap()[0].nearest, "PlaceInto");
 }
 
+/// Which taught skills the robot was told to forget after `PickObject`, taught and kept, failed again
+/// and again, by an agent that may teach or one that may not.
+async fn forgotten_after_failures(may_teach: bool) -> Vec<Value> {
+    let taught = CATALOG.replacen(
+        r#""name": "PickObject","#,
+        r#""name": "PickObject", "learned": "kept","#,
+        1,
+    );
+    assert_ne!(taught, CATALOG);
+    let fake = Arc::new(
+        robot(ended(1, "s2", "no way there"))
+            .with_service("/x/catalog", move |_| Ok(json!({"catalog_json": taught})))
+            .with_service("/x/define", |_| Ok(json!({"ok": true})))
+            .with_service("/x/forget", |_| Ok(json!({"ok": true}))),
+    );
+    let profile = profile_with("define_skill = \"/x/define\"\nforget_skill = \"/x/forget\"");
+    let ledger = Ledger::in_memory().unwrap();
+    let now = crate::now_s();
+    for run in 0..4u8 {
+        let ago = 600.0 - 60.0 * f64::from(run);
+        let failed = MissionRecord {
+            id: format!("m{run}"),
+            started: now - ago,
+            ended: now - ago + 10.0,
+            outcome: "failure".to_owned(),
+            failed_step: "s1".to_owned(),
+            steps: vec![StepRecord {
+                id: "s1".to_owned(),
+                skill: "PickObject".to_owned(),
+                outcome: "failure".to_owned(),
+                ..StepRecord::default()
+            }],
+            ..MissionRecord::default()
+        };
+        ledger.record(&failed).unwrap();
+    }
+    let port: Arc<dyn RobotPort> = Arc::clone(&fake) as Arc<dyn RobotPort>;
+    let missions = Missions::new(&profile, Places::new(&profile, None), port)
+        .unwrap()
+        .with_ledger(Arc::clone(&ledger));
+    if !may_teach {
+        missions.leave_taught_alone();
+    }
+    let hash = missions.plan(steps(), By::Model).await.data["hash"].clone();
+    let started = missions.run(&json!({"hash": hash})).await;
+    assert_eq!(started.status, Status::Accepted, "{}", started.message);
+    let over = || {
+        let last = ledger.recent(1).unwrap_or_default();
+        last.first()
+            .is_some_and(|m| !m.hash.is_empty() && m.outcome == "failure")
+    };
+    eventually(over).await;
+    // The skills are settled right after the mission is written down.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let calls = fake.calls();
+    let forgotten = calls.into_iter().filter(|(name, _)| name == "/x/forget");
+    forgotten
+        .map(|(_, request)| request["name"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_taught_skill_that_keeps_failing_is_forgotten_but_never_in_a_trial() {
+    assert_eq!(forgotten_after_failures(true).await, [json!("PickObject")]);
+    assert!(forgotten_after_failures(false).await.is_empty());
+}
+
 #[tokio::test]
 async fn the_robots_own_missions_say_where_it_took_a_thing() {
     let robot: Arc<dyn RobotPort> = Arc::new(robot(ScriptedRun::default()));

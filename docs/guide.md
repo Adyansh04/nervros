@@ -530,6 +530,8 @@ uses it. The Library tab lists the taught skills, each with what it was taught f
 - Only its learnable leaves and the plain control nodes, each value a literal or one of the
   skill's arguments, within a time and size limit, and with the authority its leaves take.
 - A taught skill that fails more often than not over four runs is forgotten again.
+- `nervros-cli worth --skill PointAt <suite>` says whether it helps with other tasks too
+  ([Does it earn its place?](#does-it-earn-its-place)).
 
 </details>
 
@@ -1178,7 +1180,7 @@ nervros-cli --profile my.toml ask "What can you see?" --image frame.jpg
 | `replay` | Replays a session as it happened |
 | `review` | Reviews a run's objects against the profile's checklist: every object with an image index, or one (`--object`); `--replay` answers from the call logs, `--rules-only` re-runs the rules |
 | `review-photos` | Asks photos of real objects the checklist one at a time and scores the answers against their labels; paid calls, so `--max-usd` is required |
-| `eval`, `compare`, `case` | Runs test suites against the live robot or a scripted one, says whether one run did better than another, and keeps a session as a new case |
+| `eval`, `compare`, `worth`, `case` | Runs test suites against the live robot or a scripted one, says whether one run did better than another and whether a taught skill, a program or a note earns its place, and keeps a session as a new case |
 | `record` | Writes the live robot as a scripted robot for `eval --robot` |
 | `whoami` | Drafts the robot's self-description from the live robot into `<persona>.draft.md`; `--facts` prints what it gathered |
 | `models`, `skills`, `mcp` | Lists the model chains with today's counts, the skills, and the MCP tools to approve |
@@ -1288,6 +1290,27 @@ To settle it, run both versions on the cases that differ or waver, and compare a
 Each side is a run's folder or a folder of them, several with commas: `compare before,before-more
 after,after-more`. A case counts once however often it ran, and the cases of one `family` (the same
 request in other words) count as one request.
+
+#### Does it earn its place?
+
+A taught skill, a kept program or a note costs the model attention on every request, so it should help
+with more than the task it was made from. `worth` tries that: it runs a suite with the thing and
+without it, all but the cases that ask for what it was made from.
+
+```text
+$ nervros-cli --profile nervros.toml worth --skill PointAt eval/pointing.toml --live --repeat 5
+```
+
+- `--skill NAME`, `--program NAME` or `--note ID` names the thing; the rest is what `eval` takes, with
+  one model at most.
+- A skill's trials leave `teach_skill` out of both versions: the one without the skill does not teach
+  the robot another, and a failure in a trial makes the robot forget nothing.
+- It helps when more tasks are done with it than chance would give (p under 5 %). Trials in which no
+  task used it say nothing, and the command ends with an error.
+
+The robot's memory keeps the latest trial, and the window says it under the thing, beside its
+**Forget**: in green when it helps, in amber when no gain showed. Nothing is forgotten by itself. A
+thing taught, saved or noted anew is untried again.
 
 #### A session that went wrong becomes a case
 

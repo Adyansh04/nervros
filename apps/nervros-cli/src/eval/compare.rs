@@ -74,7 +74,7 @@ impl Pair {
 
 /// What a comparison says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
+pub(super) enum Verdict {
     Better,
     Worse,
     /// Any difference is smaller than the margin.
@@ -138,7 +138,7 @@ pub(super) fn unsettled(trials: &[Trial]) -> Vec<String> {
 /// Two versions over the cases both ran.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Comparison {
-    verdict: Verdict,
+    pub(super) verdict: Verdict,
     cases: usize,
     /// Mean pass rate of each, every case counting the same.
     before: f64,
