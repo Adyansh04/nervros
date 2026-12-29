@@ -715,6 +715,16 @@ impl Missions {
         }
     }
 
+    /// How many plans may follow a request's first failed mission: none when the operator said that a
+    /// failure is the end of it.
+    pub(super) fn replans(&self) -> usize {
+        if sanity::one_try(&lock(&self.request)) {
+            0
+        } else {
+            self.config.max_replans as usize
+        }
+    }
+
     /// Why the model may not plan for this request any more, or at all yet.
     fn may_plan(&self) -> Option<ToolOutcome> {
         if self.plan_failures.load(Ordering::SeqCst) >= MAX_PLAN_ATTEMPTS {
@@ -722,8 +732,8 @@ impl Missions {
                 "{MAX_PLAN_ATTEMPTS} plans in a row failed their checks; tell the operator what is missing instead"
             )));
         }
-        let failed = u32::try_from(lock(&self.run_failures).len()).unwrap_or(u32::MAX);
-        if failed > self.config.max_replans {
+        let failed = lock(&self.run_failures).len();
+        if failed > self.config.max_replans as usize {
             return Some(ToolOutcome::refused(format!(
                 "this request already failed {failed} times; tell the operator what went wrong instead of retrying"
             )));

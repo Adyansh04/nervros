@@ -202,11 +202,19 @@ impl Missions {
             next = if n > self.config.max_replans as usize {
                 "This request has failed too often: do not retry. Tell the operator what went \
                  wrong and what would help."
+            } else if n > self.replans() {
+                if let Some(guard) = self.guard.get() {
+                    guard.end_request(
+                        "the operator said that a failure ends this, and it failed: tell them what \
+                         went wrong, and wait for their word",
+                    );
+                }
+                "The operator said that a failure ends this: run nothing more. Find out why \
+                 (robot_state, look, log_tail) and tell them what went wrong and what would help."
             } else {
                 "Find out why (robot_state, look, log_tail) and say it in one sentence. If the \
-                 operator said what to do when it fails, such as to stop, do only that. If not, and \
-                 a changed plan can work, run it now: the operator approves it. Otherwise say what \
-                 is needed."
+                 operator said what to do when it fails, do only that. If not, and a changed plan \
+                 can work, run it now: the operator approves it. Otherwise say what is needed."
             };
         }
         if !evidence.unjudged.is_empty() {

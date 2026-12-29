@@ -447,6 +447,57 @@ pub fn repeat(request: &str) -> Option<Repeat> {
     Some(Repeat { every_min, times })
 }
 
+/// Words for what an operator wants done about a failure when they want nothing more tried.
+const ENDING: [&str; 6] = ["stop", "leave", "tell", "say", "report", "wait"];
+/// Words for trying something else, or the same again.
+const GOING_ON: [&str; 16] = [
+    "try", "retry", "again", "use", "look", "go", "take", "pick", "bring", "put", "place", "walk",
+    "search", "instead", "another", "other",
+];
+
+/// Whether the operator says that a failure is the end of it, as in "if that fails, stop there and
+/// tell me why" or "try it only once": another attempt is then theirs to ask for.
+#[must_use]
+pub fn one_try(request: &str) -> bool {
+    request.split(['.', '!', '?', ';', '\n']).any(|sentence| {
+        let words = words(sentence);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let has = |phrase: &[&str]| words.windows(phrase.len()).any(|w| w == phrase);
+        let no_more = [
+            &["not", "retry"][..],
+            &["t", "retry"],
+            &["never", "retry"],
+            &["no", "retries"],
+            &["not", "try", "again"],
+            &["t", "try", "again"],
+        ];
+        if no_more.iter().any(|p| has(p)) || (has(&["try"]) && has(&["once"])) {
+            return true;
+        }
+        // "If that fails, …", "if it does not work, …", "if you can't reach it, …".
+        let Some(when) = words
+            .iter()
+            .position(|w| matches!(*w, "if" | "when" | "should"))
+        else {
+            return false;
+        };
+        let after = &words[when + 1..];
+        let failed = |pair: &[&str]| {
+            matches!(pair[0], "fail" | "fails" | "failed" | "cannot")
+                || matches!(
+                    pair,
+                    ["not" | "t", "work" | "works" | "succeed"] | ["can", "not" | "t"]
+                )
+        };
+        let Some(at) = after.windows(2).position(failed) else {
+            return words[..when].last() == Some(&"stop")
+                && after.last().is_some_and(|w| w.starts_with("fail"));
+        };
+        let then = &after[at + 1..];
+        then.iter().any(|w| ENDING.contains(w)) && !then.iter().any(|w| GOING_ON.contains(w))
+    })
+}
+
 /// Tells the critic its job and the one answer it may give.
 pub const CRITIC_PREAMBLE: &str = "You check a robot's plan against what the operator asked, \
     before the operator approves it. Answer with one JSON object only: {\"verdict\": \"ok\" or \
@@ -781,6 +832,33 @@ mod tests {
         }
         for unknown in ["Go to R3 and pick it up", "Walk 2 m ahead and pick it up"] {
             assert_eq!(unnamed(unknown).as_deref(), Some("it"), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn an_operator_who_says_what_a_failure_ends_gives_one_try() {
+        for said in [
+            "Bring me the red mug. If that fails, stop there and tell me why.",
+            "Go to the bedroom; if it doesn't work, leave it.",
+            "If you can't reach it, tell me.",
+            "Pick up the mug and stop if it fails",
+            "Fetch the book, and if it fails do not try again.",
+            "Take the cup. Don't retry!",
+            "Try it once more",
+        ] {
+            assert!(one_try(said), "{said}");
+        }
+        for said in [
+            "Bring me the red mug.",
+            "If the left hand fails, try the right one.",
+            "If you cannot find it in the kitchen, look in the bedroom and tell me.",
+            "Tell me if the door is open.",
+            "Stop at the door if somebody is there.",
+            "Walk round the table once.",
+            "If it fails",
+            "",
+        ] {
+            assert!(!one_try(said), "{said}");
         }
     }
 

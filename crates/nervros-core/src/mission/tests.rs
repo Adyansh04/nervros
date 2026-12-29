@@ -13,12 +13,13 @@ use super::ledger::{Ledger, MissionRecord, StepRecord};
 use super::plan::Author as By;
 use super::sanity::Critic;
 use super::{advice, history, *};
+use crate::guard::{Decision, Guard, Policy};
 use crate::lock;
 use crate::mission::catalog::tests::CATALOG;
 use crate::places::Places;
 use crate::profile::Profile;
 use crate::session::{Command, Event, SessionHandle};
-use crate::tools::{Risk, Status, ToolOutcome};
+use crate::tools::{Risk, Status, ToolOutcome, ToolSpec};
 
 fn profile() -> Profile {
     profile_with("")
@@ -1318,6 +1319,44 @@ async fn a_failure_reports_the_step_and_limits_replans() {
         missions.plan(steps(), By::Model).await.status,
         Status::Refused
     );
+}
+
+#[tokio::test]
+async fn a_failure_ends_the_request_when_the_operator_says_so() {
+    let robot: Arc<dyn RobotPort> = Arc::new(robot(ended(1, "s2", "grasp slipped")));
+    let guard = Arc::new(Guard::new(Policy {
+        start_armed: true,
+        ..Policy::default()
+    }));
+    let missions = Missions::new(&profile(), Places::new(&profile(), None), robot)
+        .unwrap()
+        .with_guard(Arc::clone(&guard));
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let (events, _rx) = tokio::sync::broadcast::channel(64);
+    missions.attach(SessionHandle::for_tests(&tx, events.clone()));
+    let act = ToolSpec::new("nav_admin", "", json!({}), Risk::Motion);
+    let refused = || match guard.decide(&act, &json!({})) {
+        Decision::Deny(refusal) => Some(refusal.rule),
+        _ => None,
+    };
+    "Bring me the red mug. If that fails, stop there and tell me why."
+        .clone_into(&mut lock(&missions.request));
+    let hash = missions.plan(steps(), By::Model).await.data["hash"].clone();
+    missions.run(&json!({"hash": hash})).await;
+    let text = report_from(&mut commands).await;
+    assert!(text.contains("run nothing more"), "{text}");
+    assert_eq!(refused(), Some("request_over"));
+    // Their next word is a new request.
+    let text = "Try again.".to_owned();
+    events.send(Event::User { turn: 2, text }).unwrap();
+    let begun = async {
+        while refused().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), begun)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

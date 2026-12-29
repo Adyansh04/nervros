@@ -557,7 +557,7 @@ impl Missions {
         // run again: its goals wait for the operator too.
         let may_go_on = ended.fault.is_none()
             && ended.outcome != Outcome::Canceled
-            && lock(&self.run_failures).len() <= self.config.max_replans as usize;
+            && lock(&self.run_failures).len() <= self.replans();
         let (id, counted, seen) = (id.to_owned(), ended.fault.is_none(), seen.clone());
         // Both write the goals file.
         let settled = tokio::task::spawn_blocking(move || {

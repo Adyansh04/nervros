@@ -641,6 +641,9 @@ impl Missions {
                         },
                     ) => {
                         me.hear(&text);
+                        if let Some(guard) = me.guard.get() {
+                            guard.begin_request();
+                        }
                         let mut request = lock(&me.request);
                         let said = request.trim_end_matches([' ', '.', '!']).len();
                         request.truncate(said);
@@ -649,6 +652,9 @@ impl Missions {
                     }
                     Ok(Event::User { text, .. }) => {
                         me.hear(&text);
+                        if let Some(guard) = me.guard.get() {
+                            guard.begin_request();
+                        }
                         *lock(&me.request) = text;
                         me.said.fetch_add(1, Ordering::SeqCst);
                         me.plan_failures.store(0, Ordering::SeqCst);
