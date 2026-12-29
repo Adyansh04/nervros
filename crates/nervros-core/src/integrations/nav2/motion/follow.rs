@@ -654,12 +654,17 @@ impl Motions {
         })
     }
 
-    /// Follows a target until the time is over or it has stopped, as `wanted` says.
+    /// Follows a target until the time is over or it has stopped, as `wanted` says: where it was
+    /// last seen.
     ///
     /// # Errors
     ///
     /// It is lost, Nav2 finds no way to it, or the mission was stopped.
-    pub(super) async fn follow(&self, wanted: Wanted<'_>, ctl: &Control) -> Result<(), Failed> {
+    pub(super) async fn follow(
+        &self,
+        wanted: Wanted<'_>,
+        ctl: &Control,
+    ) -> Result<Option<Point>, Failed> {
         let mut eyes = Eyes::open(self, wanted.target).await?;
         let followed = self.pursue(&mut eyes, wanted, ctl).await;
         eyes.close().await;
@@ -671,7 +676,7 @@ impl Motions {
         eyes: &mut Eyes,
         wanted: Wanted<'_>,
         ctl: &Control,
-    ) -> Result<(), Failed> {
+    ) -> Result<Option<Point>, Failed> {
         let label = format!("behind {}", wanted.target);
         let _shown = self.show(&label, &[]);
         let mut pursuit = Pursuit::new(wanted.distance_m);
@@ -716,7 +721,7 @@ impl Motions {
                 pursuit.now_s >= wanted.seconds || (wanted.until_it_stops && pursuit.has_stopped());
             if over {
                 legs.halt().await?;
-                return Ok(());
+                return Ok(pursuit.seen.map(|(at, _)| at));
             }
             if pursuit.unseen_s() > self.config.follow.lost_s {
                 legs.halt().await?;
@@ -1051,7 +1056,8 @@ mod tests {
             .run(&args("cart", "2.5"), &Control { stop, paused })
             .await;
         target.await.unwrap();
-        assert_eq!(done, Ok(BTreeMap::new()));
+        let last_seen = BTreeMap::from([("target_at".to_owned(), "5.0;0.0".to_owned())]);
+        assert_eq!(done, Ok(last_seen));
         // The newer walk took the first one's place; only the last had to be cancelled.
         let ends: Vec<f64> = sent(&fake, "/navigate_to_pose")
             .iter()

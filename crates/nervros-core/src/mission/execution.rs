@@ -303,6 +303,7 @@ impl Missions {
             .await;
         let unjudged = times.unjudged(&compiled);
         let outputs = outputs_of(&result);
+        let found = said_found(&outputs);
         let ended = summarise(result, started.elapsed().as_secs_f64());
         let measured = self.measured_at(&compiled, &ended, measuring).await;
         drop(held);
@@ -365,7 +366,7 @@ impl Missions {
         // A job hears its mission end from the event; the report, and the failures it counts
         // against the model's request, are the model's.
         if reported == Reported::ToModel {
-            let evidence = (before, passed_over, unjudged, measured, began_s);
+            let evidence = (before, found, passed_over, unjudged, measured, began_s);
             self.tell_model(&id, &compiled, &ended, evidence, for_goal)
                 .await;
         }
@@ -402,8 +403,9 @@ impl Missions {
         id: &str,
         compiled: &Compiled,
         ended: &Ended,
-        (before, passed_over, unjudged, measured, began_s): (
+        (before, found, passed_over, unjudged, measured, began_s): (
             camera::Frames,
+            Vec<String>,
             Vec<String>,
             Vec<String>,
             Vec<String>,
@@ -454,6 +456,7 @@ impl Missions {
             story: &story,
             moves: &moves,
             camera: &camera.lines,
+            found: &found,
             passed_over: &passed_over,
             unjudged: &unjudged,
             measured: &measured,
@@ -927,6 +930,16 @@ fn outputs_of(result: &Result<GoalResult, RosError>) -> serde_json::Map<String, 
         .as_ref()
         .map(|r| handed_on(&r.result["outputs_json"]))
         .unwrap_or_default()
+}
+
+/// What the steps handed on as the model reads it, `s1_target_id = O17` each.
+fn said_found(outputs: &serde_json::Map<String, Value>) -> Vec<String> {
+    let said = |(key, value): (&String, &Value)| {
+        value
+            .as_str()
+            .map(|v| format!("{key} = {}", crate::tools::world_label(v)))
+    };
+    outputs.iter().filter_map(said).collect()
 }
 
 /// The keys and values in an `outputs_json`; none where it holds none.

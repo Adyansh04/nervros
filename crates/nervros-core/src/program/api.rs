@@ -157,7 +157,7 @@ fn register_skill(engine: &mut Engine, host: &Arc<dyn Host>, skill: &SkillCall) 
             },
         );
     }
-    // ExploreBuilding() takes nothing: approved as a skill it ran, it then failed as no function.
+    // For a skill that takes nothing; any other says which argument it misses.
     let (h, name) = (Arc::clone(host), skill.name.clone());
     engine.register_fn(&skill.name, move || -> Fallible {
         to_dynamic(h.run(&name, json!({})))

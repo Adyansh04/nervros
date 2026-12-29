@@ -837,7 +837,6 @@ impl Missions {
         self.robot.transform(map, base).ok().map(|t| t.planar())
     }
 
-    /// The executor's state and the world model now, read together.
     /// What [`observe`](Self::observe) reads, and where the robot is to stand for those rooms of
     /// `predicates` that it is not in.
     pub(super) async fn observe_for(&self, predicates: &[String]) -> Observed {
@@ -850,6 +849,7 @@ impl Missions {
         seen
     }
 
+    /// The executor's state and the world model now, read together.
     pub(crate) async fn observe(&self) -> Observed {
         let world = self.profile.world.as_ref();
         // Read together: with the world model down, each waits its full time.

@@ -179,6 +179,37 @@ impl Motions {
         self.send(types, goal, ctl, Some(&again)).await.map(|_| ())
     }
 
+    /// Walks through `places`, separated by commas, without stopping at them, and stops at the last.
+    async fn walk_route(&self, places: &str, ctl: &Control) -> Result<(), Failed> {
+        let route = self.route(places).await?;
+        let through: Vec<(f64, f64)> = route.iter().map(|&(x, y, _)| (x, y)).collect();
+        let _shown = self.show(&format!("through {places}"), &through);
+        // Nav2 ends a route at once when the robot already stands at its end, as a round
+        // does: such a route walks the rest first, then back to its end.
+        let (way, end) = match route.split_last() {
+            Some((&(x, y, yaw), rest))
+                if !rest.is_empty()
+                    && self
+                        .here()
+                        .is_some_and(|(hx, hy, _)| (x - hx).hypot(y - hy) < ROUND_M) =>
+            {
+                (rest.to_vec(), Some((x, y, yaw)))
+            }
+            _ => (route, None),
+        };
+        let poses: Vec<Value> = way
+            .into_iter()
+            .map(|(x, y, yaw)| self.pose(x, y, yaw))
+            .collect();
+        let goal = self.shapes.route(poses);
+        self.send(THROUGH_POSES, goal, ctl, Some(&route_left))
+            .await?;
+        if let Some((x, y, yaw)) = end {
+            self.walk(self.pose(x, y, yaw), ctl).await?;
+        }
+        Ok(())
+    }
+
     /// Walks to `goal` by the way the robot's route graph gives: through points along it, with
     /// Nav2's planner between them, so that the walk goes round what the graph does not know of and
     /// keeps Nav2's recoveries, which tracking the route's own path does not.
@@ -637,7 +668,8 @@ impl NativeSkill for Native {
                         {"name": "until", "type": "string", "enum": ["told", IT_STOPS],
                          "description": "told: until the operator stops the robot or the time is over; it_stops: also once the target has walked and then stood still for a while"},
                     ]),
-                    json!([]),
+                    json!([{"name": "target_at", "type": "string",
+                            "description": "Where on the map the target was last seen, x;y in metres."}]),
                     json!([]),
                     base,
                     FOLLOW_S + FOLLOW_SPARE_S,
@@ -767,30 +799,7 @@ impl NativeSkill for Native {
                 Ok(BTreeMap::from([("target_id".to_owned(), id)]))
             }
             Kind::WalkRoute => {
-                let route = m.route(arg("places")).await?;
-                let through: Vec<(f64, f64)> = route.iter().map(|&(x, y, _)| (x, y)).collect();
-                let _shown = m.show(&format!("through {}", arg("places")), &through);
-                // Nav2 ends a route at once when the robot already stands at its end, as a round
-                // does: such a route walks the rest first, then back to its end.
-                let (way, end) = match route.split_last() {
-                    Some((&(x, y, yaw), rest))
-                        if !rest.is_empty()
-                            && m.here()
-                                .is_some_and(|(hx, hy, _)| (x - hx).hypot(y - hy) < ROUND_M) =>
-                    {
-                        (rest.to_vec(), Some((x, y, yaw)))
-                    }
-                    _ => (route, None),
-                };
-                let poses: Vec<Value> = way
-                    .into_iter()
-                    .map(|(x, y, yaw)| m.pose(x, y, yaw))
-                    .collect();
-                let goal = m.shapes.route(poses);
-                m.send(THROUGH_POSES, goal, ctl, Some(&route_left)).await?;
-                if let Some((x, y, yaw)) = end {
-                    m.walk(m.pose(x, y, yaw), ctl).await?;
-                }
+                m.walk_route(arg("places"), ctl).await?;
                 Ok(none)
             }
             Kind::TurnInPlace => {
@@ -842,7 +851,11 @@ impl NativeSkill for Native {
                     seconds: number(args, "seconds")?.clamp(0.0, FOLLOW_S),
                     until_it_stops: arg("until") == IT_STOPS,
                 };
-                m.follow(wanted, ctl).await.map(|()| none)
+                let seen = m.follow(wanted, ctl).await?;
+                Ok(seen
+                    .map(|(x, y)| ("target_at".to_owned(), format!("{x:.1};{y:.1}")))
+                    .into_iter()
+                    .collect())
             }
         }
     }

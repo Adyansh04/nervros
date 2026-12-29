@@ -23,6 +23,8 @@ pub(super) struct Evidence<'a> {
     pub(super) moves: &'a [String],
     /// The cameras' check of the goals.
     pub(super) camera: &'a [String],
+    /// What its steps found and handed on.
+    pub(super) found: &'a [String],
     /// Steps that failed while the mission went on.
     pub(super) passed_over: &'a [String],
     /// Steps nobody could say did their work.
@@ -217,6 +219,9 @@ impl Missions {
                  can work, run it now: the operator approves it. Otherwise say what is needed."
             };
         }
+        if !evidence.found.is_empty() {
+            let _ = write!(report, " Its steps found: {}.", evidence.found.join("; "));
+        }
         if !evidence.unjudged.is_empty() {
             let _ = write!(
                 report,
@@ -277,15 +282,14 @@ impl Missions {
         self.changes(since_s, &[]).await
     }
 
-    /// Objects but `leave_out` that moved or went missing since `since_s`, at most
+    /// Objects but `leave_out` that moved or went missing for good since `since_s`, at most
     /// [`MOST_CHANGES`] lines and the rest counted.
     async fn changes(&self, since_s: f64, leave_out: &[&str]) -> Result<Vec<String>, String> {
         let all = self.world.events("", since_s, CHANGE_EVENTS).await?;
         // The newest come back: at the cap, older moves may be missing from the lines.
         let capped = all.len() >= usize::try_from(CHANGE_EVENTS).unwrap_or(usize::MAX);
-        let events: Vec<Value> = all
+        let events: Vec<Value> = check::lasting(all)
             .into_iter()
-            .filter(|e| matches!(e["kind"].as_str(), Some("moved" | "missing")))
             .filter(|e| !leave_out.contains(&e["id"].as_str().unwrap_or_default()))
             .collect();
         let mut lines = check::story(&events, self.robot().ros_now_s());

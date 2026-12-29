@@ -258,7 +258,7 @@ whether the balance controller is active, with some hysteresis, and says why in 
   the step's key. The reference executor's `GoToTarget` hands on `target_id`, and `FindInView`
   the `object_id` the detector reports what it found under. `ExecuteMission`'s result carries
   what the steps handed on as `outputs_json`, `{"s2_object_id": "mug"}`, which programs and
-  searches read.
+  searches read, and the mission's report tells the model.
 - **Needs and effects.** The planner understands these predicates in `requires` and `effects`:
   - `near(x)`: within about 0.6 m of object or room `x`, judged only for ids the world model
     knows;

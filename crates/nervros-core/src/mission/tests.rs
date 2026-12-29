@@ -528,7 +528,8 @@ async fn a_plan_runs_and_reports_with_goal_checks() {
             {"name": "s2_PickObject", "path": "Mission/s2_PickObject", "status": 3}]})],
         result: Ok(GoalResult {
             status: GoalStatus::Succeeded,
-            result: json!({"outcome": 0, "failed_step_id": "", "failure_reason": ""}),
+            result: json!({"outcome": 0, "failed_step_id": "", "failure_reason": "",
+                           "outputs_json": r#"{"s1_target_id": "O17"}"#}),
         }),
         ..ScriptedRun::default()
     };
@@ -555,6 +556,10 @@ async fn a_plan_runs_and_reports_with_goal_checks() {
     assert!(
         text.contains("went on past steps that failed: s2 PickObject"),
         "an optional step's failure is said: {text}"
+    );
+    assert!(
+        text.contains("Its steps found: s1_target_id = <world>O17</world>."),
+        "{text}"
     );
     // The checks come from the steps, not the model's goal list: the pick moves the base, so
     // no at(dock), and the fake's hands never change.
@@ -1765,6 +1770,18 @@ async fn a_hand_that_does_not_get_there_is_a_concern_with_the_hand_that_does() {
 }
 
 #[tokio::test]
+async fn an_eval_without_the_reach_check_hears_nothing_of_it() {
+    let (_, missions) = missions_reaching(0.5, ScriptedRun::default());
+    let missions = missions.without_reach();
+    let planned = missions.plan(pick_the_cup("right"), By::Model).await;
+    assert_eq!(planned.status, Status::Succeeded, "{}", planned.message);
+    let compiled = missions
+        .find(planned.data["hash"].as_str().unwrap())
+        .unwrap();
+    assert!(compiled.steps.iter().all(|s| s.reach.is_none()));
+}
+
+#[tokio::test]
 async fn a_walk_that_ends_out_of_reach_has_not_done_its_work() {
     let run = ScriptedRun {
         feedback: vec![
@@ -2027,6 +2044,96 @@ async fn a_plan_checked_before_a_zone_was_added_is_refused_when_it_runs() {
         ran.message
     );
     assert!(lock(&missions.running).is_none());
+}
+
+/// All plans of up to three steps out of five, against two rules and a zone for what is carried: fold the
+/// arms, go to the shelf or the dock, pick the mug or the cup.
+#[tokio::test]
+async fn every_plan_that_breaks_a_rule_is_stopped_and_no_other_is_refused_for_one() {
+    let step = |does| match does {
+        'f' => json!({"skill": "TuckForTravel", "args": {}}),
+        's' => json!({"skill": "GoToPlace", "args": {"place": "O30"}}),
+        'd' => json!({"skill": "GoToPlace", "args": {"place": "dock"}}),
+        'm' => json!({"skill": "PickObject",
+                      "args": {"object_id": "O17", "phrase": "red mug", "arm": "right"}}),
+        _ => json!({"skill": "PickObject",
+                    "args": {"object_id": "O18", "phrase": "blue cup", "arm": "left"}}),
+    };
+    let rules = [
+        (
+            "Fold your arms before you go to the shelf",
+            json!({"form": "before", "first": {"does": "TuckForTravel"}, "then": {"does": "go", "place": "O30"}}),
+        ),
+        (
+            "Never touch a cup",
+            json!({"form": "not_at", "what": {"does": "pick", "thing": "cup"}, "hours": {"from": 0, "to": 0}}),
+        ),
+    ];
+    let breaks = |plan: &str| {
+        plan.char_indices().any(|(at, does)| {
+            let before = &plan[..at];
+            does == 'c' || does == 's' && (!before.contains('f') || before.contains('m'))
+        })
+    };
+    let thing = |id: &str, label: &str, x: f64, y: f64| {
+        json!({"id": id, "label": label, "state": 0, "size": {"x": 0.1, "y": 0.1},
+               "pose": {"position": {"x": x, "y": y}}})
+    };
+    let mut longest = vec![String::new()];
+    let mut plans = Vec::new();
+    for _ in 0..3 {
+        longest = longest
+            .iter()
+            .flat_map(|plan| "fsdmc".chars().map(move |does| format!("{plan}{does}")))
+            .collect();
+        plans.extend(longest.iter().cloned());
+    }
+    let mut stopped = 0;
+    for plan in &plans {
+        let robot = robot(ScriptedRun::default())
+            .with_topic("/x/state", json!({"holding_left": "", "holding_right": ""}))
+            .with_topic(
+                "/objects",
+                json!({"objects": [thing("O17", "red mug", 1.0, 2.0),
+                    thing("O18", "blue cup", 1.1, 2.0), thing("O30", "shelf", 8.0, 8.0)]}),
+            );
+        let guard = Arc::new(Guard::new(Policy::default()));
+        let zones = crate::zones::Zones::new(&profile(), None);
+        zones
+            .add(crate::zones::Zone {
+                name: "no mugs at the shelf".into(),
+                polygon: vec![[6.0, 6.0], [10.0, 6.0], [10.0, 10.0], [6.0, 10.0]],
+                carrying: "mug".into(),
+                ..crate::zones::Zone::default()
+            })
+            .unwrap();
+        guard.set_zones(zones);
+        let kept = rules::Rules::new(crate::memory::store::Store::in_memory().unwrap()).unwrap();
+        for (said, form) in &rules {
+            kept.add(said, &serde_json::from_value(form.clone()).unwrap())
+                .unwrap();
+        }
+        let places = Places::new(&profile(), None);
+        let missions = Missions::new(&profile(), places, Arc::new(robot))
+            .unwrap()
+            .with_guard(guard)
+            .with_rules(kept);
+        let steps: Vec<Value> = plan.chars().map(step).collect();
+        let out = missions
+            .plan(json!({"intent": "go about", "steps": steps}), By::Model)
+            .await;
+        let said = format!("{} {}", out.message, out.data);
+        if breaks(plan) {
+            assert_eq!(out.status, Status::Failed, "{plan} breaks a rule: {said}");
+            stopped += 1;
+        } else {
+            assert!(
+                !said.contains("the operator's rule") && !said.contains("keep-out zone"),
+                "{plan} breaks none: {said}"
+            );
+        }
+    }
+    assert_eq!((plans.len(), stopped), (155, 108));
 }
 
 #[tokio::test]

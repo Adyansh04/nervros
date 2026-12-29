@@ -308,6 +308,8 @@ pub struct Missions {
     request: Mutex<String>,
     /// Failed steps are reported without what was measured over them.
     unmeasured: AtomicBool,
+    /// Nothing is said of how well the hands get to what a plan is about.
+    unreached: AtomicBool,
     /// Skills kept from the planner, for an eval to say what they are worth.
     left_out: Mutex<Vec<String>>,
     /// The robot's taught skills stay as they are, however missions with them end.
@@ -458,6 +460,7 @@ impl Missions {
             ledger: OnceLock::new(),
             request: Mutex::default(),
             unmeasured: AtomicBool::new(false),
+            unreached: AtomicBool::new(false),
             left_out: Mutex::default(),
             taught_stay: AtomicBool::new(false),
             heard: Mutex::default(),
@@ -517,6 +520,13 @@ impl Missions {
     #[must_use]
     pub fn without_measurements(self: Arc<Self>) -> Arc<Self> {
         self.unmeasured.store(true, Ordering::Relaxed);
+        self
+    }
+
+    /// Judges no plan by how well the hands get to its things, for an eval to say what that is worth.
+    #[must_use]
+    pub fn without_reach(self: Arc<Self>) -> Arc<Self> {
+        self.unreached.store(true, Ordering::Relaxed);
         self
     }
 

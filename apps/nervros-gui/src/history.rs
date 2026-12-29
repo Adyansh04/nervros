@@ -1,4 +1,4 @@
-//! What the mission ledger keeps, in the Mission tab: the latest missions, each to open or run
+//! What the mission ledger keeps, in the Library tab: the latest missions, each to open or run
 //! again; plans saved by name, to run or forget; and the requests no skill could do.
 
 use std::sync::Arc;

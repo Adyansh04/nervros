@@ -1074,12 +1074,10 @@ fn compile_step<'c>(
         }
         None => lasting(skill, &ports).unwrap_or(skill.max_duration_s),
     };
-    // What later steps take goes under this step's own key, which their arguments name. A job
-    // reads what its mission found from the mission's end, so a job's steps hand on everything.
+    // What it finds goes under this step's own key: later steps' arguments name it, and the
+    // mission's end tells it.
     for output in &skill.outputs {
-        if author == Author::Job || taken.is_some_and(|t| t.contains(&output.name)) {
-            ports.push((output.name.clone(), format!("{{{id}_{}}}", output.name)));
-        }
+        ports.push((output.name.clone(), format!("{{{id}_{}}}", output.name)));
     }
     if !problems.is_empty() {
         return Err(problems);
@@ -1330,7 +1328,7 @@ fn derive(rule: &str, step: &Step, world: &World, links: &Links<'_>) -> Option<S
         .filter(|n| !n.is_empty());
     // In the executor's plain words: a world model's name may hold more.
     label
-        .or_else(|| Some(id.replace('_', " ")))
+        .or_else(|| Some(super::check::words_of(id)))
         .map(|w| to_phrase(&w))
         .filter(|w| !w.is_empty())
 }
@@ -1820,17 +1818,14 @@ mod tests {
     }
 
     #[test]
-    fn a_jobs_step_hands_on_what_it_finds_with_no_later_step() {
-        // A program's find() is a one-step look, and reads its answer from the mission's end.
+    fn a_step_hands_on_what_it_finds_with_no_later_step() {
         let p = plan(&json!([{"skill": "FindInView", "args": {"phrase": "red mug"}}]));
-        let job = compile(&p, &catalog_with_outputs(), &world(), Author::Job).unwrap();
+        let look = compile(&p, &catalog_with_outputs(), &world(), Author::Model).unwrap();
         assert!(
-            job.xml.contains(r#"object_id="{s1_object_id}""#),
+            look.xml.contains(r#"object_id="{s1_object_id}""#),
             "{}",
-            job.xml
+            look.xml
         );
-        let asked = compile(&p, &catalog_with_outputs(), &world(), Author::Model).unwrap();
-        assert!(!asked.xml.contains("object_id="), "{}", asked.xml);
     }
 
     #[test]
@@ -2281,17 +2276,19 @@ mod tests {
             .find(|a| a.name == "phrase")
             .unwrap()
             .default_from = Some("label(object_id)".to_owned());
-        let p = plan(
-            &json!([{"skill": "PickObject", "args": {"object_id": "red_block", "arm": "left"}}]),
-        );
-        let compiled = compile(&p, &c, &world(), Author::Model).unwrap();
-        assert!(
-            compiled
-                .xml
-                .contains(r#"object_id="red_block" phrase="red block""#),
-            "{}",
-            compiled.xml
-        );
+        // Which of several it is says nothing of what it looks like.
+        for id in ["red_block", "red_block_2"] {
+            let p =
+                plan(&json!([{"skill": "PickObject", "args": {"object_id": id, "arm": "left"}}]));
+            let compiled = compile(&p, &c, &world(), Author::Model).unwrap();
+            assert!(
+                compiled
+                    .xml
+                    .contains(&format!(r#"object_id="{id}" phrase="red block""#)),
+                "{}",
+                compiled.xml
+            );
+        }
     }
 
     #[test]

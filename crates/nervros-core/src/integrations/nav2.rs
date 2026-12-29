@@ -264,13 +264,13 @@ impl Integration for Nav2 {
     }
 }
 
-/// What of Nav2 runs, and whether its keepout filter reads the mask.
 /// The call that says whether Nav2's servers are active.
 pub(crate) fn asked(config: &Nav2Config) -> Asked {
     let service = config.name(&format!("{}/is_active", config.lifecycle_manager));
     (service, "std_srvs/srv/Trigger", serde_json::json!({}))
 }
 
+/// What of Nav2 runs, and whether its keepout filter reads the mask.
 pub(crate) async fn discover(config: &Nav2Config, robot: &dyn RobotPort) -> Vec<Check> {
     let mut out = Vec::new();
     let navigate = config.name("navigate_to_pose");

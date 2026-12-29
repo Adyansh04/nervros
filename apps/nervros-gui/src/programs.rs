@@ -1,4 +1,4 @@
-//! The Mission tab's programs: those running, each with Stop, and those kept by name, to run
+//! The Library tab's programs: those running, each with Stop, and those kept by name, to run
 //! again or forget.
 
 use nervros_core::job::{JobKind, JobState, Jobs};

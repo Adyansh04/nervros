@@ -663,8 +663,9 @@ pub struct StartOptions {
     pub state: Option<PathBuf>,
     /// Parts to do without, so an eval can say what each is worth: `critic`, `advisor`, `questions`
     /// (the harness's own), `checkpoints` (after each step), `measurements` (of a failed step),
-    /// `pictures` (of the past), `map-memory` (what the world model remembers), a skill of the robot
-    /// (`skill:PointAt`), and tools by name or pattern, such as `nav_*`.
+    /// `reach` (whether a hand gets to its thing), `pictures` (of the past), `map-memory` (what the
+    /// world model remembers), a skill of the robot (`skill:PointAt`), and tools by name or pattern,
+    /// such as `nav_*`.
     pub without: Vec<String>,
 }
 
@@ -796,6 +797,9 @@ fn missions(
     if unaided.measurements {
         m = m.without_measurements();
     }
+    if unaided.reach {
+        m = m.without_reach();
+    }
     if !unaided.skills.is_empty() {
         m = m.without_skills(unaided.skills.clone());
     }
@@ -847,6 +851,7 @@ struct Unaided {
     questions: bool,
     checkpoints: bool,
     measurements: bool,
+    reach: bool,
     pictures: bool,
     map_memory: bool,
     skills: Vec<String>,
@@ -868,6 +873,7 @@ impl Unaided {
             questions: named("questions"),
             checkpoints: named("checkpoints"),
             measurements: named("measurements"),
+            reach: named("reach"),
             pictures: named("pictures"),
             map_memory: named("map-memory"),
             skills,

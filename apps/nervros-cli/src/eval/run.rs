@@ -53,9 +53,9 @@ pub(crate) struct Args {
     #[arg(long, value_delimiter = ',')]
     pub(super) models: Vec<String>,
     /// Also run each model without these parts, and compare it with the whole: `critic`,
-    /// `advisor`, `questions` (the harness's own), `checkpoints`, `measurements`, `pictures` and
-    /// `map-memory` (of what it recalls), a skill of the robot (`skill:PointAt`), or tools by name
-    /// or pattern, such as `program` or `nav_*`, several with commas.
+    /// `advisor`, `questions` (the harness's own), `checkpoints`, `measurements`, `reach`,
+    /// `pictures` and `map-memory` (of what it recalls), a skill of the robot (`skill:PointAt`), or
+    /// tools by name or pattern, such as `program` or `nav_*`, several with commas.
     /// Repeat it for another version.
     #[arg(long)]
     without: Vec<String>,

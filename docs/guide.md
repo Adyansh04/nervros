@@ -147,8 +147,8 @@ The robot walks after the person or the thing its cameras see, at the distance y
 the profile says otherwise), and stands when it stands. It goes the way the target went, so it takes
 corners as you do, keeps to the slow zones and waits outside a keep-out zone you walk into.
 It ends when you say stop, when the time is over (ten minutes unless you give one), or, with "until it
-stops", once the target has walked and then stood still for ten seconds. If it loses you, it goes to where it last saw
-you and looks round; after a minute without you it gives up and says where that was.
+stops", once the target has walked and then stood still for ten seconds. If it loses you, it goes to
+where it last saw you and looks round; after a minute without you it gives up and says where that was.
 
 "Follow me" follows a person: with several in view it takes the nearest and keeps to that one by its
 place and its colours. Stay in view of the cameras while it starts.
@@ -369,7 +369,8 @@ The model gives the step an id and uses its answer in a later step:
   {"skill": "PickObject", "args": {"object_id": "{look.object_id}", "arm": "right"}}]}
 ```
 
-The plan card shows the id before its step: `look: FindInView(phrase=mug)`.
+The plan card shows the id before its step: `look: FindInView(phrase=mug)`. When the mission ends, the
+agent is told what every step found, whether a later one used it or not.
 
 <details>
 <summary>What the plan check requires</summary>
@@ -1067,7 +1068,7 @@ https://github.com/user-attachments/assets/f6f775ec-bd0e-4bad-a06e-e8f6f53a1375
 In a building it has never seen, the robot maps as it explores. SLAM draws the floor plan, the
 world model splits it into rooms and types each room from the objects it finds there, and the
 viewer shades in orange what the camera has yet to see. The plan is one step,
-`ExploreBuilding()`, approved once. The clip shows the first four minutes and the last one, four
+`ExploreBuilding(look_for=unseen)`, approved once. The clip shows the first four minutes and the last one, four
 times faster:
 
 ```text
@@ -1257,8 +1258,9 @@ $ nervros-cli --profile nervros.toml eval eval/apartment.toml --live --out eval-
 - `--models a,b` runs the suite on each model in turn and compares them.
 - `--without critic` also runs each model without a part of the agent, so the report says what the
   part is worth: `critic`, `advisor`, `questions` (the harness's own), `checkpoints`,
-  `measurements` (of a failed step), or tools by name or pattern (`program`, `nav_*`), several with
-  commas. Each `--without` adds one version. `stop` cannot be left out.
+  `measurements` (of a failed step), `reach` (whether a hand gets to its thing), `pictures` and
+  `map-memory` (of the past), or tools by name or pattern (`program`, `nav_*`), several with commas.
+  Each `--without` adds one version. `stop` cannot be left out.
 - `--settle n` then repeats only the cases on which the versions disagree, or that pass only
   sometimes, until each has n trials.
 

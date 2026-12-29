@@ -770,7 +770,6 @@ impl Integration for MoveIt {
     }
 }
 
-/// Whether `move_group` runs.
 /// The calls that say how MoveIt stands: its scene, and whether the arms touch something now.
 pub(crate) fn asked(config: &MoveItConfig) -> [Asked; 2] {
     let now = json!({"robot_state": {"is_diff": true}});
@@ -781,6 +780,7 @@ pub(crate) fn asked(config: &MoveItConfig) -> [Asked; 2] {
     ]
 }
 
+/// Whether `move_group` runs.
 pub(crate) async fn discover(config: &MoveItConfig, robot: &dyn RobotPort) -> Vec<Check> {
     let found = robot
         .graph_detail()

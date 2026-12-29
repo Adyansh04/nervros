@@ -7,6 +7,7 @@
 //! of what it stands on; the catalog how much nearer a skill brings the base itself.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use nervros_ros::Transform;
 use serde::Serialize;
@@ -287,8 +288,12 @@ pub(super) fn used_from<'s>(steps: &'s [PlannedStep], walk: &str) -> Option<&'s 
 }
 
 impl Missions {
-    /// What reaches are judged by now; none for a robot whose arms nothing models.
+    /// What reaches are judged by now; none for a robot whose arms nothing models, and none when an
+    /// eval does without them.
     pub(super) async fn reach(&self, seen: &Observed) -> Option<Reach> {
+        if self.unreached.load(Ordering::Relaxed) {
+            return None;
+        }
         let arm = self.config.checks.arm.clone()?;
         let hands = self.arms.get()?.reach().await?;
         Some(Reach::new(hands, Some(arm), seen))

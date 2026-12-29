@@ -1,6 +1,7 @@
 //! Goal checks after a mission reports success: the executor says the tree finished, these say
 //! whether the world agrees.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use serde::Serialize;
@@ -587,6 +588,35 @@ pub(crate) fn event_doubts(e: &Value) -> String {
     doubts
 }
 
+/// The moves and disappearances of `events` (`ObjectEvent`s of a time, oldest first) that still
+/// hold at their end: not of a thing found again since, nor of one that only turned up in that time.
+pub(crate) fn lasting(events: Vec<Value>) -> Vec<Value> {
+    let newcomers: HashSet<String> = events
+        .iter()
+        .filter(|e| text(e, "kind") == "appeared")
+        .map(|e| text(e, "id").to_owned())
+        .collect();
+    let mut found = HashSet::new();
+    let mut kept: Vec<Value> = events
+        .into_iter()
+        .rev()
+        .filter(|e| {
+            let id = text(e, "id");
+            let holds = match text(e, "kind") {
+                "removed" => return false,
+                "missing" => !found.contains(id),
+                kind => {
+                    found.insert(id.to_owned());
+                    kind == "moved"
+                }
+            };
+            holds && !newcomers.contains(id)
+        })
+        .collect();
+    kept.reverse();
+    kept
+}
+
 /// canopy's object history (`ObjectEvent`s, oldest first) as a line per object: "O12 mug:
 /// appeared 2 h ago in R2; went missing 1 h ago; removed 58 min ago". `now_s` is on the robot's
 /// clock, as the events' stamps are.
@@ -917,6 +947,26 @@ mod tests {
             content_words("the red bed, a glass"),
             ["red", "bed", "glass"]
         );
+    }
+
+    #[test]
+    fn what_came_and_went_or_was_found_again_is_no_change() {
+        let event = |id: &str, kind: &str| json!({"id": id, "label": "mug", "kind": kind});
+        let kept = lasting(vec![
+            event("O16", "missing"), // A chair somebody took.
+            event("O16", "removed"),
+            event("O20", "missing"),  // Found at its new place.
+            event("O61", "appeared"), // A glimpse no second look found.
+            event("O26", "missing"),  // Overlooked, then seen where it always stood.
+            event("O20", "moved"),
+            event("O61", "missing"),
+            event("O26", "seen_again"),
+        ]);
+        let told: Vec<_> = kept
+            .iter()
+            .map(|e| (text(e, "id"), text(e, "kind")))
+            .collect();
+        assert_eq!(told, [("O16", "missing"), ("O20", "moved")]);
     }
 
     #[test]

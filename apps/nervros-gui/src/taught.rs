@@ -1,4 +1,4 @@
-//! The Mission tab's taught skills: each skill the agent taught the robot, whether it has proven
+//! The Library tab's taught skills: each skill the agent taught the robot, whether it has proven
 //! itself yet, what it was taught for, and a way to forget it.
 
 use nervros_core::memory::worth::{Kind, Trials};
