@@ -126,6 +126,9 @@ pub struct KeyframesConfig {
     /// The longest side of a kept frame, px.
     #[serde(default = "default_keyframe_edge")]
     pub edge_px: u32,
+    /// What is blurred in a frame before it is kept: a label of the cameras' detectors, such as "person".
+    /// Only frames a detector has looked through are kept then.
+    pub blur: Option<String>,
 }
 
 fn default_keyframe_period() -> f64 {
@@ -919,7 +922,6 @@ impl Profile {
         self.world.as_ref().map_or("", |world| &world.robot)
     }
 
-    /// The zones' names are unique and each zone and speed usable, within the speeds allowed.
     /// Refuses a name NervROS itself sends to that the hard deny list forbids: these come from
     /// the profile, past every tool's check, and a typo such as a heartbeat named `rt/lowcmd`
     /// would otherwise go out.
@@ -979,6 +981,7 @@ impl Profile {
         Ok(())
     }
 
+    /// The zones' names are unique and each zone and speed usable, within the speeds allowed.
     fn check_zones(&self) -> Result<(), ProfileError> {
         let g = &self.geofence;
         let top_ok = g.top_speed_mps.is_none_or(|t| t.is_finite() && t > 0.0);

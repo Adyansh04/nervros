@@ -267,6 +267,7 @@ when TF says so. `forget` deletes those of a time or of a room.
 | `keep_h` | `24.0` | How long frames are kept, and how far back `when` looks at most. |
 | `max_mb` | `2000` | The most disk they take together; the oldest go first. |
 | `edge_px` | `640` | The longest side of a kept frame. |
+| `blur` | none | What is blurred past recognition in a frame before it is kept: a label the cameras' detectors use, such as `"person"`. Only frames a detector has looked through are kept then: with one that reads still frames, none from a walk. |
 
 ### `[segment]`
 
@@ -324,7 +325,7 @@ tool is there when its service is named:
 | Key | canopy's service | For |
 |---|---|---|
 | `history` | `canopy_msgs/srv/ObjectHistory` | What happened to each object: `recall`, `when`, and a failed mission's report. |
-| `view` | `GetView` | The best picture it kept of an object: `recall`, `search_views`, `changes`. |
+| `view` | `GetView` | The best picture it kept of an object: `recall`, `search_views`, `changes`, and a question's choices. |
 | `search_views` | `SearchViews` | A thing the map does not hold, looked for in the pictures it kept: `search_views`. |
 | `change_report`, `judge_change` | `ChangeReport`, `JudgeChange` | What is different since a time, and the operator's word on one change: `changes`. |
 | `tell_place` | `TellPlace` | Where the operator says a thing is: `tell_place`. |
@@ -936,7 +937,7 @@ The rest are the checks you would run yourself before blaming the model:
 
 | Tool | What it does |
 |---|---|
-| `ask` | The model asks the operator a question, with answers to choose from; one that names an object shows its picture from canopy's editor (`[editor]`). They choose, or answer in words. |
+| `ask` | The model asks the operator a question, with answers to choose from; one that names an object shows its picture (`[world] view`, or canopy's `[editor]` without it). They choose, or answer in words. |
 | `health_check` | The connection check, plus each camera's frame rate, whether the robot knows where it is on the map, the executor's state, and the known problems the playbooks check for. Returns what is wrong and what is fine. |
 | `why` | Explains the newest incident (within ten minutes), one by its id or its mission's, or checks the robot now; `list` lists the incidents. See [`[incidents]`](#incidents). |
 | `remember_finding` | Keeps a playbook the agent writes from a debugging session, checked as the profile's are; an `annotate` call. |

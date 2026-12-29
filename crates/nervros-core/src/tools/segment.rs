@@ -21,7 +21,8 @@ use crate::profile::{SegmentBackend, SegmentConfig};
 use crate::providers::Role;
 use crate::tools::{Risk, Tool, ToolOutcome, ToolSpec};
 use crate::vision::{
-    Camera, Cameras, Instance, PALETTE, SnapshotStore, badge, parse_detections, tint,
+    Camera, Cameras, Instance, PALETTE, SnapshotStore, badge, inside, outline, parse_detections,
+    tint,
 };
 
 /// The type of `[segment] service`.
@@ -295,41 +296,6 @@ enum View {
     Overlay,
 }
 
-pub(crate) fn inside(region: &Instance, x: u32, y: u32) -> bool {
-    let (bx, by, bw, bh) = region.bbox;
-    if x < bx || y < by || x >= bx.saturating_add(bw) || y >= by.saturating_add(bh) {
-        return false;
-    }
-    region
-        .mask
-        .as_ref()
-        .is_none_or(|m| m[((y - by) * bw + (x - bx)) as usize] != 0)
-}
-
-/// Pixels on a region's edge: inside, with a pixel one or two away along a row or a column that
-/// is not. Eight looks a pixel rather than the 25 of the whole square, for the same outline.
-fn edge(region: &Instance, x: u32, y: u32) -> bool {
-    const AROUND: [(i64, i64); 8] = [
-        (-1, 0),
-        (1, 0),
-        (0, -1),
-        (0, 1),
-        (-2, 0),
-        (2, 0),
-        (0, -2),
-        (0, 2),
-    ];
-    AROUND.iter().any(|(dx, dy)| {
-        match (
-            u32::try_from(i64::from(x) + dx),
-            u32::try_from(i64::from(y) + dy),
-        ) {
-            (Ok(nx), Ok(ny)) => !inside(region, nx, ny),
-            _ => true,
-        }
-    })
-}
-
 fn draw(frame: &RgbImage, regions: &[Instance], view: View) -> RgbImage {
     let mut img = frame.clone();
     if view == View::Cutout {
@@ -347,19 +313,7 @@ fn draw(frame: &RgbImage, regions: &[Instance], view: View) -> RgbImage {
         if view == View::Overlay {
             tint(&mut img, region, colour);
         }
-        let (bx, by, bw, bh) = region.bbox;
-        let mut top = None;
-        for y in by..(by + bh).min(img.height()) {
-            for x in bx..(bx + bw).min(img.width()) {
-                if inside(region, x, y) {
-                    top.get_or_insert((x, y));
-                    if edge(region, x, y) {
-                        img.put_pixel(x, y, Rgb(colour));
-                    }
-                }
-            }
-        }
-        if let Some((x, y)) = top {
+        if let Some((x, y)) = outline(&mut img, region, colour) {
             badge(
                 &mut img,
                 (i64::from(x), (i64::from(y) - 27).max(0)),

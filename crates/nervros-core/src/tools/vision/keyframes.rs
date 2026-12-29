@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use image::GrayImage;
-use nervros_ros::{RobotPort, Transform};
+use nervros_ros::{Frame, RobotPort, Transform};
 use tokio::task::JoinHandle;
 
-use super::{Camera, Cameras};
+use super::{Cameras, Instance, blur};
 use crate::profile::KeyframesConfig;
 
 /// The side of the grey thumbnail two frames are compared by.
@@ -130,7 +130,9 @@ async fn keep(
     loop {
         tokio::time::sleep(period).await;
         for name in cameras.names() {
-            let Ok(frame) = cameras.get(Some(name)).and_then(Camera::newest) else {
+            let Some(Candidate { frame, hidden, now }) =
+                candidate(&cameras, name, config.blur.as_deref(), robot.as_ref()).await
+            else {
                 continue;
             };
             let seen = last.iter().find(|(n, ..)| n == name);
@@ -142,15 +144,23 @@ async fn keep(
             let (name, folder, edge) = (name.to_owned(), dir.join(name), config.edge_px);
             // Tens of milliseconds of pixels and a file: off the threads that serve the stop.
             let kept = tokio::task::spawn_blocking(move || {
-                let rgb = frame.to_rgb().map_err(|e| e.to_string())?;
+                let mut rgb = frame.to_rgb().map_err(|e| e.to_string())?;
                 let thumb = thumbnail(&rgb);
                 if before.is_some_and(|b| same_view(&b, &thumb)) {
                     return Ok(None);
                 }
+                for region in &hidden {
+                    blur(&mut rgb, region);
+                }
+                // Where the camera looks now, it looked then only if it still shows the same.
+                let still = now.is_none_or(|now| {
+                    now.to_rgb()
+                        .is_ok_and(|now| same_view(&thumbnail(&now), &thumb))
+                });
                 // Its age is the wall clock's: a camera's stamps may be a simulator's or a
                 // recording's.
                 let mut name = format!("{}_{}", millis(crate::now_s()), millis(frame.stamp_s));
-                if let Some(deg) = facing {
+                if let Some(deg) = facing.filter(|_| still) {
                     let _ = write!(name, "_{deg}");
                 }
                 save(&folder, &rgb, &name, edge).map_err(|e| e.to_string())?;
@@ -181,6 +191,38 @@ async fn keep(
             let _ = tokio::task::spawn_blocking(move || prune(&dir, now_ms, keep_h, max_mb)).await;
         }
     }
+}
+
+/// A frame that may be kept.
+struct Candidate {
+    frame: Arc<Frame>,
+    /// What to blur in it.
+    hidden: Vec<Instance>,
+    /// What the camera shows by now, when that is a later frame.
+    now: Option<Arc<Frame>>,
+}
+
+/// Camera `name`'s newest frame, or with something to `blur` the newest that its detector has looked
+/// through; none when there is none of late.
+async fn candidate(
+    cameras: &Cameras,
+    name: &str,
+    blur: Option<&str>,
+    robot: &dyn RobotPort,
+) -> Option<Candidate> {
+    let camera = cameras.get(Some(name)).ok()?;
+    let newest = camera.newest().ok()?;
+    let Some(what) = blur else {
+        return Some(Candidate {
+            frame: newest,
+            hidden: Vec::new(),
+            now: None,
+        });
+    };
+    let (frame, mut hidden) = camera.looked_through(robot).await.ok()?;
+    hidden.retain(|instance| instance.label == what);
+    let now = (newest.stamp_s > frame.stamp_s).then_some(newest);
+    Some(Candidate { frame, hidden, now })
 }
 
 /// Whether two thumbnails show the same view: noise and a flicker of light aside.
@@ -343,7 +385,7 @@ mod tests {
     use crate::profile::LookConfig;
     use bytes::Bytes;
     use nervros_ros::fake::FakeRobot;
-    use nervros_ros::{Frame, RobotPort};
+    use serde_json::json;
 
     fn frame(stamp_s: f64, shade: u8) -> Frame {
         Frame {
@@ -356,6 +398,63 @@ mod tests {
             is_bigendian: false,
             data: Bytes::from(vec![shade; 64 * 48 * 3]),
         }
+    }
+
+    /// The frames kept of a chequered view, "person" to be blurred, with these `masks` from its detector.
+    async fn kept_without_people(masks: serde_json::Value) -> Vec<image::GrayImage> {
+        let squares = (0..64 * 48).flat_map(|i| {
+            [if (i % 64 / 2 + i / 128) % 2 == 0 {
+                0
+            } else {
+                240
+            }; 3]
+        });
+        let chequered = Frame {
+            data: squares.collect(),
+            ..frame(10.0, 0)
+        };
+        let fake = FakeRobot::new()
+            .with_frame("/camera", chequered)
+            .with_topic("/m", masks);
+        let robot: Arc<dyn RobotPort> = Arc::new(fake);
+        let look: LookConfig = toml::from_str(
+            "image = \"/camera\"\ndetections = { topic = \"/m\", type = \"canopy_msgs/msg/InstanceMaskArray\" }\n",
+        )
+        .unwrap();
+        let cameras = Cameras::start(&look, "", &robot).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = toml::from_str("period_s = 0.2\nblur = \"person\"\n").unwrap();
+        let port = (robot, "map".to_owned());
+        let kept = Keyframes::start(config, cameras, port, dir.path().to_owned());
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        kept.between(None, 0, u64::MAX)
+            .iter()
+            .map(|k| image::open(&k.path).unwrap().to_luma8())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_kept_frame_shows_nothing_of_what_is_to_be_blurred() {
+        let mask = |label: &str, x: u32| {
+            json!({"label": label, "score": 0.9, "data": vec![255; 24 * 36],
+                   "roi": {"x_offset": x, "y_offset": 12, "width": 24, "height": 36}})
+        };
+        let kept = kept_without_people(json!({"header": {"stamp": {"sec": 10, "nanosec": 0}},
+            "instances": [mask("sofa", 0), mask("person", 24)]}))
+        .await;
+        assert_eq!(kept.len(), 1);
+        let steepest = |xs: std::ops::Range<u32>| {
+            let shade = |x| i32::from(kept[0].get_pixel(x, 20).0[0]);
+            xs.map(|x| (shade(x) - shade(x + 1)).abs()).max().unwrap()
+        };
+        assert!(steepest(26..46) < 40, "the person is blurred");
+        assert!(steepest(2..20) > 150, "the sofa is not");
+    }
+
+    #[tokio::test]
+    async fn a_frame_nobody_looked_through_for_people_is_not_kept() {
+        let of_another = json!({"header": {"stamp": {"sec": 2, "nanosec": 0}}, "instances": []});
+        assert!(kept_without_people(of_another).await.is_empty());
     }
 
     #[tokio::test]
@@ -383,6 +482,7 @@ mod tests {
             keep_h: 1.0,
             max_mb: 10,
             edge_px: 64,
+            blur: None,
         };
         let port = (Arc::clone(&robot), "map".to_owned());
         let keyframes = Keyframes::start(config, cameras, port, dir.path().to_owned());

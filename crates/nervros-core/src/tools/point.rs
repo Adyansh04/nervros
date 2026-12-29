@@ -10,9 +10,9 @@ use image::{Rgb, RgbImage};
 use nervros_ros::RobotPort;
 use serde_json::{Value, json};
 
-use crate::segment::{Outliner, inside};
+use crate::segment::Outliner;
 use crate::tools::{Risk, Tool, ToolOutcome, ToolSpec};
-use crate::vision::{Cameras, Instance, SnapshotStore, draw_marks, marks_json};
+use crate::vision::{Cameras, Instance, SnapshotStore, draw_marks, inside, marks_json};
 
 /// A point this near a mark's box centre, and inside no mark, is on that mark, px.
 const SNAP_PX: f64 = 40.0;
