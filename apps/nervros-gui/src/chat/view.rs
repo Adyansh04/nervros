@@ -234,8 +234,9 @@ pub(super) fn image_card(
         }
         ui.horizontal(|ui| {
             let taken = nervros_core::unix_secs(at);
-            let caption = format!("Snapshot {id} · {} · {w}×{h}", crate::sessions::ago(taken));
-            ui.label(RichText::new(caption).small().color(theme::FAINT));
+            let caption = format!("Snapshot {id} · {}", crate::sessions::ago(taken));
+            ui.label(RichText::new(caption).small().color(theme::FAINT))
+                .on_hover_text(format!("{w}×{h} px"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add(ReButton::new("Ask about it").small().blue())
