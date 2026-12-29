@@ -3,11 +3,13 @@
 //! it differs enough from that camera's last kept one; the oldest go once past the profile's age
 //! or size.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use image::GrayImage;
+use nervros_ros::{RobotPort, Transform};
 use tokio::task::JoinHandle;
 
 use super::{Camera, Cameras};
@@ -30,6 +32,9 @@ pub struct Keyframe {
     pub at_ms: u64,
     /// The frame's own stamp, milliseconds on the robot's clock, as the world model's are.
     pub stamp_ms: u64,
+    /// Which way the camera looked, degrees from the map's x axis counterclockwise, 0 to 359;
+    /// none when the robot did not know where it was.
+    pub facing_deg: Option<u16>,
     /// The JPEG.
     pub path: PathBuf,
 }
@@ -42,14 +47,28 @@ pub struct Keyframes {
 }
 
 impl Keyframes {
-    /// Keeps `cameras`' frames under `dir`, one folder per camera. Must be called inside a tokio
-    /// runtime.
+    /// Keeps `cameras`' frames under `dir`, one folder per camera, with which way they look in
+    /// `robot`'s frame `map`. Must be called inside a tokio runtime.
     #[must_use]
-    pub fn start(config: KeyframesConfig, cameras: Arc<Cameras>, dir: PathBuf) -> Arc<Self> {
-        let keeper = tokio::spawn(keep(config, cameras, dir.clone()));
+    pub fn start(
+        config: KeyframesConfig,
+        cameras: Arc<Cameras>,
+        (robot, map): (Arc<dyn RobotPort>, String),
+        dir: PathBuf,
+    ) -> Arc<Self> {
+        let keeper = tokio::spawn(keep(config, cameras, (robot, map), dir.clone()));
         Arc::new(Self {
             dir,
             keeper: Mutex::new(Some(keeper)),
+        })
+    }
+
+    /// The frames kept under `dir` before, with nobody adding to them.
+    #[must_use]
+    pub fn kept_in(dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            dir,
+            keeper: Mutex::new(None),
         })
     }
 
@@ -65,6 +84,25 @@ impl Keyframes {
         out.sort_by_key(|k| k.at_ms);
         out
     }
+
+    /// Deletes `frames`; what could not be deleted and why, in one line.
+    #[must_use]
+    pub fn remove(&self, frames: &[Keyframe]) -> Option<String> {
+        let failed: Vec<String> = frames
+            .iter()
+            .filter_map(|k| match std::fs::remove_file(&k.path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Some(format!("{}: {e}", k.path.display()))
+                }
+                _ => None,
+            })
+            .collect();
+        let first = failed.first()?;
+        Some(format!(
+            "{} not deleted, such as {first}",
+            crate::counted(failed.len(), "picture")
+        ))
+    }
 }
 
 impl Drop for Keyframes {
@@ -76,7 +114,12 @@ impl Drop for Keyframes {
 }
 
 /// Looks at each camera's newest frame every `period_s`, keeping the ones that changed.
-async fn keep(config: KeyframesConfig, cameras: Arc<Cameras>, dir: PathBuf) {
+async fn keep(
+    config: KeyframesConfig,
+    cameras: Arc<Cameras>,
+    (robot, map): (Arc<dyn RobotPort>, String),
+    dir: PathBuf,
+) {
     // The profile's check keeps period_s finite and positive; 0.2 s is the floor of sense.
     let period =
         Duration::try_from_secs_f64(config.period_s.max(0.2)).unwrap_or(Duration::from_secs(2));
@@ -95,6 +138,7 @@ async fn keep(config: KeyframesConfig, cameras: Arc<Cameras>, dir: PathBuf) {
                 continue;
             }
             let before = seen.map(|(.., thumb)| thumb.clone());
+            let facing = robot.transform(&map, &frame.frame_id).ok().map(facing_deg);
             let (name, folder, edge) = (name.to_owned(), dir.join(name), config.edge_px);
             // Tens of milliseconds of pixels and a file: off the threads that serve the stop.
             let kept = tokio::task::spawn_blocking(move || {
@@ -105,8 +149,11 @@ async fn keep(config: KeyframesConfig, cameras: Arc<Cameras>, dir: PathBuf) {
                 }
                 // Its age is the wall clock's: a camera's stamps may be a simulator's or a
                 // recording's.
-                let times = (crate::now_s(), frame.stamp_s);
-                save(&folder, &rgb, times, edge).map_err(|e| e.to_string())?;
+                let mut name = format!("{}_{}", millis(crate::now_s()), millis(frame.stamp_s));
+                if let Some(deg) = facing {
+                    let _ = write!(name, "_{deg}");
+                }
+                save(&folder, &rgb, &name, edge).map_err(|e| e.to_string())?;
                 Ok::<_, String>(Some((frame.stamp_s, thumb)))
             })
             .await
@@ -166,19 +213,28 @@ fn difference(a: &GrayImage, b: &GrayImage) -> f64 {
     mean
 }
 
-/// Writes `rgb` as `<folder>/<kept>_<stamp>.jpg`, the wall clock's time and the frame's own stamp
-/// in ms, its longest side cut to `edge` px: whole when it shows up, by a rename, but not synced
-/// to disk, as a frame lost to a crash costs nothing.
-fn save(
-    folder: &Path,
-    rgb: &image::RgbImage,
-    (kept_s, stamp_s): (f64, f64),
-    edge: u32,
-) -> std::io::Result<()> {
+/// The heading of a camera at `pose`: optical frames look along z.
+fn facing_deg(pose: Transform) -> u16 {
+    let ahead = pose.apply([0.0, 0.0, 1.0]);
+    let [x, y, _] = pose.translation;
+    let deg = (ahead[1] - y).atan2(ahead[0] - x).to_degrees();
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "0 to 360"
+    )]
+    let whole = deg.rem_euclid(360.0).round() as u16;
+    whole % 360
+}
+
+/// Writes `rgb` as `<folder>/<name>.jpg`, its longest side cut to `edge` px: whole when it shows
+/// up, by a rename, but not synced to disk, as a frame lost to a crash costs nothing. The name is
+/// `<kept>_<stamp>_<facing>`: the wall clock's time and the frame's own stamp in ms, and where the
+/// camera looked in degrees, when that is known.
+fn save(folder: &Path, rgb: &image::RgbImage, name: &str, edge: u32) -> std::io::Result<()> {
     std::fs::create_dir_all(folder)?;
     let small = nervros_ros::image::capped(rgb, edge);
     let jpeg = crate::vision::jpeg(&small).map_err(std::io::Error::other)?;
-    let name = format!("{}_{}", millis(kept_s), millis(stamp_s));
     let partial = folder.join(format!("{name}.part"));
     let written = std::fs::write(&partial, &jpeg)
         .and_then(|()| std::fs::rename(&partial, folder.join(format!("{name}.jpg"))));
@@ -247,8 +303,8 @@ fn partials_of(dir: &Path, camera: &str) -> Vec<Keyframe> {
     files_of(dir, camera, "part")
 }
 
-/// A camera's `<kept>_<stamp>.<extension>` files, in no order; one named by a single time has it
-/// for both.
+/// A camera's `<kept>_<stamp>_<facing>.<extension>` files, in no order; one named by a single time
+/// has it for both.
 fn files_of(dir: &Path, camera: &str, extension: &str) -> Vec<Keyframe> {
     std::fs::read_dir(dir.join(camera))
         .map(|entries| {
@@ -257,12 +313,15 @@ fn files_of(dir: &Path, camera: &str, extension: &str) -> Vec<Keyframe> {
                 .filter_map(|e| {
                     let path = e.path();
                     let name = path.file_stem()?.to_str()?;
-                    let (kept, stamp) = name.split_once('_').unwrap_or((name, name));
-                    let (at_ms, stamp_ms) = (kept.parse().ok()?, stamp.parse().ok()?);
+                    let mut parts = name.split('_');
+                    let at_ms = parts.next()?.parse().ok()?;
+                    let stamp_ms = parts.next().map_or(Some(at_ms), |s| s.parse().ok())?;
+                    let facing_deg = parts.next().and_then(|d| d.parse().ok());
                     (path.extension()? == extension).then(|| Keyframe {
                         camera: camera.to_owned(),
                         at_ms,
                         stamp_ms,
+                        facing_deg,
                         path,
                     })
                 })
@@ -301,7 +360,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_frame_is_kept_when_the_view_changes_and_found_by_its_time() {
-        let fake = Arc::new(FakeRobot::new().with_frame("/camera", frame(10.0, 40)));
+        // An optical frame that looks along the map's y: its z axis there, its y down.
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let looks = Transform {
+            translation: [1.0, 1.0, 1.2],
+            rotation: [-half, 0.0, 0.0, half],
+        };
+        let fake = Arc::new(
+            FakeRobot::new()
+                .with_frame("/camera", frame(10.0, 40))
+                .with_transform("map", "camera", looks),
+        );
         let robot: Arc<dyn RobotPort> = Arc::clone(&fake) as Arc<dyn RobotPort>;
         let look: LookConfig = toml::from_str(
             "image = \"/camera\"\ndetections = { topic = \"/m\", type = \"canopy_msgs/msg/InstanceMaskArray\" }\n",
@@ -315,7 +384,8 @@ mod tests {
             max_mb: 10,
             edge_px: 64,
         };
-        let keyframes = Keyframes::start(config, cameras, dir.path().to_owned());
+        let port = (Arc::clone(&robot), "map".to_owned());
+        let keyframes = Keyframes::start(config, cameras, port, dir.path().to_owned());
         let count = |n| {
             let keyframes = Arc::clone(&keyframes);
             async move {
@@ -342,6 +412,7 @@ mod tests {
         let later = keyframes.between(Some("main"), before_ms, u64::MAX);
         assert_eq!(later.len(), 1, "found by when it was kept");
         assert_eq!(later[0].stamp_ms, 12_000, "with the stamp the camera gave");
+        assert_eq!(later[0].facing_deg, Some(90), "and which way it looked");
         assert!(keyframes.between(Some("other"), 0, u64::MAX).is_empty());
     }
 

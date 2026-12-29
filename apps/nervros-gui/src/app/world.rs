@@ -35,15 +35,16 @@ impl Gui {
             (l.rooms.clone(), l.objects)
         };
         let zones = self.agent.zones.all();
+        let in_force = self.agent.zones.in_force();
         let mut actions = if let Some(rooms) = rooms {
-            world_view(ui, &rooms, objects, &zones)
+            world_view(ui, &rooms, objects, (&zones, &in_force))
         } else {
             empty(
                 ui,
                 "No world model yet. With one running, its rooms and how much of each the camera \
                  has seen appear here.",
             );
-            zones_view(ui, &zones)
+            zones_view(ui, &zones, &in_force)
         };
         actions.extend(places_view(ui, &self.agent.places.all()));
         self.act(ui.ctx(), actions);
@@ -155,7 +156,7 @@ pub(super) fn world_view(
     ui: &mut egui::Ui,
     rooms: &Value,
     objects: Option<usize>,
-    zones: &[Zone],
+    (zones, in_force): (&[Zone], &[Zone]),
 ) -> Vec<Action> {
     let list = by_number(rooms);
     let fraction = |r: &Value, k: &str| r[k].as_f64().map(|v| v.clamp(0.0, 1.0));
@@ -259,7 +260,7 @@ pub(super) fn world_view(
                 }
             });
     });
-    actions.extend(zones_view(ui, zones));
+    actions.extend(zones_view(ui, zones, in_force));
     actions
 }
 
@@ -335,7 +336,7 @@ fn zone_buttons(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 /// The zones, the profile's and the operator's: keep-out zones in red, slow zones in amber with
 /// their speed. Zones change only through the agent, so the buttons ask it: removing one lets the
 /// robot go where or as fast as it could not, and the operator approves that.
-pub(super) fn zones_view(ui: &mut egui::Ui, zones: &[Zone]) -> Vec<Action> {
+pub(super) fn zones_view(ui: &mut egui::Ui, zones: &[Zone], in_force: &[Zone]) -> Vec<Action> {
     let mut actions = Vec::new();
     ui.add_space(14.0);
     zone_buttons(ui, &mut actions);
@@ -404,11 +405,27 @@ pub(super) fn zones_view(ui: &mut egui::Ui, zones: &[Zone]) -> Vec<Action> {
                     )
                     .on_hover_text("Nav2 slows the robot to this inside the zone");
                 }
-                ui.label(
-                    RichText::new(format!("· {:.1} m²", zone.area()))
-                        .size(12.0)
-                        .color(theme::DIM),
-                );
+                let over = if zone.rooms.is_empty() {
+                    format!("· {:.1} m²", zone.area())
+                } else {
+                    format!("· every {}", zone.rooms)
+                };
+                ui.label(RichText::new(over).size(12.0).color(theme::DIM));
+                let when = zone.when();
+                if !when.is_empty() {
+                    ui.label(
+                        RichText::new(format!("·{when}"))
+                            .size(12.0)
+                            .color(theme::DIM),
+                    )
+                    .on_hover_text(
+                        if in_force.iter().any(|z| z.name == zone.name) {
+                            "In force now"
+                        } else {
+                            "Not in force now"
+                        },
+                    );
+                }
             });
         });
     }

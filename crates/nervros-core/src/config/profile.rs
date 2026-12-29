@@ -700,6 +700,19 @@ pub struct WorldConfig {
     /// canopy's `GetApproachPose` service: where the robot can stand for a room, whose centre may
     /// be under a table, or for an object.
     pub approach: Option<String>,
+    /// canopy's `GetView` service: a picture it kept, for `recall`.
+    pub view: Option<String>,
+    /// canopy's `ForgetViews` service: deletes its pictures, for `forget`.
+    pub forget_views: Option<String>,
+    /// canopy's `SearchViews` service: looks through its pictures for a thing the map does not
+    /// hold, for `search_views`.
+    pub search_views: Option<String>,
+    /// canopy's `TellPlace` service: where a person says a thing is, for `tell_place`.
+    pub tell_place: Option<String>,
+    /// canopy's `ChangeReport` service: what is different since a time, for `changes`.
+    pub change_report: Option<String>,
+    /// canopy's `JudgeChange` service: whether a change it reported is so, for `changes`.
+    pub judge_change: Option<String>,
 }
 
 impl WorldConfig {
@@ -707,6 +720,18 @@ impl WorldConfig {
     pub const HISTORY_TYPE: &str = "canopy_msgs/srv/ObjectHistory";
     /// The type of the `approach` service.
     pub const APPROACH_TYPE: &str = "canopy_msgs/srv/GetApproachPose";
+    /// The type of the `view` service.
+    pub const VIEW_TYPE: &str = "canopy_msgs/srv/GetView";
+    /// The type of the `forget_views` service.
+    pub const FORGET_TYPE: &str = "canopy_msgs/srv/ForgetViews";
+    /// The type of the `search_views` service.
+    pub const SEARCH_TYPE: &str = "canopy_msgs/srv/SearchViews";
+    /// The type of the `tell_place` service.
+    pub const TELL_TYPE: &str = "canopy_msgs/srv/TellPlace";
+    /// The type of the `change_report` service.
+    pub const CHANGES_TYPE: &str = "canopy_msgs/srv/ChangeReport";
+    /// The type of the `judge_change` service.
+    pub const JUDGE_TYPE: &str = "canopy_msgs/srv/JudgeChange";
 }
 
 /// What the viewer draws beyond the world model.

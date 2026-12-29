@@ -65,7 +65,9 @@ impl SearchTool {
         let named = phrase.clone().unwrap_or_else(|_| bare(&what));
         let (seen, events) = tokio::join!(
             self.missions.observe(),
-            self.missions.object_events(label_word(&named), 0.0)
+            self.missions
+                .world_memory()
+                .events_of(label_word(&named), 0.0)
         );
         if seen.rooms.is_null() && seen.objects.is_null() {
             return Err(
@@ -207,7 +209,8 @@ fn phrase_for(catalog: &Catalog, what: &str) -> Result<String, String> {
         .cloned()
         .ok_or_else(|| {
             format!(
-                "the detector here can look only for {}; ask for one of those",
+                "the detector here can look only for {}: ask for one of those, or `recall` what was \
+                 said or seen of anything else",
                 choices.join(", ")
             )
         })

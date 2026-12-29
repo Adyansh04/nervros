@@ -112,13 +112,13 @@ impl Missions {
     /// it works toward, counted when it ends.
     pub(super) async fn launch(
         self: &Arc<Self>,
-        compiled: Compiled,
+        mut compiled: Compiled,
         reported: Reported,
         for_goal: Option<u32>,
     ) -> Result<String, String> {
-        // Run by its hash or on a schedule, a plan was checked when it was made: a zone may have
-        // been added since, and a straight walk starts from where the robot stands now.
-        self.still_clear(&compiled).await?;
+        // Run by its hash or on a schedule, a plan was checked when it was made: a zone or a rule
+        // may have been added since, and a straight walk starts from where the robot stands now.
+        compiled.forbidden = self.still_clear(&compiled).await?;
         self.same_skills(&compiled).await?;
         // The executor stops a mission whose agent goes quiet only if it hears the agent at all.
         if self.config.heartbeat.is_some() && lock(&self.heartbeat).is_none() {
@@ -290,6 +290,7 @@ impl Missions {
         (started_s, began_s, launched): (f64, f64, Option<tokio::task::JoinHandle<()>>),
     ) {
         let started = Instant::now();
+        let corrected = self.corrected(&compiled).await;
         let mut times = StepTimes::default();
         let mut measuring = Measuring::default();
         let result = self
@@ -359,6 +360,9 @@ impl Missions {
             let evidence = (before, passed_over, unjudged, measured, began_s);
             self.tell_model(&id, &compiled, &ended, evidence, for_goal)
                 .await;
+        }
+        if ended.outcome == Outcome::Success && !corrected.is_empty() {
+            self.learn_from(corrected).await;
         }
     }
 
@@ -622,12 +626,7 @@ impl Missions {
                 Some(()) = changed(zones.as_mut()) => {
                     let left = times.left_of(compiled);
                     if let Some(why) = self.fenced_now(&left).await {
-                        self.emit(Event::Notice {
-                            text: format!("Mission {id} is stopped: {why}"),
-                        });
-                        if !matches!(tokio::time::timeout(LOST_STOP, cancel()).await, Ok(Ok(()))) {
-                            tracing::warn!(mission = %id, "a fenced mission did not take its cancel");
-                        }
+                        self.end_for(id, &why, &cancel).await;
                     }
                 }
                 Some(fb) = feedback.recv() => {
@@ -638,6 +637,9 @@ impl Missions {
                         self.emit(Event::MissionPaused { id: id.to_owned(), paused });
                     }
                     let turned = self.progress(id, &fb, times);
+                    if let Some(why) = forbidden_now(compiled, &turned) {
+                        self.end_for(id, why, &cancel).await;
+                    }
                     measuring.follow(self, compiled, &turned);
                     self.judge_steps(id, &fb, compiled, times, &mut judging);
                 }
@@ -739,6 +741,17 @@ impl Missions {
             step,
             judged,
         });
+    }
+
+    /// Cancels mission `id`, which a zone or a rule no longer lets go on, and tells the operator
+    /// why.
+    async fn end_for(&self, id: &str, why: &str, cancel: &nervros_ros::CancelFn) {
+        self.emit(Event::Notice {
+            text: format!("Mission {id} is stopped: {why}"),
+        });
+        if !matches!(tokio::time::timeout(LOST_STOP, cancel()).await, Ok(Ok(()))) {
+            tracing::warn!(mission = %id, "a mission that may not go on did not take its cancel");
+        }
     }
 
     /// Stops mission `id`, which the executor may still run though NervROS lost track of it: its
@@ -866,6 +879,19 @@ impl Missions {
             .await
             .ok()
     }
+}
+
+/// Why a step that has just begun may not run at this hour, if it may not: the one before it
+/// began in time and was left to end.
+fn forbidden_now<'c>(compiled: &'c Compiled, turned: &[(String, &'static str)]) -> Option<&'c str> {
+    let now_s = crate::now_s();
+    turned
+        .iter()
+        .filter(|(_, status)| *status == "running")
+        .filter_map(|(step, _)| compiled.forbidden.get(step))
+        .flatten()
+        .find(|(hours, _)| hours.hold(now_s))
+        .map(|(_, why)| why.as_str())
 }
 
 /// The executor run a state comes from; none from an executor that does not say.

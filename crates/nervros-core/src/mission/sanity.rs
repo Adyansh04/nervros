@@ -31,7 +31,7 @@ pub struct Concern {
 }
 
 impl Concern {
-    fn new(step: &str, message: String, fix: Option<(&str, String)>) -> Self {
+    pub(super) fn new(step: &str, message: String, fix: Option<(&str, String)>) -> Self {
         Self {
             step: step.to_owned(),
             message,

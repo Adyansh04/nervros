@@ -2,9 +2,10 @@
 //! tools and the session. The CLI and the GUI both start here.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nervros_ros::RobotPort;
+use tokio::task::JoinHandle;
 
 use crate::builtins::{ListPlaces, RobotState, Stop};
 use crate::context::system_prompt;
@@ -12,7 +13,9 @@ use crate::guard::Guard;
 use crate::integrations::Integrations;
 use crate::llm::Llm;
 use crate::look::LookTool;
+use crate::memory::{ForgetTool, Kept, MemoryTool, Recall, Records, WorldMemory};
 use crate::mission::Missions;
+use crate::mission::rules::RuleTool;
 use crate::profile::Profile;
 use crate::providers::ModelsConfig;
 use crate::providers::router::{PrivacyMode, Router};
@@ -40,8 +43,8 @@ pub struct Agent {
     pub tools: Vec<String>,
     /// The world editor, when the profile names one.
     pub editor: Option<Arc<crate::editor::EditorClient>>,
-    /// What the operator asked to remember.
-    pub memory: Arc<crate::memory::Memory>,
+    /// What the robot remembers: the operator's notes for the window's list, and the rest.
+    pub memory: Arc<Records>,
     /// Missions run again and again, when the robot has an executor.
     pub schedules: Option<Arc<crate::schedule::Schedules>>,
     /// Missions, when the robot has an executor: their ledger is the window's history.
@@ -274,8 +277,14 @@ fn seeing_tools(
         .as_ref()
         .zip(profile.keyframes.clone())
         .and_then(|(c, config)| {
-            let dir = robot_file(profile, ledger, "keyframes")?.with_extension("");
-            Some(crate::vision::Keyframes::start(config, Arc::clone(c), dir))
+            let dir = keyframes_dir(profile, ledger.parent()?);
+            let on = (Arc::clone(&robot), profile.ros.map_frame.clone());
+            Some(crate::vision::Keyframes::start(
+                config,
+                Arc::clone(c),
+                on,
+                dir,
+            ))
         });
     let cameras = seen_by.clone();
     let vision = seen_by
@@ -340,11 +349,11 @@ fn robot_tools(
 }
 
 /// What the cameras give beyond `look`: watches on what they show, and `when` over the frames
-/// they kept, which the world model's history narrows when the robot has missions.
+/// they kept, which the world model's history narrows.
 fn camera_memory(
     (profile, seeing): (&Profile, &Seeing),
     (llm, snapshots): (&Arc<Llm>, &Arc<SnapshotStore>),
-    (watches, missions): (&crate::watch::Watches, Option<&Arc<Missions>>),
+    (watches, world): (&crate::watch::Watches, &WorldMemory),
     registry: &mut Registry,
 ) -> Result<(), StartError> {
     let seer = Arc::clone(llm) as Arc<dyn crate::look::Seer>;
@@ -356,7 +365,7 @@ fn camera_memory(
             Arc::clone(keyframes),
             seer,
             Arc::clone(snapshots),
-            missions.cloned(),
+            world.clone(),
             config.keep_h,
         )))?;
     }
@@ -403,6 +412,9 @@ fn zone_and_stack_tools(
     registry: &mut Registry,
 ) -> Result<(Arc<crate::zones::Zones>, Arc<Integrations>, MissionPort), StartError> {
     let zones = crate::zones::Zones::new(profile, robot_file(profile, ledger, "zones"));
+    let hands = profile.mission.as_ref();
+    let hands = hands.map(|m| (m.state.clone(), m.hands.clone()));
+    zones.follow(Arc::clone(robot), profile, hands);
     guard.set_zones(Arc::clone(&zones));
     registry.add(Arc::new(crate::zones::GeofenceTool::new(
         profile,
@@ -434,22 +446,67 @@ fn zone_and_stack_tools(
     Ok((zones, integrations, port))
 }
 
-/// `memory`, the notes kept across sessions, and `stop`, which cancels what the robot's stacks
-/// and its executor run.
-fn memory_and_stop(
-    profile: &Profile,
+/// `stop`, which cancels what the robot's stacks and its executor run.
+fn stop_tool(
     (port, mission): &MissionPort,
-    (ledger, integrations): (&Path, &Arc<Integrations>),
+    integrations: &Arc<Integrations>,
     registry: &mut Registry,
-) -> Result<(Arc<crate::memory::Memory>, Arc<dyn Tool>), StartError> {
-    let memory = crate::memory::Memory::new(robot_file(profile, ledger, "memory"));
-    registry.add(Arc::new(crate::memory::MemoryTool::new(Arc::clone(
-        &memory,
-    ))))?;
+) -> Result<Arc<dyn Tool>, StartError> {
     let halts = Arc::clone(integrations);
     let stop: Arc<dyn Tool> = Arc::new(Stop::new(Arc::clone(port), mission.clone(), halts));
     registry.add(Arc::clone(&stop))?;
-    Ok((memory, stop))
+    Ok(stop)
+}
+
+/// `memory`, `recall` and `forget`, over every record the robot keeps, and what the world model
+/// can say of the past.
+fn memory_tools(
+    records: Records,
+    snapshots: &Arc<SnapshotStore>,
+    registry: &mut Registry,
+) -> Result<RobotMemory, StartError> {
+    let records = Arc::new(records);
+    let notebook = Arc::clone(&records.kept.notebook);
+    let journal = Arc::clone(&records.kept.journal);
+    registry.add(Arc::new(MemoryTool::new(notebook, journal)))?;
+    registry.add(Arc::new(Recall::new(
+        Arc::clone(&records),
+        Arc::clone(snapshots),
+    )))?;
+    for tool in crate::memory::world_tools(&records, snapshots) {
+        registry.add(tool)?;
+    }
+    let forget = ForgetTool::new(Arc::clone(&records));
+    registry.add(Arc::clone(&forget) as Arc<dyn Tool>)?;
+    Ok(RobotMemory {
+        records,
+        forget,
+        writers: Mutex::default(),
+    })
+}
+
+/// The robot's records, and what writes them while a session runs.
+struct RobotMemory {
+    records: Arc<Records>,
+    forget: Arc<ForgetTool>,
+    /// They hold the records weakly and end with them.
+    writers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl RobotMemory {
+    /// Writes what `session` says and where `robot` stands from now on.
+    fn attach(
+        &self,
+        session: &crate::session::SessionHandle,
+        (robot, profile): (&Arc<dyn RobotPort>, &Profile),
+    ) {
+        self.forget.attach(session.clone());
+        let journal = &self.records.kept.journal;
+        crate::lock(&self.writers).extend([
+            journal.follow(session.subscribe()),
+            journal.track(Arc::clone(robot), profile),
+        ]);
+    }
 }
 
 /// `<kind>/<robot>.json` beside the quota ledger: what this robot keeps across sessions.
@@ -476,12 +533,39 @@ pub fn goals_file(profile: &Profile, state: &Path) -> PathBuf {
         .unwrap_or_else(|| state.join("goals").join("robot.json"))
 }
 
-/// Where a robot's mission ledger lives under the state folder `state`.
+/// Where a robot's memory lives under the state folder `state`: its missions, its journal and the
+/// operator's notes.
 #[must_use]
-pub fn mission_ledger_file(profile: &Profile, state: &Path) -> PathBuf {
-    robot_file(profile, &state.join("quota.json"), "missions")
+pub fn memory_file(profile: &Profile, state: &Path) -> PathBuf {
+    memory_notes(profile, state).with_extension("sqlite3")
+}
+
+/// Where an earlier NervROS kept a robot's notes.
+fn memory_notes(profile: &Profile, state: &Path) -> PathBuf {
+    robot_file(profile, &state.join("quota.json"), "memory")
+        .unwrap_or_else(|| state.join("memory").join("robot.json"))
+}
+
+/// Opens a robot's memory under the state folder `state`, taking over the mission ledger and the
+/// notes that an earlier NervROS kept in files of their own.
+///
+/// # Errors
+///
+/// The file cannot be opened.
+pub fn open_memory(profile: &Profile, state: &Path) -> rusqlite::Result<Kept> {
+    let ledger = robot_file(profile, &state.join("quota.json"), "missions")
         .unwrap_or_else(|| state.join("missions").join("robot.json"))
-        .with_extension("sqlite3")
+        .with_extension("sqlite3");
+    let notes = memory_notes(profile, state);
+    Kept::open(&memory_file(profile, state), &ledger, &notes)
+}
+
+/// Where the frames of a robot's cameras are kept under the state folder `state`.
+#[must_use]
+pub fn keyframes_dir(profile: &Profile, state: &Path) -> PathBuf {
+    robot_file(profile, &state.join("quota.json"), "keyframes")
+        .unwrap_or_else(|| state.join("keyframes").join("robot.json"))
+        .with_extension("")
 }
 
 /// Where a robot's incidents are kept under the state folder `state`, and the playbooks it was
@@ -495,12 +579,16 @@ pub fn incident_files(profile: &Profile, state: &Path) -> (PathBuf, PathBuf) {
     (file("incidents"), file("playbooks").with_extension(""))
 }
 
-/// The robot's mission ledger, beside its memory. Missions still run without one, unrecorded.
-fn mission_ledger(profile: &Profile, ledger: &Path) -> Option<Arc<crate::mission::ledger::Ledger>> {
-    let path = mission_ledger_file(profile, ledger.parent()?);
-    crate::mission::ledger::Ledger::open(&path)
-        .map_err(|e| tracing::warn!(error = %e, path = %path.display(), "no mission ledger"))
-        .ok()
+/// The robot's memory, beside the quota ledger. One that cannot be opened is said, and the
+/// session goes on with one that ends with it.
+fn robot_memory(profile: &Profile, ledger: &Path) -> Result<Kept, StartError> {
+    let state = ledger.parent().unwrap_or(Path::new("."));
+    open_memory(profile, state)
+        .or_else(|e| {
+            tracing::warn!(error = %e, "the robot's memory did not open: this session's is not kept");
+            Kept::in_memory()
+        })
+        .map_err(|e| StartError::Environment(format!("the robot's memory: {e}")))
 }
 
 /// The watches, the incident investigator and the health check: what a person runs before
@@ -567,8 +655,9 @@ pub struct StartOptions {
     /// counts hold.
     pub state: Option<PathBuf>,
     /// Parts to do without, so an eval can say what each is worth: `critic`, `advisor`, `questions`
-    /// (the harness's own), `checkpoints` (after each step), `measurements` (of a failed step), and
-    /// tools by name or pattern, such as `nav_*`.
+    /// (the harness's own), `checkpoints` (after each step), `measurements` (of a failed step),
+    /// `pictures` (of the past), `map-memory` (what the world model remembers), and tools by name
+    /// or pattern, such as `nav_*`.
     pub without: Vec<String>,
 }
 
@@ -681,7 +770,7 @@ fn missions(
     places: Arc<crate::places::Places>,
     (robot, config): MissionPort,
     guard: &Arc<Guard>,
-    ledger: &Path,
+    (ledger, kept): (&Path, &Kept),
     critic: Option<Arc<dyn crate::mission::sanity::Critic>>,
     advisor: Option<Arc<dyn crate::mission::advice::Advisor>>,
     vision: Option<crate::mission::camera::Vision>,
@@ -700,9 +789,9 @@ fn missions(
     if unaided.measurements {
         m = m.without_measurements();
     }
-    if let Some(l) = mission_ledger(profile, ledger) {
-        m = m.with_ledger(l);
-    }
+    m = m
+        .with_ledger(Arc::clone(&kept.ledger))
+        .with_rules(Arc::clone(&kept.rules));
     if let Some(c) = critic {
         m = m.with_critic(c);
     }
@@ -735,11 +824,17 @@ fn say_orphan(
     });
 }
 
-/// What the missions do without, for an eval.
+/// What the missions and the memory do without, for an eval.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each part is there or not, by itself"
+)]
 struct Unaided {
     questions: bool,
     checkpoints: bool,
     measurements: bool,
+    pictures: bool,
+    map_memory: bool,
 }
 
 impl Unaided {
@@ -754,6 +849,8 @@ impl Unaided {
             questions: named("questions"),
             checkpoints: named("checkpoints"),
             measurements: named("measurements"),
+            pictures: named("pictures"),
+            map_memory: named("map-memory"),
         }
     }
 }
@@ -864,7 +961,7 @@ fn waiting_requests(history: Option<&Path>) -> (Option<PathBuf>, Vec<crate::sess
 /// The missions' tools, their history's and the schedules', and the schedules themselves.
 fn mission_tools(
     missions: Option<&Arc<Missions>>,
-    (guard, incidents): (&Arc<Guard>, &Arc<crate::incident::Investigator>),
+    (guard, incidents, kept): (&Arc<Guard>, &Arc<crate::incident::Investigator>, &Kept),
     registry: &mut Registry,
 ) -> Result<Option<Arc<crate::schedule::Schedules>>, StartError> {
     let Some(missions) = missions else {
@@ -880,6 +977,10 @@ fn mission_tools(
     {
         registry.add(tool)?;
     }
+    registry.add(Arc::new(RuleTool::new(
+        Arc::clone(&kept.rules),
+        Arc::clone(&kept.journal),
+    )))?;
     if let Some(goals) = missions.goals() {
         registry.add(Arc::new(crate::mission::goals::GoalTool::new(
             Arc::clone(goals),
@@ -1012,7 +1113,7 @@ struct Parts {
     incidents: Arc<crate::incident::Investigator>,
     mcp: Vec<crate::doctor::Check>,
     skills: Vec<crate::skills::Skill>,
-    memory: Arc<crate::memory::Memory>,
+    memory: RobotMemory,
     missions: Option<Arc<Missions>>,
     schedules: Option<Arc<crate::schedule::Schedules>>,
     background: InBackground,
@@ -1046,8 +1147,8 @@ impl Parts {
         let (watches, incidents) = debug_tools(profile, (robot, &schemas), ledger, &mut registry)?;
         let mcp = mcp_tools(profile, models.privacy, &mut registry);
         let skills = skill_tools(profile, &mut registry)?;
-        let halts = (ledger, &integrations);
-        let (memory, stop) = memory_and_stop(profile, &port, halts, &mut registry)?;
+        let stop = stop_tool(&port, &integrations, &mut registry)?;
+        let kept = robot_memory(profile, ledger)?;
         let pictures = seeing
             .editor
             .clone()
@@ -1059,7 +1160,7 @@ impl Parts {
             Arc::clone(&places),
             port,
             guard,
-            ledger,
+            (ledger, &kept),
             models.critic,
             models.advisor,
             seeing.vision.take(),
@@ -1067,14 +1168,32 @@ impl Parts {
             &unaided,
         );
         registry.add(Arc::new(crate::asks::AskTool::new(Arc::clone(&asks))))?;
-        let schedules = mission_tools(missions.as_ref(), (guard, &incidents), &mut registry)?;
-        let watching = (watches.as_ref(), missions.as_ref());
+        let schedules =
+            mission_tools(missions.as_ref(), (guard, &incidents, &kept), &mut registry)?;
+        let world = WorldMemory::new(Some(Arc::clone(robot)), profile.world.clone());
         camera_memory(
             (profile, &seeing),
             (&llm, &snapshots),
-            watching,
+            (watches.as_ref(), &world),
             &mut registry,
         )?;
+        // What an eval does without, it does without in the memory alone.
+        let world = if unaided.map_memory {
+            WorldMemory::new(Some(Arc::clone(robot)), None)
+        } else if unaided.pictures {
+            world.without_pictures()
+        } else {
+            world
+        };
+        let records = Records {
+            kept,
+            world,
+            places: Arc::clone(&places),
+            incidents: incidents.store(),
+            keyframes: seeing.keyframes.clone().filter(|_| !unaided.pictures),
+            logs: ledger.parent().map(|state| state.join("logs")),
+        };
+        let memory = memory_tools(records, &snapshots, &mut registry)?;
         let background = background_tools(
             (profile, ledger),
             (robot, &schemas, guard),
@@ -1106,7 +1225,12 @@ impl Parts {
     }
 
     /// Gives every part that speaks up by itself the session to speak in.
-    fn report_into(&self, session: &crate::session::SessionHandle) {
+    fn report_into(
+        &self,
+        session: &crate::session::SessionHandle,
+        robot: (&Arc<dyn RobotPort>, &Profile),
+    ) {
+        self.memory.attach(session, robot);
         if let Some(m) = &self.missions {
             m.attach(session.clone());
             m.set_arms(Arc::clone(&self.integrations) as Arc<dyn crate::mission::Arms>);
@@ -1157,7 +1281,7 @@ pub fn start_with(
     let tools = registry.iter().map(|t| t.spec().name.clone()).collect();
     let stop = Some(Arc::clone(&parts.stop));
     let session = Session::start(source, registry, Arc::clone(&guard), stop, config);
-    parts.report_into(&session.handle());
+    parts.report_into(&session.handle(), (&robot, &profile));
     say_orphan(&profile, &robot, session.handle());
     let notices = start_notices(&llm, &parts.mcp);
     Ok(Agent {
@@ -1169,7 +1293,7 @@ pub fn start_with(
         llm,
         tools,
         editor: parts.editor,
-        memory: parts.memory,
+        memory: parts.memory.records,
         schedules: parts.schedules,
         missions: parts.missions,
         notices,
@@ -1200,7 +1324,7 @@ fn session_config(profile: &Profile, parts: &Parts) -> SessionConfig {
     let missions = parts.missions.as_ref();
     let goals = missions.and_then(|m| m.goals()).cloned();
     let notes: [Option<Arc<dyn crate::memory::Notes>>; 3] = [
-        Some(Arc::clone(&parts.memory) as _),
+        Some(Arc::clone(&parts.memory.records.kept.notebook) as _),
         Some(Arc::clone(&parts.integrations) as _),
         goals.map(|g| g as _),
     ];

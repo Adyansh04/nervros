@@ -178,19 +178,12 @@ async fn a_mission_is_kept_recalled_saved_by_name_and_run_again_and_gaps_are_log
         ("success", "fetch me the mug from the dock")
     );
 
-    let [recall, plans, gap] = history::tools(&missions);
-    let lately = recall.call(json!({"about": "missions"})).await;
-    assert!(
-        lately.data["missions"][0]
-            .as_str()
-            .unwrap()
-            .contains("fetch the mug (success)")
-    );
-    let proven = recall
-        .call(json!({"about": "plans", "query": "bring the mug"}))
+    let [plans, gap] = history::tools(&missions);
+    let proven = plans
+        .call(json!({"action": "find", "request": "bring the mug"}))
         .await;
     assert!(
-        proven.data["plans"][0]
+        proven.data["worked"][0]
             .as_str()
             .unwrap()
             .contains("GoToPlace(place=dock)"),
@@ -256,18 +249,6 @@ async fn the_robots_own_missions_say_where_it_took_a_thing() {
         ]
     );
     assert!(history::moves_of(&missions, "mug_5").await.is_empty());
-
-    let [recall, ..] = history::tools(&missions);
-    let taken = recall
-        .call(json!({"about": "object", "query": "mug_4"}))
-        .await;
-    assert_eq!(taken.status, Status::Succeeded, "{}", taken.message);
-    assert!(
-        taken.data["missions"][0]
-            .as_str()
-            .unwrap()
-            .contains("PlaceInto(container_id=tray_1)")
-    );
 }
 
 fn ended(outcome: u64, step: &str, reason: &str) -> ScriptedRun {
@@ -1921,6 +1902,7 @@ async fn a_plan_checked_before_a_zone_was_added_is_refused_when_it_runs() {
             polygon: vec![[0.5, 1.5], [1.5, 1.5], [1.5, 2.5], [0.5, 2.5]],
             rule: crate::zones::Rule::KeepOut,
             fixed: false,
+            ..crate::zones::Zone::default()
         })
         .unwrap();
     let ran = missions.run(&json!({"hash": hash})).await;

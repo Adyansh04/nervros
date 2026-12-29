@@ -433,6 +433,7 @@ mod tests {
             ],
             rule: nervros_core::zones::Rule::KeepOut,
             fixed: false,
+            ..nervros_core::zones::Zone::default()
         };
         let strokes = hatch(&l.polygon, 0.25);
         for [a, b] in &strokes {

@@ -14,6 +14,7 @@ pub mod catalog;
 pub mod check;
 mod checkpoint;
 pub(crate) mod composite;
+mod corrections;
 pub mod digest;
 pub mod goals;
 pub mod hands;
@@ -23,6 +24,7 @@ pub mod learn;
 pub mod ledger;
 pub mod plan;
 pub mod preview;
+pub mod rules;
 pub mod sanity;
 pub(crate) mod schedule;
 
@@ -41,6 +43,7 @@ use self::ledger::Ledger;
 use self::plan::Compiled;
 use self::sanity::Critic;
 use crate::lock;
+use crate::memory::WorldMemory;
 use crate::profile::{MissionConfig, Profile};
 use crate::session::{Event, SessionHandle};
 use crate::tools::Tool;
@@ -83,7 +86,7 @@ const LIVENESS: Duration = Duration::from_secs(5);
 /// lost: a crashed executor sends no result, and its mission would hold the slot for good.
 const LOST_AFTER: u32 = 6;
 const EXECUTE: &str = "nervros_interfaces/action/ExecuteMission";
-const STATE: &str = "nervros_interfaces/msg/RobotState";
+pub(crate) const STATE: &str = "nervros_interfaces/msg/RobotState";
 const HEARTBEAT: &str = "nervros_interfaces/msg/Heartbeat";
 const STATUSES: [&str; 5] = ["idle", "running", "success", "failure", "skipped"];
 
@@ -268,6 +271,8 @@ impl Drop for Claim<'_> {
 /// Plans, the running mission and the counters that stop endless retries.
 pub struct Missions {
     robot: Arc<dyn RobotPort>,
+    /// What the world model remembers of its objects.
+    world: WorldMemory,
     /// The profile's places and the remembered ones.
     places: Arc<crate::places::Places>,
     profile: Profile,
@@ -333,6 +338,10 @@ pub struct Missions {
     drafts: learn::Drafts,
     /// The operator's goals, judged after every mission.
     goals: OnceLock<Arc<goals::Goals>>,
+    /// The operator's standing rules, which every plan keeps to.
+    rules: OnceLock<Arc<rules::Rules>>,
+    /// The plans the operator is asked to approve, and the one they had changed.
+    turned: Mutex<corrections::Turned>,
     /// Fixes proposed after a step failed again, when a model drafts them.
     inbox: OnceLock<Arc<inbox::Inbox>>,
 }
@@ -421,6 +430,7 @@ impl Missions {
         robot: Arc<dyn RobotPort>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            world: WorldMemory::new(Some(Arc::clone(&robot)), profile.world.clone()),
             robot,
             places,
             profile: profile.clone(),
@@ -455,8 +465,18 @@ impl Missions {
             pause_asked: AtomicBool::new(false),
             drafts: learn::Drafts::default(),
             goals: OnceLock::new(),
+            rules: OnceLock::new(),
+            turned: Mutex::default(),
             inbox: OnceLock::new(),
         })
+    }
+
+    /// Holds every plan to `rules` from now on.
+    #[must_use]
+    pub fn with_rules(self: Arc<Self>, rules: Arc<rules::Rules>) -> Arc<Self> {
+        // Set once, at start-up.
+        let _ = self.rules.set(rules);
+        self
     }
 
     /// Keeps finished missions in `ledger` from now on.
@@ -525,6 +545,11 @@ impl Missions {
     /// The robot the missions run on.
     pub(crate) fn robot(&self) -> &Arc<dyn RobotPort> {
         &self.robot
+    }
+
+    /// What the world model remembers of its objects.
+    pub(crate) fn world_memory(&self) -> &WorldMemory {
+        &self.world
     }
 
     /// The keep-out zone a point of the map is in, if any.
@@ -603,6 +628,9 @@ impl Missions {
             loop {
                 let event = events.recv().await;
                 let Some(me) = me.upgrade() else { return };
+                if let Ok(event) = &event {
+                    lock(&me.turned).hear(event);
+                }
                 match event {
                     // Said while the agent works, or in answer to a question, it adds to the
                     // request rather than replacing it.
@@ -636,6 +664,10 @@ impl Missions {
                     Ok(Event::Restored { exchanges }) => {
                         let theirs = exchanges.iter().filter(|(operator, _)| *operator);
                         theirs.for_each(|(_, text)| me.hear(text));
+                    }
+                    Ok(Event::StartedAfresh) => {
+                        lock(&me.heard).clear();
+                        lock(&me.request).clear();
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,

@@ -524,6 +524,42 @@ pub fn step_object<'a>(step: &PlannedStep, seen: &'a Observed) -> Option<&'a Val
     find_object(seen, &keys, arg("phrase"))
 }
 
+/// What an `ObjectEvent` says happened to its object: "moved", "found to be part of O7".
+pub(crate) fn event_verb(e: &Value) -> String {
+    let other = text(e, "other_id");
+    match text(e, "kind") {
+        "missing" => "went missing".to_owned(),
+        "seen_again" => "seen again".to_owned(),
+        "merged" => format!("found to be part of {other}"),
+        "rode_along" => format!("moved along with {other}"),
+        "picked" => "picked up".to_owned(),
+        "placed" => "put down".to_owned(),
+        "told" => format!("said to be there by {}", text(e, "detail")),
+        kind => kind.replace('_', " "),
+    }
+}
+
+/// Whether an `ObjectEvent` says that its object stood in its room from then on.
+pub(crate) fn event_says_where(e: &Value) -> bool {
+    matches!(
+        text(e, "kind"),
+        "appeared" | "moved" | "placed" | "rode_along" | "seen_again" | "told"
+    )
+}
+
+/// What else an `ObjectEvent` says: which object this may be after a move, and why it was so.
+pub(crate) fn event_doubts(e: &Value) -> String {
+    let (other, detail) = (text(e, "other_id"), text(e, "detail"));
+    let mut doubts = String::new();
+    if text(e, "kind") == "appeared" && !other.is_empty() {
+        let _ = write!(doubts, ", maybe {other} moved there");
+    }
+    if !detail.is_empty() && text(e, "kind") != "told" {
+        let _ = write!(doubts, " ({detail})");
+    }
+    doubts
+}
+
 /// canopy's object history (`ObjectEvent`s, oldest first) as a line per object: "O12 mug:
 /// appeared 2 h ago in R2; went missing 1 h ago; removed 58 min ago". `now_s` is on the robot's
 /// clock, as the events' stamps are.
@@ -533,28 +569,12 @@ pub fn story(events: &[Value], now_s: f64) -> Vec<String> {
     for e in events {
         let id = text(e, "id");
         let ago = how_long(now_s - crate::stamp_s(&e["stamp"]));
+        let mut phrase = format!("{} {ago} ago", event_verb(e));
         let room = text(e, "room_id");
-        let other = text(e, "other_id");
-        let mut phrase = match text(e, "kind") {
-            "appeared" => format!("appeared {ago} ago"),
-            "moved" => format!("moved {ago} ago"),
-            "missing" => format!("went missing {ago} ago"),
-            "seen_again" => format!("seen again {ago} ago"),
-            "removed" => format!("removed {ago} ago"),
-            "merged" => format!("found to be part of {other} {ago} ago"),
-            "picked" => format!("picked up {ago} ago"),
-            "placed" => format!("put down {ago} ago"),
-            other => format!("{other} {ago} ago"),
-        };
-        if !room.is_empty() && matches!(text(e, "kind"), "appeared" | "moved" | "placed") {
+        if !room.is_empty() && event_says_where(e) {
             let _ = write!(phrase, " in {room}");
         }
-        if text(e, "kind") == "appeared" && !other.is_empty() {
-            let _ = write!(phrase, ", maybe {other} moved there");
-        }
-        if !text(e, "detail").is_empty() {
-            let _ = write!(phrase, " ({})", text(e, "detail"));
-        }
+        phrase.push_str(&event_doubts(e));
         match lines.iter_mut().find(|(i, _)| i == id) {
             Some((_, line)) => {
                 let _ = write!(line, "; {phrase}");

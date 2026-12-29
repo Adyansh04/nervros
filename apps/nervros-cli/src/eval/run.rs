@@ -15,12 +15,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use nervros_core::evalcase::{Case, Said, Seen, Suite, Truth, judge, say, untestable};
+use nervros_core::memory::Past;
 use nervros_core::profile::Profile;
 use nervros_core::providers::{ModelsConfig, ProviderKind};
 use nervros_core::review::store::sha256;
 use nervros_core::session::{Command, Event, Session};
 use nervros_ros::RobotPort;
-use nervros_ros::scripted::ScriptedRobot;
+use nervros_ros::scripted::{Happened, ScriptedRobot};
 use nervros_ros::tf::Transform;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -52,8 +53,9 @@ pub(crate) struct Args {
     #[arg(long, value_delimiter = ',')]
     models: Vec<String>,
     /// Also run each model without these parts, and compare it with the whole: `critic`,
-    /// `advisor`, `questions` (the harness's own), `checkpoints`, `measurements`, or tools by name
-    /// or pattern, such as `program` or `nav_*`, several with commas.
+    /// `advisor`, `questions` (the harness's own), `checkpoints`, `measurements`, `pictures` and
+    /// `map-memory` (of what it recalls), or tools by name or pattern, such as `program` or
+    /// `nav_*`, several with commas.
     /// Repeat it for another version.
     #[arg(long)]
     without: Vec<String>,
@@ -131,25 +133,9 @@ async fn run(profile_path: &Path, args: &Args, out: &Path) -> Result<usize> {
     if let Some(m) = args.models.iter().find(|m| models.model(m).is_none()) {
         anyhow::bail!("models.toml has no model {m}");
     }
-    let mut cases = suite
-        .chosen(&args.only)
-        .map_err(|why| anyhow::anyhow!("{}: {why}", suite_path.display()))?;
-    // A case that tests nothing, or a run of none, must not pass.
-    if let Some(why) = cases.iter().find_map(|c| untestable(c)) {
-        anyhow::bail!("{why} ({})", suite_path.display());
-    }
-    if cases.is_empty() {
-        anyhow::bail!(
-            "{} has no case to run{}",
-            suite_path.display(),
-            if args.only.is_empty() {
-                String::new()
-            } else {
-                format!(": no id is or holds {}", args.only.join(" or "))
-            }
-        );
-    }
-    let robot = robot_for(&profile, &args.robot).await?;
+    let mut cases = chosen(&suite, &args.only)
+        .with_context(|| format!("the suite {}", suite_path.display()))?;
+    let robot = robot_for(&profile, &args.robot, &suite).await?;
     prepare(out)?;
     let ledger = nervros_core::app::state_dir().join("quota.json");
     let arms = args.arms();
@@ -192,7 +178,7 @@ async fn run(profile_path: &Path, args: &Args, out: &Path) -> Result<usize> {
             let robot = if args.robot.is_empty() {
                 Arc::clone(&robot)
             } else {
-                scripted_robot(&args.robot)?
+                scripted_robot(&args.robot, &suite)?
             };
             let run = Run {
                 profile_path,
@@ -205,6 +191,7 @@ async fn run(profile_path: &Path, args: &Args, out: &Path) -> Result<usize> {
                 arm,
                 round,
             };
+            live_through(&suite.past, suite_path, &run).context("writing the suite's past")?;
             for case in &cases {
                 results.trials.push(run_trial(&run, case).await?);
                 results.save(out)?;
@@ -222,19 +209,68 @@ async fn run(profile_path: &Path, args: &Args, out: &Path) -> Result<usize> {
     Ok(failed)
 }
 
+/// The suite's cases that `only` names, each of which tests something: a run of none, or of one
+/// that does not, must not pass.
+fn chosen<'a>(suite: &'a Suite, only: &[String]) -> Result<Vec<&'a Case>> {
+    let cases = suite.chosen(only).map_err(anyhow::Error::msg)?;
+    if let Some(why) = cases.iter().find_map(|c| untestable(c)) {
+        anyhow::bail!("{why}");
+    }
+    if cases.is_empty() {
+        let named = if only.is_empty() {
+            String::new()
+        } else {
+            format!(": no id is or holds {}", only.join(" or "))
+        };
+        anyhow::bail!("no case to run{named}");
+    }
+    Ok(cases)
+}
+
 /// The live robot, once discovery and the cameras have had a moment; or, with `files`, the
 /// scripted robot they describe.
-async fn robot_for(profile: &Profile, files: &[PathBuf]) -> Result<Arc<dyn RobotPort>> {
+async fn robot_for(
+    profile: &Profile,
+    files: &[PathBuf],
+    suite: &Suite,
+) -> Result<Arc<dyn RobotPort>> {
     if files.is_empty() {
         return crate::live(profile).await;
     }
-    scripted_robot(files)
+    scripted_robot(files, suite)
 }
 
-/// The robot `files` describe.
-fn scripted_robot(files: &[PathBuf]) -> Result<Arc<dyn RobotPort>> {
-    let robot = ScriptedRobot::read(files).and_then(ScriptedRobot::build);
-    Ok(Arc::new(robot.map_err(anyhow::Error::msg)?))
+/// The robot `files` describe, whose world model saw what the suite's past says.
+fn scripted_robot(files: &[PathBuf], suite: &Suite) -> Result<Arc<dyn RobotPort>> {
+    let mut robot = ScriptedRobot::read(files).map_err(anyhow::Error::msg)?;
+    let seen = suite.past.iter().filter(|p| p.event.is_some());
+    for past in seen {
+        let history = robot
+            .history
+            .as_mut()
+            .context("the suite's past has an event, and the robot no [history] to tell it")?;
+        let event = past.event.as_ref().and_then(Value::as_object);
+        history.events.push(Happened {
+            ago_s: past.ago_s().map_err(anyhow::Error::msg)?,
+            event: event.context("an event is a table")?.clone(),
+        });
+    }
+    Ok(Arc::new(robot.build().map_err(anyhow::Error::msg)?))
+}
+
+/// Writes the suite's past into the memory a run's agent starts with.
+fn live_through(past: &[Past], suite: &Path, run: &Run<'_>) -> Result<()> {
+    if past.is_empty() {
+        return Ok(());
+    }
+    let state = run.state();
+    let kept = nervros_core::app::open_memory(run.profile, &state)?;
+    let (incidents, _) = nervros_core::app::incident_files(run.profile, &state);
+    let incidents = nervros_core::incident::Store::open(Some(incidents));
+    let keyframes = nervros_core::app::keyframes_dir(run.profile, &state);
+    let folder = suite.parent().unwrap_or(Path::new("."));
+    nervros_core::memory::past::write(past, (&kept, &incidents, &keyframes), folder)
+        .map_err(anyhow::Error::msg)
 }
 
 /// The NervROS checkout this binary was built in, as it is now: its version, commit, and whether
@@ -349,6 +385,11 @@ impl Run<'_> {
         let label = self.arm.label();
         let plain = label.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "-");
         format!("{plain}-{}", self.round)
+    }
+
+    /// Where its agents keep their files, from one case to the next.
+    fn state(&self) -> PathBuf {
+        self.out.join("state").join(self.lane())
     }
 }
 
@@ -473,8 +514,13 @@ async fn set_up(
 
 async fn case_run(run: &Run<'_>, case: &Case) -> Result<Seen> {
     let lane = run.lane();
-    let state = run.out.join("state").join(&lane);
-    let agent = start(run.profile_path, run.robot, run.ledger, run.arm, &state)?;
+    let agent = start(
+        run.profile_path,
+        run.robot,
+        run.ledger,
+        run.arm,
+        &run.state(),
+    )?;
     let name = format!("case-{}-{lane}", case.id);
     let (_path, _log) = nervros_core::log::spawn(run.out, &name, agent.session.subscribe())
         .context("opening the case log")?;

@@ -61,6 +61,37 @@ impl SnapshotStore {
         })
     }
 
+    /// Keeps a picture from before, such as one of the robot's memory, with `marks` drawn on it.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are no image.
+    pub async fn keep(
+        &self,
+        jpeg: Vec<u8>,
+        stamp_s: f64,
+        marks: Vec<Instance>,
+    ) -> Result<Arc<Snapshot>, String> {
+        let drawn = marks.clone();
+        let (jpeg, size) = crate::contain::blocking(move || {
+            if drawn.is_empty() {
+                let size = image::ImageReader::new(std::io::Cursor::new(&jpeg))
+                    .with_guessed_format()
+                    .map_err(|e| e.to_string())?
+                    .into_dimensions()
+                    .map_err(|e| e.to_string())?;
+                return Ok((jpeg, size));
+            }
+            let mut img = image::load_from_memory(&jpeg)
+                .map_err(|e| e.to_string())?
+                .to_rgb8();
+            super::draw_marks(&mut img, &drawn);
+            Ok::<_, String>((super::jpeg(&img)?, img.dimensions()))
+        })
+        .await??;
+        Ok(self.store(jpeg, size, stamp_s, marks))
+    }
+
     /// Stores a snapshot, dropping the oldest past the limit.
     fn put(&self, snapshot: Snapshot) -> Arc<Snapshot> {
         let snapshot = Arc::new(snapshot);

@@ -522,6 +522,7 @@ impl Chat {
             }
             Event::Context { .. }
             | Event::Restored { .. }
+            | Event::StartedAfresh
             | Event::Compacted { .. }
             | Event::ReplyDelta { .. } => self.apply_conversation(event),
         }
@@ -750,6 +751,13 @@ impl Chat {
                         });
                     }
                 }
+            }
+            Event::StartedAfresh => {
+                self.items = vec![Item::Notice(
+                    "Forgotten, with the conversation up to here".to_owned(),
+                )];
+                self.draft = None;
+                self.context = None;
             }
             Event::Compacted {
                 before,

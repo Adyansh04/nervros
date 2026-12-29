@@ -424,7 +424,7 @@ impl Tool for NavStatus {
             );
         }
         let mut out = seen.json();
-        let zones = self.zones.all();
+        let zones = self.zones.in_force();
         let count =
             |keep: fn(&crate::zones::Zone) -> bool| zones.iter().filter(|z| keep(z)).count();
         out["zones"] = json!({

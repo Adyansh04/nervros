@@ -4,6 +4,8 @@
 
 use std::collections::VecDeque;
 
+use serde_json::Value;
+
 /// How a space's outline is drawn from its map.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutlineRule {
@@ -31,8 +33,8 @@ impl Default for OutlineRule {
 
 /// A map as `nav_msgs/OccupancyGrid` holds it: row-major cells from the origin, -1 unknown,
 /// 0 to 100 occupied.
-#[derive(Debug, Clone, Copy)]
-pub struct Grid<'a> {
+#[derive(Debug, Clone)]
+pub struct Grid {
     /// A cell's side, m.
     pub resolution: f64,
     /// The first cell's corner in the map frame, m.
@@ -42,7 +44,111 @@ pub struct Grid<'a> {
     /// Cells along y.
     pub height: usize,
     /// `width` x `height` values.
-    pub data: &'a [i8],
+    pub data: Vec<i8>,
+}
+
+impl Grid {
+    /// The map a `nav_msgs/OccupancyGrid` as JSON holds.
+    ///
+    /// # Errors
+    ///
+    /// It is turned on its origin: its cells would have to be turned too, and maps are not in
+    /// practice.
+    pub fn read(map: &Value) -> Result<Self, String> {
+        let info = &map["info"];
+        let number = |v: &Value| v.as_f64().unwrap_or(0.0);
+        if number(&info["origin"]["orientation"]["z"]).abs() > 1e-6 {
+            return Err("the map is turned on its origin".to_owned());
+        }
+        let size = |key: &str| {
+            info[key]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0)
+        };
+        let position = &info["origin"]["position"];
+        Ok(Self {
+            resolution: number(&info["resolution"]),
+            origin: [number(&position["x"]), number(&position["y"])],
+            width: size("width"),
+            height: size("height"),
+            data: map["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|v| v.as_i64().and_then(|v| i8::try_from(v).ok()).unwrap_or(-1))
+                .collect(),
+        })
+    }
+
+    /// Whether nothing solid on the map lies between two points, each on the map.
+    fn clear(&self, from: [f64; 2], to: [f64; 2]) -> bool {
+        let [dx, dy] = [to[0] - from[0], to[1] - from[1]];
+        let steps = (dx.hypot(dy) / self.resolution).ceil().max(1.0);
+        let mut at = 0.0;
+        while at <= steps {
+            let share = at / steps;
+            let point = [from[0] + dx * share, from[1] + dy * share];
+            let wall = cell_of(self, point)
+                .and_then(|c| self.data.get(c))
+                .is_none_or(|v| *v >= WALL_FROM);
+            if wall {
+                return false;
+            }
+            at += 1.0;
+        }
+        true
+    }
+
+    /// Whether a camera at `from` that looks along `facing` (rad, on the map) could show floor of
+    /// the space `outline` encloses, at most `within_m` away; one whose heading nobody knows, any
+    /// way it looked.
+    #[must_use]
+    pub fn in_view(
+        &self,
+        from: [f64; 2],
+        facing: Option<f64>,
+        outline: &[[f64; 2]],
+        within_m: f64,
+    ) -> bool {
+        const EVERY_M: f64 = 0.5;
+        // Half of the widest camera a robot carries, and its heading's error.
+        const HALF_VIEW: f64 = std::f64::consts::FRAC_PI_3;
+        let ahead = |dx: f64, dy: f64| {
+            facing.is_none_or(|facing| {
+                let off = (dy.atan2(dx) - facing).rem_euclid(std::f64::consts::TAU);
+                off.min(std::f64::consts::TAU - off) <= HALF_VIEW
+            })
+        };
+        if self.resolution <= 0.0 || outline.len() < 3 {
+            return false;
+        }
+        let bounds = |axis: usize| {
+            outline
+                .iter()
+                .fold((f64::MAX, f64::MIN), |(low, high), corner| {
+                    (low.min(corner[axis]), high.max(corner[axis]))
+                })
+        };
+        let ((x0, x1), (y0, y1)) = (bounds(0), bounds(1));
+        let mut y = y0 + EVERY_M / 2.0;
+        while y < y1 {
+            let mut x = x0 + EVERY_M / 2.0;
+            while x < x1 {
+                let (dx, dy) = (x - from[0], y - from[1]);
+                if dx.hypot(dy) <= within_m
+                    && ahead(dx, dy)
+                    && crate::builtins::inside([x, y], outline)
+                    && self.clear(from, [x, y])
+                {
+                    return true;
+                }
+                x += EVERY_M;
+            }
+            y += EVERY_M;
+        }
+        false
+    }
 }
 
 const FREE_UP_TO: i8 = 25;
@@ -395,13 +501,13 @@ mod tests {
         data
     }
 
-    fn grid(data: &[i8]) -> Grid<'_> {
+    fn grid(data: &[i8]) -> Grid {
         Grid {
             resolution: 0.1,
             origin: [0.0, 0.0],
             width: 300,
             height: 200,
-            data,
+            data: data.to_vec(),
         }
     }
 

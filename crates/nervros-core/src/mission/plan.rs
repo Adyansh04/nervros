@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use super::catalog::{Arg, Catalog, GO_TO_PLACE, GO_TO_POSE, GO_TO_TARGET, Skill, WALK_ROUTE};
 use super::hands::in_words;
 use crate::profile::PlaceConfig;
+use crate::zones::Held;
 
 /// Plans longer than this are split by the model into several missions.
 pub const MAX_STEPS: usize = 12;
@@ -246,6 +247,8 @@ pub struct Thing {
     pub name: String,
     /// Where it is on the map, when known.
     pub xy: Option<(f64, f64)>,
+    /// The room an object is in, by its id; empty when unknown, and for a room.
+    pub room: String,
 }
 
 /// What exists when a plan is compiled, and the robot as it starts.
@@ -271,6 +274,21 @@ impl World {
     /// Whether an object or room with this id is in the world model.
     fn knows(&self, id: &str) -> bool {
         self.objects.iter().chain(&self.rooms).any(|t| t.id == id)
+    }
+
+    /// The things with these ids, with what the world model calls them.
+    pub(super) fn held(&self, ids: &[String]) -> Vec<Held> {
+        ids.iter()
+            .map(|id| Held {
+                id: id.clone(),
+                name: self
+                    .objects
+                    .iter()
+                    .find(|o| o.id == *id)
+                    .map(|o| o.name.clone())
+                    .unwrap_or_default(),
+            })
+            .collect()
     }
 
     /// Whether the world model holds `id` as what an argument `names`: an object, a room, or
@@ -314,6 +332,12 @@ impl Sim {
             placed: Vec::new(),
             arms: BTreeMap::new(),
         }
+    }
+
+    /// What its hands hold, by id.
+    fn in_hand(&self) -> Vec<String> {
+        let held = self.holding.values().filter(|held| !held.is_empty());
+        held.cloned().collect()
     }
 
     /// Whether the robot is near enough to `target` for `step` to handle it: beside it, and with
@@ -625,6 +649,9 @@ pub struct PlannedStep {
     /// it; an end check that fails names the step that should have made it.
     #[serde(skip)]
     pub expect: Vec<String>,
+    /// What the hands hold as it begins, by id.
+    #[serde(skip)]
+    pub carries: Vec<String>,
     /// The mission waits after it for its work to be judged.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub checked: bool,
@@ -703,6 +730,9 @@ pub struct Compiled {
     pub concerns: Vec<String>,
     /// What the harness asked the operator about it, each with their answer, which is in it.
     pub answers: Vec<String>,
+    /// The hours at which a rule of the operator's forbids a step, by the step's id: read as the
+    /// mission starts, for steps that begin while it runs.
+    pub(super) forbidden: super::rules::Forbidden,
 }
 
 /// Something wrong with a plan, for the model to fix.
@@ -788,7 +818,7 @@ pub fn compile(
                     }
                     let target = spot.as_ref().map(|s| s.id.clone());
                     let may_take = may_take(step, spot.as_ref(), world, &steps);
-                    let before = sim.state();
+                    let (carries, before) = (sim.in_hand(), sim.state());
                     let chosen = links.chosen(step, spot.as_ref());
                     if let Some(spot) = spot {
                         sim.at = Some(spot.id);
@@ -823,6 +853,7 @@ pub fn compile(
                         reach: None,
                         may_take,
                         expect,
+                        carries,
                         filled,
                     });
                 }
@@ -851,6 +882,7 @@ pub fn compile(
         goal: sim.end_state(),
         concerns: Vec::new(),
         answers: Vec::new(),
+        forbidden: super::rules::Forbidden::new(),
     })
 }
 
@@ -1458,6 +1490,7 @@ mod tests {
                 id: "R8".into(),
                 name: "hallway".into(),
                 xy: Some((8.0, 0.0)),
+                ..Thing::default()
             }],
             ..World::default()
         };
@@ -1484,6 +1517,7 @@ mod tests {
             id: id.to_owned(),
             name: name.to_owned(),
             xy: Some((x, y)),
+            ..Thing::default()
         }
     }
 

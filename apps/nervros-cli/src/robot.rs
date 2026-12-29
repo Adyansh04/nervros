@@ -391,6 +391,7 @@ fn print_event(e: &Event, logs: &Path) {
                 exchanges.len()
             );
         }
+        Event::StartedAfresh => println!("  [forgotten, with the conversation up to here]"),
         Event::Compacted {
             before,
             after,

@@ -12,6 +12,7 @@ pub mod doctor;
 pub mod incident;
 pub mod integrations;
 pub mod job;
+pub mod memory;
 pub mod mission;
 pub mod model;
 mod persist;
@@ -32,11 +33,13 @@ pub use config::{profile, schemas};
 pub use mission::check::{ago, how_long};
 pub(crate) use mission::schedule;
 pub use model::{llm, providers};
+pub use tools::places;
 pub use tools::places::room_label;
+pub(crate) use tools::point;
 pub use tools::{
-    background, bag, builtins, editor, look, mcp, ros_tools, segment, skills, vision, watch, zones,
+    background, bag, boundary, builtins, editor, look, mcp, ros_tools, segment, skills, vision,
+    watch, zones,
 };
-pub(crate) use tools::{memory, places, point};
 
 /// Whole seconds since the Unix epoch; 0 for a clock set before it.
 #[must_use]

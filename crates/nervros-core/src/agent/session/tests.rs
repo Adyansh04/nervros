@@ -713,6 +713,38 @@ async fn the_operator_compacts_and_resumes_a_conversation() {
     assert!(matches!(restored, Event::Restored { exchanges } if exchanges.len() == 4));
 }
 
+#[tokio::test]
+async fn a_conversation_that_is_forgotten_goes_once_the_reply_under_way_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("history.json");
+    let model = MockCompletionModel::from_turns([MockTurn::text("It is gone.")]);
+    let session = Session::start(
+        Arc::new(Scripted::new(model)),
+        registry(Risk::Observe),
+        Arc::new(Guard::new(Policy::default())),
+        None,
+        SessionConfig {
+            history_file: Some(file.clone()),
+            resume: Some(History::sample(2, 10)),
+            ..SessionConfig::default()
+        },
+    );
+    let mut rx = session.subscribe();
+    session.send(Command::User("Forget all of today.".into()));
+    session.send(Command::StartAfresh);
+    let events = collect_until_finished(&mut rx, |_| None, &session).await;
+    assert!(events.iter().any(|e| matches!(e, Event::Reply { .. })));
+    let next = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    assert!(matches!(next, Ok(Ok(Event::StartedAfresh))), "{next:?}");
+    let emptied = async {
+        while std::fs::read_to_string(&file).map_or(true, |text| text.contains("Forget")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(5), emptied).await;
+    assert!(waited.is_ok(), "the file still holds it");
+}
+
 struct Slow(ToolSpec, Duration);
 
 #[async_trait]

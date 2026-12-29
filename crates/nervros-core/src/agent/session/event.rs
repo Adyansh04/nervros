@@ -82,6 +82,9 @@ pub enum Command {
     },
     /// Carry on an earlier conversation instead of this one.
     Restore(History),
+    /// Start a new conversation once the reply under way is given, and keep nothing of this one:
+    /// what was said in it is to be forgotten.
+    StartAfresh,
 }
 
 /// Why a request asked of the operator did not run.
@@ -251,6 +254,8 @@ pub enum Event {
         /// Each message's text, and whether the operator wrote it.
         exchanges: Vec<(bool, String)>,
     },
+    /// The conversation so far was dropped, as what was said in it is forgotten: a new one starts.
+    StartedAfresh,
     /// The conversation was condensed to stay inside the model's context.
     Compacted {
         /// Its estimated size before, in tokens.

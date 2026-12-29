@@ -11,6 +11,7 @@ use super::catalog::Catalog;
 use super::check::Observed;
 use super::execution::boot_of;
 use super::plan::{Author as By, Compiled, Plan, PlannedStep, Problem, Thing, World};
+use super::rules::Forbidden;
 use super::sanity::{Concern, Verdict};
 use super::tool::{concern_line, questioned};
 use super::{
@@ -190,7 +191,7 @@ impl Missions {
             .collect()
     }
 
-    fn world_of(&self, seen: &Observed) -> World {
+    pub(super) fn world_of(&self, seen: &Observed) -> World {
         let things = |msg: &Value, list: &str, name: fn(&Value) -> &str, at: &str| {
             msg[list]
                 .as_array()
@@ -205,6 +206,7 @@ impl Missions {
                                 id: o["id"].as_str().unwrap_or_default().to_owned(),
                                 name: name(o).to_owned(),
                                 xy,
+                                room: o["room_id"].as_str().unwrap_or_default().to_owned(),
                             }
                         })
                         .collect::<Vec<Thing>>()
@@ -310,7 +312,11 @@ impl Missions {
             return ToolOutcome::refused(why);
         }
         let out_of_reach = self.judge_reach(&mut compiled, &catalog, &world).await;
-        let (blocking, concerns) = self.concerns(&compiled, &catalog, out_of_reach, by).await;
+        let mut found = out_of_reach;
+        if let Some(rules) = self.rules.get().filter(|_| by == By::Model) {
+            found.extend(rules.unlike(&compiled.steps, &self.request(), &world, &catalog));
+        }
+        let (blocking, concerns) = self.concerns(&compiled, &catalog, found, by).await;
         if blocking && by == By::Model && !self.questioned.swap(true, Ordering::SeqCst) {
             return questioned(&concerns);
         }
@@ -346,9 +352,10 @@ impl Missions {
                 Ok(c) => c,
                 Err(problems) => return Err(self.rejected(&json!(problems), sent, by).await),
             };
-            let fenced = self.fenced(&compiled, world, catalog);
-            if !fenced.is_empty() {
-                return Err(self.rejected(&json!(fenced), sent, by).await);
+            let mut broken = self.fenced(&compiled, world, catalog);
+            broken.extend(self.against_rules(&compiled.steps, world, catalog));
+            if !broken.is_empty() {
+                return Err(self.rejected(&json!(broken), sent, by).await);
             }
             // Asked only about a sound plan, and once: with the answers in it, it is checked again.
             if std::mem::replace(&mut settled, true)
@@ -366,18 +373,37 @@ impl Missions {
         }
     }
 
-    /// Why a plan checked earlier may not run now, if it may not: a zone added since, or a
-    /// straight walk that now starts somewhere else.
-    pub(super) async fn still_clear(&self, compiled: &Compiled) -> Result<(), String> {
-        if self.guard.get().and_then(|g| g.zones()).is_none() {
-            return Ok(());
+    /// Why a plan checked earlier may not run now, if it may not: a zone or a rule added since, a
+    /// rule's hours, or a straight walk that now starts somewhere else. For one that may, when a
+    /// rule forbids each of its steps.
+    pub(super) async fn still_clear(&self, compiled: &Compiled) -> Result<Forbidden, String> {
+        let rules = self.rules.get().filter(|r| !r.all().is_empty());
+        if self.guard.get().and_then(|g| g.zones()).is_none() && rules.is_none() {
+            return Ok(Forbidden::new());
         }
         let catalog = self.catalog().await?;
         let world = self.world_of(&self.observe().await);
-        match self.fenced(compiled, &world, &catalog).first() {
+        let mut broken = self.fenced(compiled, &world, &catalog);
+        broken.extend(self.against_rules(&compiled.steps, &world, &catalog));
+        match broken.first() {
             Some(problem) => Err(problem.message.clone()),
-            None => Ok(()),
+            None => Ok(rules
+                .map(|r| r.hours_of(&compiled.steps, &world, &catalog))
+                .unwrap_or_default()),
         }
+    }
+
+    /// The steps that break one of the operator's rules now.
+    fn against_rules(
+        &self,
+        steps: &[PlannedStep],
+        world: &World,
+        catalog: &Catalog,
+    ) -> Vec<Problem> {
+        self.rules
+            .get()
+            .map(|r| r.broken(steps, world, catalog, crate::now_s()))
+            .unwrap_or_default()
     }
 
     /// Why a plan may not run on the robot's skills as they are now: a taught skill defined again
@@ -447,12 +473,12 @@ impl Missions {
         &self,
         compiled: &Compiled,
         catalog: &Catalog,
-        out_of_reach: Vec<Concern>,
+        others: Vec<Concern>,
         by: By,
     ) -> (bool, Vec<Concern>) {
         let request = self.request();
         let mut found = sanity::check(&request, &compiled.steps, &self.config.checks);
-        found.extend(out_of_reach);
+        found.extend(others);
         found.extend(sanity::dead_ends(&compiled.steps, catalog));
         if !found.is_empty() {
             return (true, found);

@@ -198,6 +198,24 @@ async fn world_checks(
     let services = [
         ("history", &world.history, WorldConfig::HISTORY_TYPE),
         ("approach", &world.approach, WorldConfig::APPROACH_TYPE),
+        ("view", &world.view, WorldConfig::VIEW_TYPE),
+        (
+            "forget_views",
+            &world.forget_views,
+            WorldConfig::FORGET_TYPE,
+        ),
+        (
+            "search_views",
+            &world.search_views,
+            WorldConfig::SEARCH_TYPE,
+        ),
+        ("tell_place", &world.tell_place, WorldConfig::TELL_TYPE),
+        (
+            "change_report",
+            &world.change_report,
+            WorldConfig::CHANGES_TYPE,
+        ),
+        ("judge_change", &world.judge_change, WorldConfig::JUDGE_TYPE),
     ];
     let named = services
         .into_iter()

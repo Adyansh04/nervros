@@ -68,6 +68,7 @@ uuid = { version = "=1.26.1", features = ["v4", "v7", "serde"] }
 mimalloc = "=0.1.52"
 rerun = { version = "=0.38.1", default-features = false, features = ["native_viewer", "sdk"] }
 egui_kittest = { version = "=0.36.2", features = ["wgpu", "snapshot"] }
+jiff = "=0.2.37"
 humantime = "=2.4.0"
 # Span export, behind the apps' `otlp` feature; the versions rerun already builds.
 opentelemetry = { version = "=0.32.0", default-features = false, features = ["trace"] }

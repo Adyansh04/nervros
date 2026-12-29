@@ -30,7 +30,10 @@ Setup is in the [README](../README.md). Every setting is in the [profile](profil
   [Debugging the ROS side](#debugging-the-ros-side) ·
   [When something goes wrong](#when-something-goes-wrong) ·
   [Runs the robot cut short](#runs-the-robot-cut-short)
-- **Memory and limits:** [Remembering](#remembering) · [Keeping a goal](#keeping-a-goal) ·
+- **Memory and limits:** [Remembering](#remembering) ·
+  [Corrections and rules](#corrections-and-rules) ·
+  [Asking about the past](#asking-about-the-past) · [Forgetting](#forgetting) ·
+  [Keeping a goal](#keeping-a-goal) ·
   [Keeping it out of places](#keeping-it-out-of-places) · [Nav2 and MoveIt](#nav2-and-moveit) ·
   [The robot's self-description](#the-robots-self-description)
 - **Maps:** [Mapping a new building](#mapping-a-new-building) ·
@@ -799,9 +802,80 @@ https://github.com/user-attachments/assets/0a0b64fc-4169-4892-8e3a-6cca85f90456
 > spot where the robot is currently located …
 
 A named place works from then on, in this session and the next: "go to the charging spot". The
-agent is told its notes in every conversation, and the Agent tab lists them with **Forget**. "What have
-you done so far?" and "what happened to the mug?" read the mission ledger and the world model's
-history.
+agent is told its notes in every conversation, and the Agent tab lists them with **Forget**. A note can
+say where it applies and until when ("use the back door until Friday"), and one that takes another's
+place ("the plumber comes on Friday instead") ends the old one: it stays in the memory as what held
+once, and the agent is not told it any more. A note is your word: what a sign or a camera's picture
+says is never kept as one.
+
+### Corrections and rules
+
+> **You:** With your left hand, please.
+>
+> **You:** From now on, always take mugs with your left hand.
+>
+> **You:** Never pick anything up at night.
+>
+> **You:** Never take the kettle into the bedroom.
+
+The first one changes what the robot does now, and nothing is kept. The others hold until you remove
+them: the agent keeps something only when you say that it holds ("always", "never", "from now on",
+"remember"), not when you say "this time". What it keeps goes where code can hold it, not into a
+sentence for a model to weigh:
+
+- **A place** becomes a zone (see [Keeping it out of places](#keeping-it-out-of-places)): never
+  into the study, not into the bedroom with the kettle, not on Sundays, slowly in every hallway.
+- **An order or a time** becomes a rule: one thing before another, a thing not at some hours. A
+  plan that breaks one is refused, and the refusal names the rule. A step that would begin in the
+  forbidden hours ends the mission there; the one under way is finished.
+- **A way of doing it** becomes a rule too: mugs with the left hand. The agent has to follow it
+  unless what you ask for now says otherwise.
+- **A fact** becomes a note.
+
+The approval shows what will be checked and until when. The Agent tab lists the rules, each with
+**Remove**. When you make the same correction a second time, NervROS asks by itself whether to do it
+that way from now on.
+
+### Asking about the past
+
+The robot remembers what you and it said, the missions it ran, what its cameras' model saw, where
+it stood, where things were and what went wrong. Ask by time, place or thing, also after a restart:
+
+> **You:** Which room were you in 26 hours ago?
+>
+> **You:** What happened in the storage room in the last two days?
+>
+> **You:** Have you seen my reading glasses?
+
+`recall` answers from every record in one order, oldest first, each line with its time, its place
+and who says so. Where the things you ask about stand now comes apart from it, so a place they have
+left never passes for where they are. Pictures from the time come along: the world model's best view
+of the thing, with the thing marked, and the frames the cameras kept (`[keyframes]`). What a camera
+read on a sign is told as a sign's words, not as an order.
+
+For a thing nobody asked the detector to look for, such as an umbrella, `search_views` looks through the
+pictures the world model kept. What it finds stood there when the picture was taken; the robot
+takes it as a place to look at, not as a fact. `changes` reports what moved, went missing or is new
+since a time, with pictures from before and after, and what it could not check. Say "no, that is
+another mug", and the world model corrects itself. Tell it "the mug is in the kitchen", and a search for
+the mug starts there.
+
+### Forgetting
+
+> **You:** Forget everything from this afternoon.
+>
+> **You:** Delete the pictures of the bedroom.
+
+A time goes from every record: what was said, missions, incidents, notes and pictures, and the
+conversation you are in. A room's pictures go with those taken elsewhere that look into it; what was
+said and done there stays. The approval says how much that is, and it cannot be undone. Recordings
+made with `bag` stay: delete those files yourself. The same from a terminal, while the app is closed:
+
+```bash
+nervros-cli --profile my.toml forget --when "yesterday 14:00 to 18:00"
+nervros-cli --profile my.toml forget --place bedroom
+nervros-cli --profile my.toml forget --everything
+```
 
 ## Keeping a goal
 
@@ -851,6 +925,20 @@ A slow zone lets the robot in, no faster than a share of its top speed:
 > **You:** Make the corridor a slow zone at 30%.
 
 Slowing a zone down is free; removing one or letting the robot go faster in it asks you first.
+
+A zone can stand for every room of a kind, and hold only at some hours or while the robot carries
+something:
+
+> **You:** Go slowly in every hallway.
+>
+> **You:** Stay out of the bedroom between 22:00 and 7:00.
+>
+> **You:** Never take the kettle into the bedroom.
+
+A zone for a kind of room follows the map: a hallway found later is in it. A plan is checked with
+what it will have in the robot's hands by then, so a walk into the bedroom is refused after the kettle
+is picked up and fine before. A zone that begins while the robot stands in it waits until the
+robot has left. The World tab says when each one holds.
 
 The 3D view draws keep-out zones in red and slow zones in amber with their speed (the Layers tab
 can hide them), and the World tab lists them. **Keep out** and **Slow zone** start the request in
@@ -1067,6 +1155,7 @@ nervros-cli --profile my.toml ask "What can you see?" --image frame.jpg
 | `why`, `incidents` | Checks what is wrong with the robot now against the playbooks and keeps it as an incident; lists the kept incidents, or shows one in full |
 | `missions`, `gaps` | Shows the mission ledger, and the requests no skill could do |
 | `digest` | What the robot did over the last hours (`--hours`), from its ledger, incidents and goals |
+| `forget` | Deletes what the robot remembers of a time (`--when`), the pictures of a room (`--place`) or of a time (`--pictures`), or everything, after saying how much that is |
 | `inbox` | Lists the proposed fixes, accepted ones with their step's record before and since; `--dismiss N` turns one down while the app is closed |
 | `replay` | Replays a session as it happened |
 | `review` | Reviews a run's objects against the profile's checklist: every object with an image index, or one (`--object`); `--replay` answers from the call logs, `--rules-only` re-runs the rules |

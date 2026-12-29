@@ -254,11 +254,12 @@ about = "It points down at the floor in front of the robot."
 
 ### `[keyframes]`
 
-Each camera's frames kept on disk as its view changes, for `when`. It needs `[look]`. Every
+Each camera's frames kept on disk as its view changes, for `when` and `recall`. It needs `[look]`. Every
 `period_s` each camera's newest frame is compared with that camera's last kept one, by a small grey
 thumbnail, and kept when it differs: a still robot in a still room keeps almost nothing. Frames go
-under the state directory, `keyframes/<robot>/<camera>/<kept>_<stamp>.jpg`: when the frame was kept
-and its own stamp, in milliseconds.
+under the state directory, `keyframes/<robot>/<camera>/<kept>_<stamp>_<facing>.jpg`: when the frame
+was kept and its own stamp, in milliseconds, and which way the camera looked on the map, in degrees,
+when TF says so. `forget` deletes those of a time or of a room.
 
 | Key | Default | |
 |---|---|---|
@@ -317,9 +318,19 @@ that share beside the room and object counts. `list_places`, `robot_state` and m
 and objects. The app's World tab lists the rooms with how much of their floor and walls was seen,
 and its **Explore** button asks the agent to explore.
 
-`history` names canopy's `canopy_msgs/srv/ObjectHistory` service: what happened to each object,
-when it appeared, moved, went missing, was seen again or merged. `recall` reads it, and a failed
-mission's report says where its object was last seen. An id the world model does not hold, such
+Its memory is asked through canopy's services, each named by a key of its own and each optional. A
+tool is there when its service is named:
+
+| Key | canopy's service | For |
+|---|---|---|
+| `history` | `canopy_msgs/srv/ObjectHistory` | What happened to each object: `recall`, `when`, and a failed mission's report. |
+| `view` | `GetView` | The best picture it kept of an object: `recall`, `search_views`, `changes`. |
+| `search_views` | `SearchViews` | A thing the map does not hold, looked for in the pictures it kept: `search_views`. |
+| `change_report`, `judge_change` | `ChangeReport`, `JudgeChange` | What is different since a time, and the operator's word on one change: `changes`. |
+| `tell_place` | `TellPlace` | Where the operator says a thing is: `tell_place`. |
+| `forget_views` | `ForgetViews` | Its pictures, deleted: `forget`. |
+
+A failed mission's report says where its object was last seen. An id the world model does not hold, such
 as an executor's `mug_4`, names its object only when one object of that kind is known. With
 several mugs, the robot's own missions with `mug_4` say where it went instead.
 
@@ -463,8 +474,11 @@ means = [{ below = 1.1, says = "stopped on something" }, { from = 1.1, says = "c
 - A signal nothing publishes is left out of the table; when the hand a step used has none, the table
   says that it is not measured on this robot.
 
-Missions are kept in a ledger beside the quota file. The card shows how each step went before, and
-`recall`, the Library tab and `nervros-cli missions` read the ledger.
+Missions are kept in a ledger in the robot's memory. The card shows how each step went before, and
+`recall`, the Library tab and `nervros-cli missions` read the ledger. The memory is one SQLite file
+per robot in the state directory, `memory/<robot>.sqlite3`: the ledger, what was said, what a
+camera's model saw, where the robot stood, and the operator's notes. It keeps 180 days. What the
+world model knows of the past stays there and is asked for when it is needed.
 
 A run the robot or the executor ended, rather than the plan, is kept with its fault: the robot could
 not move, the deadman stopped it, the executor shut down or restarted, a skill's server was not up,
@@ -921,11 +935,15 @@ The rest are the checks you would run yourself before blaming the model:
 | `background` | Lists what runs in the background, whichever tool started it: watches, schedules, recordings, and program, search and patrol jobs, recently ended jobs with their results too. Cancels one by its id, or all. |
 | `bag` | Records topics as `ros2 bag record` does, to an MCAP file `ros2 bag info` and `ros2 bag play` read, from the messages as they came off the wire, in the state directory: at most 2 at a time, an hour and 2 GB each, 20 GB in all. A recording ends at its limit or when cancelled, and says so in the chat. `info` shows one or lists them. It does not play back, since that would publish on the robot's topics. |
 | `plot` | Draws a number from a topic's messages over time in the app's Plots tab, as `rqt_plot` does, for two minutes unless told longer. A joint state's joint is named, as `position.right_elbow_joint`; a topic quiet now, as a velocity command while the robot stands, is checked against its type and drawn once it publishes. |
-| `memory` | Keeps what the operator asks it to remember across sessions ("the kitchen door sticks"), in the state directory, one file per robot; lists and forgets notes. The model is told the notes whenever they change, and the Agent tab lists them. Remembering and forgetting are approved like an edit. |
+| `memory` | Keeps what the operator asks it to remember across sessions ("the kitchen door sticks"), with where it applies, until when, and which note it takes the place of; lists and forgets notes. A note is the operator's word: one they did not say, such as a sign's, is refused. The model is told the notes that hold whenever they change, and the Agent tab lists them. Remembering and forgetting are approved like an edit, on a card that shows the whole note. |
+| `forget` | Deletes what the robot remembers of a time, the pictures of a time or a room, or everything: from its memory, the kept frames, the session logs and the world model's pictures (`[world] forget_views`). The operator is asked every time, whatever the autonomy, with how much goes. |
+| `search_views` | With `[world] search_views`: looks through the pictures the world model kept for a thing its map does not hold; what it finds is a place to look at. |
+| `changes` | With `[world] change_report`: what moved, went missing, was replaced or is new since a time, with pictures from before and after, and what could not be checked. With `judge_change` it passes on the operator's word on one change, approved like an edit. |
+| `tell_place` | With `[world] tell_place`: passes on where the operator says a thing is; only what they said. |
 | `goal` | With `[mission]`: keeps a goal the operator wants to hold across missions and sessions ("keep the mug on the tray"), with the predicates that hold once it is met (`at`, `holding`, `inside`, `on`), a budget of missions and an optional time limit, in the state directory, one file per robot. NervROS judges it after every mission the agent runs and reports, and at start, and the agent works toward it with missions that name it in `run_mission`'s `goal`. It ends met, exhausted, or impossible when the agent gives it up with the reason. Setting, pausing and giving up are approved like an edit. |
 | `schedule` | With `[mission]`: runs a plan again and again, such as a patrol every 30 minutes, a set number of times, or each time something happens: an object of a kind appears, in a room or anywhere, or a condition on a topic as `watch` takes it becomes true. To only be told, `watch` does that. The operator approves it once for all its runs; a run is skipped while the robot is disarmed or busy, and stopping the robot cancels every schedule. The Mission tab lists them. |
-| `recall` | With `[mission]`: what the robot did lately, from the mission ledger, what happened to an object, from `[world] history` and the robot's own missions with it, and the operator's notes. |
-| `plans` | With `[mission]`: saves a plan that worked by name ("evening check"), lists them, and runs one again. |
+| `recall` | What happened before now, by words, a thing, a time ("yesterday afternoon", "last 3 h") or a room: what was said, missions, what a camera saw, what the world model saw happen to things (`[world] history`), incidents and notes, in one order with time and place, how the things asked about stand now apart from it, and up to three pictures. |
+| `plans` | With `[mission]`: saves a plan that worked by name ("evening check"), lists them, runs one again, and finds plans that worked for a request like this one. |
 | `skill_gap` | With `[mission]`: logs a request no skill can do, and why; planning that gives up logs one itself. The Library tab and `nervros-cli gaps` list them. |
 | `program` | With `[mission]`: runs a short [Rhai](https://rhai.rs) program for what takes loops, counting or measuring, sandboxed (no files, network or `eval`, bounded in operations and size), on the robot's functions: the world model, topic reads and rates, TF, waits, and skills, each run as a mission. One that moves is approved once, with the skills its text names and its time limit, and runs as a job with Stop; one that only reads runs at once. Programs are kept by name per robot in the state directory, and the Library tab lists them. |
 | `search` | With `[mission]`: finds something, ranking where to look from the world model's sightings and history and where such things usually are, then going to each place and looking until the detector sees it; approved once, with the places it will look in order. `plan` lists the places without moving. |
@@ -933,7 +951,8 @@ The rest are the checks you would run yourself before blaming the model:
 | `point` | With a `segment` model in the models file: points at what the operator names in the frame a camera's detector marks, found as `look` finds it, or the newest frame when there are no marks, including things no detector marks, and says which mark a point lands on. |
 | `skill` | With `skills`: reads one skill's procedure. |
 | `tag_place`, `forget_place` | Remembers where the robot stands, and which way it faces, as a named place; forgets one. Each is an `annotate` call: approval when supervised, no arming. |
-| `geofence` | Lists, adds, slows and removes zones (see `[geofence]`): keep-out zones and slow zones, around a room, an object (its size and a margin), a place, or corners on the map. Adding is free, and a keep-out zone is refused while the robot stands inside it or when a type names several rooms; removing a keep-out zone always asks the operator, removing or speeding up a slow zone asks too. |
+| `rule` | With `[mission]`: the operator's standing rules, checked on every plan and as each step starts: `before` (one thing before another), `not_at` (a thing not at some hours) and `with` (a thing always with one value of an argument, which gives way to what the request says). Only what the operator said to keep; adding is approved like an edit, on a card that says what is checked, and removing asks every time. The Agent tab lists them. |
+| `geofence` | Lists, adds, slows and removes zones (see `[geofence]`): keep-out zones and slow zones, around a room, every room of a kind, an object (its size and a margin), a place, or corners on the map; always, or only at some hours or while the robot carries something. Adding is free, and a keep-out zone is refused while the robot stands inside it or when a type names several rooms; removing a keep-out zone always asks the operator, removing or speeding up a slow zone asks too. |
 | `nav_status` | With `[nav2]`: whether Nav2's servers are up, how sure localization is, what moves the base and how far it has to go, what the collision monitor is doing, the speed limit in force, what failed in its behaviour tree lately, and the zones. |
 | `nav_check` | With `[nav2]`: whether the robot can get to a place, a room, an object or a point, how far and about how long, and through which zones, from Nav2's planner without moving (refused while Nav2 is on its way, since a request would cut into its own planning); and what Nav2's costmap holds at a spot. |
 | `collision_monitor` | With `[nav2]`: the collision monitor's polygons and what each does; the monitor on or off, a polygon on or off, and a polygon's shape where Nav2 allows it. Turning on and growing are free; turning off and shrinking ask the operator. |

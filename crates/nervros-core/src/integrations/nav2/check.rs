@@ -375,6 +375,7 @@ mod tests {
                 polygon: vec![[2.0, -1.0], [4.0, -1.0], [4.0, 1.0], [2.0, 1.0]],
                 rule: Rule::Slow(SpeedLimit::Percent(50.0)),
                 fixed: false,
+                ..Zone::default()
             })
             .unwrap();
         zones

@@ -161,6 +161,10 @@ enum Command {
         #[arg(long, default_value_t = 24.0)]
         hours: f64,
     },
+    /// Delete for good what the robot remembers of a time, the pictures of a time or a room, or
+    /// all of it, after saying how much that is. With the `ros` feature the world model deletes
+    /// its pictures too, when it runs.
+    Forget(records::ForgetArgs),
     /// The fixes proposed after a step failed again: each with its step's record before and
     /// since, once accepted. Accepting runs a tool, so it is the app's or the chat's to do.
     Inbox {
@@ -332,6 +336,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Replay { log } => records::replay(&log),
         Command::Missions { id, limit } => records::missions(&cli.profile, id.as_deref(), limit),
         Command::Digest { hours } => records::digest(&cli.profile, hours),
+        Command::Forget(args) => records::forget(&cli.profile, args).await,
         Command::Inbox { dismiss } => records::inbox(&cli.profile, dismiss),
         Command::Gaps { limit } => records::gaps(&cli.profile, limit),
         Command::Case { log, id, append } => records::case(&log, &id, append.as_deref()),

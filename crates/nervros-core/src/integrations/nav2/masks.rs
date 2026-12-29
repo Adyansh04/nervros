@@ -270,9 +270,10 @@ pub(super) fn spawn(
                     return;
                 };
                 let mine: Vec<Zone> = zones
-                    .all()
-                    .into_iter()
+                    .in_force()
+                    .iter()
                     .filter(|z| layer.carries(z))
+                    .cloned()
                     .collect();
                 drop(zones);
                 let info = &grid["info"];
@@ -362,6 +363,7 @@ mod tests {
             polygon: polygon.to_vec(),
             rule,
             fixed: false,
+            ..Zone::default()
         }
     }
 

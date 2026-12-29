@@ -70,6 +70,80 @@ pub struct ScriptedRobot {
     pub frames: BTreeMap<String, PathBuf>,
     /// How a mission moves the robot; without it, nothing does.
     pub motion: Option<Motion>,
+    /// What the world model saw happen to its objects.
+    pub history: Option<History>,
+}
+
+/// A world model's object history: canopy's `ObjectHistory` service and its events.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    /// The service.
+    pub service: String,
+    /// The events, in no order.
+    #[serde(default, rename = "event")]
+    pub events: Vec<Happened>,
+}
+
+/// One event: how long before the robot started, and the fields of an `ObjectEvent`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Happened {
+    /// Seconds.
+    pub ago_s: f64,
+    /// The message, but for its stamp.
+    #[serde(flatten)]
+    pub event: serde_json::Map<String, Value>,
+}
+
+impl History {
+    /// Answers as canopy does: the events of the objects a query names by id or by a word of
+    /// their label, since a time, the newest `max_events`, oldest first.
+    fn answering(self) -> impl Fn(&Value) -> Result<Value, crate::RosError> + Send + Sync {
+        let began_s = crate::now_s();
+        let mut events: Vec<(f64, Value)> = self
+            .events
+            .into_iter()
+            .map(|h| {
+                let at_s = began_s - h.ago_s;
+                let mut event = Value::Object(h.event);
+                event["stamp"] = json!({"sec": whole(at_s), "nanosec": 0});
+                (at_s, event)
+            })
+            .collect();
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        move |request| {
+            let since = request["since"]["sec"].as_f64().unwrap_or(0.0);
+            let query = request["query"].as_str().unwrap_or_default().to_lowercase();
+            let most = request["max_events"].as_u64().filter(|n| *n > 0);
+            let most = most.map_or(50, |n| usize::try_from(n).unwrap_or(usize::MAX));
+            let found: Vec<&Value> = events
+                .iter()
+                .filter(|(at_s, event)| *at_s >= since && names(&query, event))
+                .map(|(_, event)| event)
+                .collect();
+            Ok(json!({"events": found[found.len().saturating_sub(most)..], "message": ""}))
+        }
+    }
+}
+
+/// Whether a query names an event's object: by its id, or by words its label has.
+fn names(query: &str, event: &Value) -> bool {
+    let of = |key: &str| event[key].as_str().unwrap_or_default().to_lowercase();
+    let (id, label) = (of("id"), of("label"));
+    query.split_whitespace().all(|word| {
+        word == id
+            || label
+                .split_whitespace()
+                .any(|w| w.trim_end_matches('s') == word.trim_end_matches('s'))
+    })
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "seconds since 1970 fit for centuries"
+)]
+fn whole(seconds: f64) -> i64 {
+    seconds as i64
 }
 
 /// A service that answers by what a request's text field says.
@@ -567,6 +641,7 @@ impl ScriptedRobot {
         self.replies.extend(other.replies);
         self.frames.extend(other.frames);
         self.motion = other.motion.or(self.motion);
+        self.history = other.history.or(self.history);
         self.actions.extend(other.actions);
         self.topics.extend(other.topics);
         self.graph.topics.extend(other.graph.topics);
@@ -629,6 +704,12 @@ impl ScriptedRobot {
             robot = robot.with_service(&service, move |_| {
                 Ok(json!({"full_node_names": hosted, "unique_ids": ids}))
             });
+        }
+        if let Some(history) = self.history {
+            let service = history.service.clone();
+            let kind = "canopy_msgs/srv/ObjectHistory".to_owned();
+            graph.services.push((service.clone(), vec![kind]));
+            robot = robot.with_service(&service, history.answering());
         }
         for (node, params) in self.params {
             robot = with_params(robot, &mut graph, &node, params);

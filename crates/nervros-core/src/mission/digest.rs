@@ -80,6 +80,14 @@ pub fn compose(p: &Period<'_>) -> String {
         .filter(|m| matches!(m.outcome.as_str(), "failure" | "timeout"))
         .map(|m| format!("{} at {}: {}", m.intent, m.failed_step, m.reason))
         .collect();
+    let named = |outcome: &str| -> Vec<String> {
+        fair.iter()
+            .filter(|m| m.outcome == outcome)
+            .map(|m| m.intent.clone())
+            .collect()
+    };
+    push_lines(&mut out, "Done", &named("success"));
+    push_lines(&mut out, "Stopped", &named("canceled"));
     push_lines(&mut out, "Failed", &failed);
     push_lines(&mut out, "Skills on fair runs", &skill_records(&fair));
     push_lines(&mut out, "Changed in the world model", p.world);

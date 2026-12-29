@@ -1,11 +1,15 @@
 //! What the agent has done, read back: a session log replayed, the missions and skill gaps the
-//! ledger keeps, and a session turned into an eval case.
+//! ledger keeps, and a session turned into an eval case; and a time of it forgotten.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
+use nervros_core::memory::{Kept, Period, Records, Scope, WorldMemory, clock};
 use nervros_core::mission::ledger::Ledger;
+use nervros_core::profile::Profile;
 use serde_json::Value;
 
 /// A session log by path, or `last` for the newest under the state folder.
@@ -124,25 +128,23 @@ fn describe(e: &Value) -> Option<String> {
     })
 }
 
-/// The robot's mission ledger, or `None`, said, when it has run none yet: an empty record is not
-/// an error.
-fn open_ledger(profile: &Path) -> Result<Option<std::sync::Arc<Ledger>>> {
-    let profile = crate::load(profile)?;
-    let path = nervros_core::app::mission_ledger_file(&profile, &nervros_core::app::state_dir());
-    if !path.exists() {
-        println!("no missions recorded yet ({})", path.display());
-        return Ok(None);
-    }
-    Ledger::open(&path)
-        .map(Some)
-        .with_context(|| format!("opening {}", path.display()))
+/// The robot's memory.
+fn open_memory(profile: &Profile) -> Result<Kept> {
+    let state = nervros_core::app::state_dir();
+    nervros_core::app::open_memory(profile, &state).with_context(|| {
+        let path = nervros_core::app::memory_file(profile, &state);
+        format!("opening {}", path.display())
+    })
+}
+
+/// The robot's mission ledger.
+fn open_ledger(profile: &Path) -> Result<Arc<Ledger>> {
+    Ok(open_memory(&crate::load(profile)?)?.ledger)
 }
 
 /// The latest missions, or one in full by its id.
 pub fn missions(profile: &Path, id: Option<&str>, limit: usize) -> Result<()> {
-    let Some(ledger) = open_ledger(profile)? else {
-        return Ok(());
-    };
+    let ledger = open_ledger(profile)?;
     let now = nervros_core::now_s();
     let list = match id {
         Some(id) => ledger.mission(id)?,
@@ -200,9 +202,7 @@ pub fn missions(profile: &Path, id: Option<&str>, limit: usize) -> Result<()> {
 
 /// The requests no skill could do, newest first.
 pub fn gaps(profile: &Path, limit: usize) -> Result<()> {
-    let Some(ledger) = open_ledger(profile)? else {
-        return Ok(());
-    };
+    let ledger = open_ledger(profile)?;
     let now = nervros_core::now_s();
     let gaps = ledger.gaps(limit)?;
     if gaps.is_empty() {
@@ -237,7 +237,7 @@ pub fn inbox(profile_path: &Path, dismiss: Option<u32>) -> Result<()> {
     let ledger = open_ledger(profile_path)?;
     for p in &proposals {
         println!("{} [{:?}]", flat(&p.line()), p.state);
-        if let (Some(at), Some(ledger)) = (p.accepted_at, &ledger) {
+        if let Some(at) = p.accepted_at {
             #[expect(clippy::cast_precision_loss, reason = "seconds since 1970")]
             let since = ledger.track_since(&p.skill, &p.target, at as f64)?;
             let said = nervros_core::mission::ledger::Track::said;
@@ -260,10 +260,7 @@ pub fn digest(profile: &Path, hours: f64) -> Result<()> {
         bail!("--hours is more than 0");
     }
     let since = nervros_core::now_s() - hours * 3600.0;
-    let missions = match open_ledger(profile)? {
-        Some(ledger) => ledger.since(since)?,
-        None => Vec::new(),
-    };
+    let missions = open_ledger(profile)?.since(since)?;
     let profile = crate::load(profile)?;
     let state = nervros_core::app::state_dir();
     let (file, _) = nervros_core::app::incident_files(&profile, &state);
@@ -313,6 +310,87 @@ pub fn incidents(profile: &Path, id: Option<&str>, limit: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// What `forget` is told.
+#[derive(Debug, clap::Args)]
+pub struct ForgetArgs {
+    /// Of when, such as "yesterday afternoon", "today 14:00 to 16:00" or "last 2 h".
+    #[arg(long)]
+    when: Option<String>,
+    /// Only what the cameras saw of this room, by its id or name; needs the robot.
+    #[arg(long)]
+    place: Option<String>,
+    /// Only pictures, and what was seen in them.
+    #[arg(long)]
+    pictures: bool,
+    /// All there is, of all time.
+    #[arg(long, conflicts_with_all = ["when", "place"])]
+    everything: bool,
+    /// Delete without asking.
+    #[arg(long)]
+    yes: bool,
+}
+
+/// Deletes what the robot remembers of a time or a room, or all of it, after saying how much that
+/// is. The world model deletes its pictures when it runs.
+pub async fn forget(profile_path: &Path, args: ForgetArgs) -> Result<()> {
+    if args.when.is_none() && args.place.is_none() && !args.everything && !args.pictures {
+        bail!("say what to forget: --when, --place, --pictures or --everything");
+    }
+    let profile = crate::load(profile_path)?;
+    let now = nervros_core::now_s();
+    let period = match &args.when {
+        Some(when) => clock::period(when, now).map_err(anyhow::Error::msg)?,
+        None => Period::ALWAYS,
+    };
+    let records = records(&profile).await?;
+    let room = match &args.place {
+        Some(place) => Some(records.area(place).await.map_err(anyhow::Error::msg)?),
+        None => None,
+    };
+    let scope = Scope {
+        period,
+        seen_only: args.pictures || room.is_some(),
+        room,
+    };
+    let there = records.tally(&scope).await.map_err(anyhow::Error::msg)?;
+    println!("this deletes {} for good", there.said());
+    if !args.yes {
+        print!("type \"forget\" to go on: ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if answer.trim() != "forget" {
+            println!("nothing was deleted");
+            return Ok(());
+        }
+    }
+    let (gone, left) = records.forget(&scope).await.map_err(anyhow::Error::msg)?;
+    println!("deleted {}", gone.said());
+    if !left.is_empty() {
+        bail!("not all of it: {}", left.join("; "));
+    }
+    Ok(())
+}
+
+/// Every record of the robot, the world model's when it can be reached.
+async fn records(profile: &Profile) -> Result<Records> {
+    let state = nervros_core::app::state_dir();
+    let (incidents, _) = nervros_core::app::incident_files(profile, &state);
+    #[cfg(feature = "ros")]
+    let robot = Some(crate::live(profile).await?);
+    #[cfg(not(feature = "ros"))]
+    let robot = None;
+    let keyframes = nervros_core::app::keyframes_dir(profile, &state);
+    Ok(Records {
+        kept: open_memory(profile)?,
+        world: WorldMemory::new(robot, profile.world.clone()),
+        places: nervros_core::places::Places::new(profile, None),
+        incidents: Arc::new(nervros_core::incident::Store::open(Some(incidents))),
+        keyframes: Some(nervros_core::vision::Keyframes::kept_in(keyframes)),
+        logs: Some(state.join("logs")),
+    })
 }
 
 /// A session as an eval case: printed, or appended to a suite file.

@@ -66,6 +66,7 @@ pub(super) fn ask_card(ui: &mut egui::Ui, ask: &Ask, actions: &mut Vec<Action>) 
             Why::SeveralFit => "Several fit what you said.",
             Why::NotSaid => "You did not say, and the robot does not guess.",
             Why::RetriesUsed => "The robot does not try again by itself.",
+            Why::Repeated => "Kept, it is a rule: the Agent tab lists it, with Remove.",
         };
         if !why.is_empty() {
             ui.label(RichText::new(why).size(12.5).color(theme::DIM));

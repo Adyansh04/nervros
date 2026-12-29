@@ -20,6 +20,9 @@ pub struct Suite {
     /// Where a simulator publishes the base's true pose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truth: Option<Truth>,
+    /// What the robot lived through before the first case, for cases that ask what it remembers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past: Vec<crate::memory::Past>,
     /// The cases.
     #[serde(rename = "case", default)]
     pub cases: Vec<Case>,
@@ -765,6 +768,7 @@ pub fn from_log(log: &str, id: &str) -> Drawn {
 pub fn to_toml(case: &Case) -> Result<String, toml::ser::Error> {
     toml::to_string(&Suite {
         truth: None,
+        past: Vec::new(),
         cases: vec![case.clone()],
     })
 }

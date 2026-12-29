@@ -178,10 +178,19 @@ pub(crate) fn check(
     // An optional step that failed left the robot where it was: after one that moves the base,
     // where the robot stands is not known.
     let mut uncertain = false;
+    let minded = zones.mind_what_is_carried();
     for step in steps {
         if std::mem::take(&mut uncertain) {
             at = None;
         }
+        // A zone that holds only while something is carried, for the steps that carry it.
+        let carried;
+        let zones = if minded {
+            carried = zones.with_held(world.held(&step.carries));
+            &carried
+        } else {
+            zones
+        };
         uncertain = step.optional
             && catalog
                 .skill(&step.skill)
@@ -255,6 +264,7 @@ mod tests {
                 polygon: vec![[2.0, -5.0], [3.0, -5.0], [3.0, 5.0], [2.0, 5.0]],
                 rule: crate::zones::Rule::KeepOut,
                 fixed: false,
+                ..Zone::default()
             })
             .unwrap();
         zones
@@ -263,6 +273,7 @@ mod tests {
                 polygon: vec![[10.0, 10.0], [12.0, 10.0], [12.0, 12.0], [10.0, 12.0]],
                 rule: crate::zones::Rule::KeepOut,
                 fixed: false,
+                ..Zone::default()
             })
             .unwrap();
         zones
@@ -285,6 +296,7 @@ mod tests {
                 id: "O17".into(),
                 name: "red mug".into(),
                 xy: Some((11.0, 11.0)),
+                ..Thing::default()
             }],
             ..World::default()
         }
@@ -292,6 +304,38 @@ mod tests {
 
     fn catalog() -> Catalog {
         serde_json::from_value(serde_json::json!({"catalog_version": "t", "skills": []})).unwrap()
+    }
+
+    #[test]
+    fn a_zone_for_what_is_carried_holds_from_the_pick_to_the_place() {
+        let profile: crate::profile::Profile =
+            toml::from_str("[robot]\nname = \"x\"\n[models]\nfile = \"m.toml\"\n").unwrap();
+        let zones = Zones::new(&profile, None);
+        zones
+            .add(Zone {
+                name: "bedroom".into(),
+                polygon: vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+                carrying: "mug".into(),
+                ..Zone::default()
+            })
+            .unwrap();
+        let mut to_dock = step("s2", "GoToPlace", &[("place", "dock")], Some("dock"));
+        let told = |steps: &[PlannedStep]| {
+            let problems = check(steps, None, &world(), &catalog(), &checks(), &zones);
+            problems.into_iter().map(|p| p.message).collect::<Vec<_>>()
+        };
+        assert!(
+            told(&[to_dock.clone()]).is_empty(),
+            "with empty hands it may go"
+        );
+        to_dock.carries = vec!["O17".into()];
+        let wrong = told(&[to_dock.clone()]);
+        assert!(
+            wrong[0].contains("inside the keep-out zone `bedroom` while carrying mug"),
+            "{wrong:?}"
+        );
+        to_dock.carries = vec!["O99".into()];
+        assert!(told(&[to_dock]).is_empty(), "something else in its hand");
     }
 
     #[test]
@@ -416,6 +460,7 @@ mod tests {
             id: "O31".into(),
             name: "Red mug".into(),
             xy: Some((1.0, 1.0)),
+            ..Thing::default()
         });
         let to_mugs = [step(
             "s1",
@@ -496,6 +541,7 @@ mod tests {
                     polygon: vec![[x, 0.0], [x + 10.0, 0.0], [x + 10.0, 10.0], [x, 10.0]],
                     rule: crate::zones::Rule::KeepIn,
                     fixed: false,
+                    ..Zone::default()
                 })
                 .unwrap();
         }

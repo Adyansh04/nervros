@@ -1,6 +1,6 @@
-//! What the robot has done and could not do, from the mission ledger and the world model:
-//! `recall` for past missions, where things were, and plans that worked before; `plans` for
-//! plans saved by name; `skill_gap` for requests no skill covers.
+//! What the mission ledger teaches: `plans` for plans saved by name and those that worked for a
+//! request like this one, `skill_gap` for requests no skill covers, and the robot's own missions
+//! with an object for a failed step's report.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -10,12 +10,10 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::Missions;
-use super::check::{describe_seen, find_object, how_long};
+use super::check::how_long;
 use super::ledger::{Ledger, MissionRecord};
 use crate::tools::{Assessment, Risk, Tool, ToolOutcome, ToolSpec};
 
-/// How many missions `recall` lists.
-const RECENT: usize = 8;
 /// How many earlier missions it searches for plans that worked.
 const SEARCHED: usize = 200;
 /// How many such plans it gives.
@@ -23,14 +21,10 @@ const PROVEN: usize = 3;
 /// How many of the robot's missions with an object it gives, as a failure report does.
 const MOVES: usize = 2;
 
-/// The three tools.
+/// The two tools.
 #[must_use]
-pub fn tools(missions: &Arc<Missions>) -> [Arc<dyn Tool>; 3] {
+pub fn tools(missions: &Arc<Missions>) -> [Arc<dyn Tool>; 2] {
     [
-        Arc::new(Recall {
-            spec: recall_spec(),
-            missions: Arc::clone(missions),
-        }),
         Arc::new(Plans {
             spec: plans_spec(),
             missions: Arc::clone(missions),
@@ -70,7 +64,7 @@ fn words(text: &str) -> Vec<String> {
 }
 
 /// A step of a recorded mission as a planner writes it: `PickObject(object_id=mug_4)`.
-fn step_text(skill: &str, args: &Value) -> String {
+pub(crate) fn step_text(skill: &str, args: &Value) -> String {
     let args: Vec<String> = args
         .as_object()
         .map(|a| {
@@ -123,129 +117,37 @@ pub(super) async fn moves_of(missions: &Missions, what: &str) -> Vec<String> {
         .collect()
 }
 
-fn recall_spec() -> ToolSpec {
-    ToolSpec::new(
-        "recall",
-        "What the robot remembers: about=missions lists what it did lately, and how each \
-         ended; about=object says where and when the world model last saw something, and \
-         which of the robot's missions took it (query: its name or id); about=plans gives \
-         plans that worked before for a request like the query, to plan from.",
-        json!({"type": "object", "properties": {
-            "about": {"type": "string", "enum": ["missions", "object", "plans"]},
-            "query": {"type": "string", "description": "For object: the thing; for plans: the request; for missions: optional words to filter by."}
-        }, "required": ["about"], "additionalProperties": false}),
-        Risk::Observe,
-    )
-}
-
-/// `recall`.
-struct Recall {
-    spec: ToolSpec,
-    missions: Arc<Missions>,
-}
-
-#[async_trait]
-impl Tool for Recall {
-    fn spec(&self) -> Cow<'_, ToolSpec> {
-        Cow::Borrowed(&self.spec)
-    }
-
-    async fn call(&self, args: Value) -> ToolOutcome {
-        let query = args["query"].as_str().unwrap_or_default().trim().to_owned();
-        let now_s = crate::now_s();
-        match args["about"].as_str() {
-            Some("object") => {
-                if query.is_empty() {
-                    return ToolOutcome::failed("`query` names the object");
-                }
-                let (seen, story, moves) = tokio::join!(
-                    self.missions.observe(),
-                    self.missions.object_story(&query),
-                    moves_of(&self.missions, &query)
-                );
-                let found = find_object(&seen, &[query.as_str()], Some(&query));
-                if found.is_none() && story.is_empty() && moves.is_empty() {
-                    return ToolOutcome::failed(format!(
-                        "the world model has never seen anything called \"{query}\"; search, as \
-                         action plan, ranks where such a thing is likely to be without moving"
-                    ));
-                }
-                let mut out = json!({});
-                if let Some(found) = found {
-                    out["seen"] = json!(describe_seen(found, &seen));
-                }
-                if !story.is_empty() {
-                    out["history"] = json!(story);
-                }
-                if !moves.is_empty() {
-                    out["missions"] = json!(moves);
-                }
-                ToolOutcome::ok(out)
-            }
-            Some("plans") => {
-                let wanted = words(&query);
-                match read(&self.missions, |l| l.recent(SEARCHED)).await {
-                    Ok(missions) => {
-                        let mut scored: Vec<(usize, &MissionRecord)> = missions
-                            .iter()
-                            .filter(|m| m.outcome == "success")
-                            .map(|m| {
-                                let said = words(&format!("{} {}", m.request, m.intent));
-                                (wanted.iter().filter(|w| said.contains(w)).count(), m)
-                            })
-                            .filter(|(score, _)| *score > 0)
-                            .collect();
-                        // Best match first; among equals, the most recent (the list is newest first).
-                        scored.sort_by_key(|s| std::cmp::Reverse(s.0));
-                        let plans: Vec<String> = scored
-                            .iter()
-                            .take(PROVEN)
-                            .map(|(_, m)| {
-                                let steps: Vec<String> = m
-                                    .steps
-                                    .iter()
-                                    .map(|s| step_text(&s.skill, &s.args))
-                                    .collect();
-                                format!(
-                                    "{} ago, \"{}\" worked: {}",
-                                    how_long(now_s - m.started),
-                                    m.intent,
-                                    steps.join(" -> ")
-                                )
-                            })
-                            .collect();
-                        if plans.is_empty() {
-                            ToolOutcome::ok(
-                                json!({"plans": [], "note": "no earlier plan for this worked"}),
-                            )
-                        } else {
-                            ToolOutcome::ok(json!({"plans": plans}))
-                        }
-                    }
-                    Err(e) => ToolOutcome::failed(e),
-                }
-            }
-            Some("missions") => match read(&self.missions, |l| l.recent(SEARCHED)).await {
-                Ok(missions) => {
-                    let wanted = words(&query);
-                    let lines: Vec<String> = missions
-                        .iter()
-                        .filter(|m| {
-                            wanted.is_empty()
-                                || words(&format!("{} {}", m.request, m.intent))
-                                    .iter()
-                                    .any(|w| wanted.contains(w))
-                        })
-                        .take(RECENT)
-                        .map(|m| mission_line(m, now_s))
-                        .collect();
-                    ToolOutcome::ok(json!({"missions": lines}))
-                }
-                Err(e) => ToolOutcome::failed(e),
-            },
-            _ => ToolOutcome::failed("`about` is missions, object or plans"),
-        }
-    }
+/// The plans of the missions that succeeded for a request like `wanted`, the best match first and
+/// among equals the newest: `missions` come newest first.
+fn proven(wanted: &[String], missions: &[MissionRecord]) -> Vec<String> {
+    let now_s = crate::now_s();
+    let mut scored: Vec<(usize, &MissionRecord)> = missions
+        .iter()
+        .filter(|m| m.outcome == "success")
+        .map(|m| {
+            let said = words(&format!("{} {}", m.request, m.intent));
+            (wanted.iter().filter(|w| said.contains(w)).count(), m)
+        })
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    scored.sort_by_key(|s| std::cmp::Reverse(s.0));
+    scored
+        .iter()
+        .take(PROVEN)
+        .map(|(_, m)| {
+            let steps: Vec<String> = m
+                .steps
+                .iter()
+                .map(|s| step_text(&s.skill, &s.args))
+                .collect();
+            format!(
+                "{} ago, \"{}\": {}",
+                how_long(now_s - m.started),
+                m.intent,
+                steps.join(" -> ")
+            )
+        })
+        .collect()
 }
 
 fn plans_spec() -> ToolSpec {
@@ -254,9 +156,11 @@ fn plans_spec() -> ToolSpec {
         "Plans saved by name, such as \"evening check\": action=save keeps a plan checked \
          before (its hash) under a name, or without a hash the newest mission that worked; list \
          shows them; forget removes one. To run one, call run_mission with template set to its \
-         name; the operator approves it then.",
+         name; the operator approves it then. action=find gives plans that worked before for a \
+         request like `request`, to plan from.",
         json!({"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["save", "list", "forget"]},
+            "action": {"type": "string", "enum": ["save", "list", "forget", "find"]},
+            "request": {"type": "string", "description": "For find: what the operator asks for."},
             "name": {"type": "string", "description": "For save and forget."},
             "hash": {"type": "string", "description": "For save: a plan run_mission checked; leave it out for the newest mission that worked."}
         }, "required": ["action"], "additionalProperties": false}),
@@ -277,7 +181,7 @@ impl Tool for Plans {
     }
 
     async fn assess(&self, args: &Value) -> Option<Result<Assessment, ToolOutcome>> {
-        let observe = args["action"].as_str() == Some("list");
+        let observe = matches!(args["action"].as_str(), Some("list" | "find"));
         // Before the operator is asked: "saves the plan \"\"" was approved, then failed.
         if !observe && args["name"].as_str().is_none_or(|n| n.trim().is_empty()) {
             return Some(Err(ToolOutcome::failed("`name` is what to call the plan")));
@@ -290,7 +194,7 @@ impl Tool for Plans {
             },
             resources: Vec::new(),
             reason: if observe {
-                "lists the saved plans".to_owned()
+                "looks at the plans".to_owned()
             } else {
                 format!(
                     "{}s the plan \"{}\"",
@@ -341,7 +245,14 @@ impl Tool for Plans {
                     .collect::<Vec<_>>()})),
                 Err(e) => ToolOutcome::failed(e),
             },
-            _ => ToolOutcome::failed("`action` is save, list or forget"),
+            Some("find") => {
+                let wanted = words(args["request"].as_str().unwrap_or_default());
+                match read(&self.missions, |l| l.recent(SEARCHED)).await {
+                    Ok(missions) => ToolOutcome::ok(json!({"worked": proven(&wanted, &missions)})),
+                    Err(e) => ToolOutcome::failed(e),
+                }
+            }
+            _ => ToolOutcome::failed("`action` is save, list, forget or find"),
         }
     }
 }

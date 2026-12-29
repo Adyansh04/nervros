@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::llm::{ImageFormat, ImageInput, Shot};
 use crate::look::Seer;
-use crate::mission::Missions;
+use crate::memory::WorldMemory;
 use crate::providers::Role;
 use crate::tools::{Risk, Tool, ToolOutcome, ToolSpec};
 use crate::vision::{Keyframe, Keyframes, SnapshotStore, millis};
@@ -39,8 +39,8 @@ pub struct WhenTool {
     keyframes: Arc<Keyframes>,
     seer: Arc<dyn Seer>,
     snapshots: Arc<SnapshotStore>,
-    /// The world model's object history, through the missions, when the robot keeps one.
-    missions: Option<Arc<Missions>>,
+    /// The world model's object history, when the robot keeps one.
+    world: WorldMemory,
     keep_h: f64,
 }
 
@@ -51,7 +51,7 @@ impl WhenTool {
         keyframes: Arc<Keyframes>,
         seer: Arc<dyn Seer>,
         snapshots: Arc<SnapshotStore>,
-        missions: Option<Arc<Missions>>,
+        world: WorldMemory,
         keep_h: f64,
     ) -> Self {
         let spec = ToolSpec::new(
@@ -72,7 +72,7 @@ impl WhenTool {
             keyframes,
             seer,
             snapshots,
-            missions,
+            world,
             keep_h,
         }
     }
@@ -143,14 +143,14 @@ impl WhenTool {
     /// Those of `all` around the moments the world model saw what `what` names change, when it saw
     /// any; otherwise `all`. Both carry the robot's stamps, whatever clock those are on.
     async fn around_events(&self, what: &str, all: Vec<Keyframe>) -> Vec<Keyframe> {
-        let (Some(missions), Some(first)) = (&self.missions, all.iter().map(|k| k.stamp_ms).min())
-        else {
+        let Some(first) = all.iter().map(|k| k.stamp_ms).min() else {
             return all;
         };
         #[expect(clippy::cast_precision_loss, reason = "milliseconds since 1970")]
         let since_s = first.saturating_sub(AROUND_MS) as f64 / 1000.0;
-        let events: Vec<u64> = missions
-            .object_events(what, since_s)
+        let events: Vec<u64> = self
+            .world
+            .events_of(what, since_s)
             .await
             .iter()
             .filter(|e| e["stamp"].is_object())
@@ -354,6 +354,7 @@ mod tests {
                 camera: "head".to_owned(),
                 at_ms: *ms,
                 stamp_ms: *ms,
+                facing_deg: None,
                 path: format!("/k/{ms}.jpg").into(),
             })
             .collect()
@@ -404,6 +405,7 @@ mod tests {
                     camera: "head".to_owned(),
                     at_ms: u64::try_from(i).unwrap(),
                     stamp_ms: 0,
+                    facing_deg: None,
                     path,
                 }
             })

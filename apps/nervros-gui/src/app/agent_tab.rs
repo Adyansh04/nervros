@@ -14,6 +14,7 @@ use rerun::external::re_ui::{ReButton, UiExt as _};
 use nervros_core::mission::goals::State as GoalState;
 use nervros_core::mission::inbox::{Proposal, State};
 use nervros_core::mission::ledger::Track;
+use nervros_core::mission::rules::Rule;
 use nervros_core::session::Event;
 use nervros_core::tools::Status;
 
@@ -223,6 +224,7 @@ impl Gui {
         }
         ui.add_space(12.0);
         self.memory_list(ui);
+        self.rules_list(ui);
         self.goals_list(ui);
         self.inbox_list(ui);
         ui.add_space(12.0);
@@ -431,7 +433,7 @@ impl Gui {
     fn memory_list(&mut self, ui: &mut egui::Ui) {
         ui.add_space(16.0);
         theme::section(ui, "Memory");
-        let notes = self.agent.memory.all();
+        let notes = self.agent.memory.kept.notebook.current();
         if notes.is_empty() {
             ui.label(
                 RichText::new("Nothing yet: say \"remember that…\" in the chat.")
@@ -439,6 +441,7 @@ impl Gui {
                     .color(theme::DIM),
             );
         }
+        let now_s = nervros_core::now_s();
         let mut forget = None;
         for n in &notes {
             theme::row(
@@ -457,8 +460,9 @@ impl Gui {
                             .monospace()
                             .color(theme::FAINT),
                     );
-                    ui.label(RichText::new(&n.text).size(13.0))
-                        .on_hover_text(&n.text);
+                    let said = n.said(now_s);
+                    ui.label(RichText::new(&said).size(13.0))
+                        .on_hover_text(said);
                 },
             );
         }
@@ -466,6 +470,20 @@ impl Gui {
             self.send(Command::Run {
                 tool: "memory".to_owned(),
                 args: serde_json::json!({"action": "forget", "id": id}),
+            });
+        }
+    }
+
+    /// The rules every mission keeps to, when the robot has missions they could hold for.
+    fn rules_list(&mut self, ui: &mut egui::Ui) {
+        if self.agent.missions.is_none() {
+            return;
+        }
+        let rules = self.agent.memory.kept.rules.all();
+        if let Some(id) = rules_view(ui, &rules) {
+            self.send(Command::Run {
+                tool: "rule".to_owned(),
+                args: serde_json::json!({"action": "remove", "id": id}),
             });
         }
     }
@@ -556,9 +574,97 @@ fn role_title(role: Role) -> &'static str {
     }
 }
 
+/// The operator's rules in their words, each over what is checked of it; the number of the one
+/// whose Remove was clicked.
+fn rules_view(ui: &mut egui::Ui, rules: &[Rule]) -> Option<u32> {
+    ui.add_space(16.0);
+    theme::section(ui, "Rules");
+    if rules.is_empty() {
+        ui.label(
+            RichText::new("None yet: say \"always…\" or \"never…\" in the chat.")
+                .small()
+                .color(theme::DIM),
+        );
+    }
+    let mut remove = None;
+    for rule in rules {
+        theme::row(
+            ui,
+            |ui| {
+                if ui
+                    .add(ReButton::new("Remove").small().secondary())
+                    .clicked()
+                {
+                    remove = Some(rule.id);
+                }
+            },
+            |ui| {
+                ui.label(
+                    RichText::new(rule.id.to_string())
+                        .monospace()
+                        .color(theme::FAINT),
+                );
+                ui.label(RichText::new(&rule.said).size(13.0))
+                    .on_hover_text(&rule.said);
+            },
+        );
+        ui.label(
+            RichText::new(format!("Checked: {}", rule.checked()))
+                .small()
+                .color(theme::DIM),
+        );
+        ui.add_space(4.0);
+    }
+    remove
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_rules() {
+        let rules: Vec<Rule> = [
+            (
+                "Never pick anything up at night",
+                r#"{"form": "not_at", "what": {"does": "pick"}, "hours": {"from": 1320, "to": 360}}"#,
+            ),
+            (
+                "Take mugs with the left hand from now on",
+                r#"{"form": "with", "what": {"does": "pick", "thing": "mug"}, "arg": "arm", "value": "left"}"#,
+            ),
+            (
+                "Always look at the stove before you leave the kitchen for the office",
+                r#"{"form": "before", "first": {"does": "look", "thing": "stove"}, "then": {"does": "go", "place": "office"}}"#,
+            ),
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|((said, form), id)| Rule {
+            id,
+            said: said.to_owned(),
+            form: serde_json::from_str(form).unwrap(),
+            at: 0.0,
+        })
+        .collect();
+        let mut harness = egui_kittest::Harness::builder()
+            .wgpu()
+            .with_size(egui::vec2(360.0, 200.0))
+            .build_ui(move |ui| {
+                theme::apply(ui);
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        let _ = rules_view(ui, &rules);
+                    });
+            });
+        crate::testkit::style_for_tests(&harness.ctx);
+        harness.run();
+        harness.fit_contents();
+        let options = egui_kittest::SnapshotOptions::new();
+        crate::testkit::compare(&mut harness, "rules", &options);
+    }
 
     #[test]
     fn every_role_has_its_own_title_in_the_models_list() {

@@ -56,6 +56,8 @@ pub enum Why {
     NotSaid,
     /// The request failed as often as it may.
     RetriesUsed,
+    /// They made the same correction before.
+    Repeated,
 }
 
 /// A question for the operator.

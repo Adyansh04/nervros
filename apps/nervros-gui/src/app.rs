@@ -1234,6 +1234,7 @@ mod tests {
             polygon,
             rule: nervros_core::zones::Rule::KeepOut,
             fixed,
+            ..nervros_core::zones::Zone::default()
         };
         let zones = [
             zone(
@@ -1256,6 +1257,12 @@ mod tests {
                     false,
                 )
             },
+            nervros_core::zones::Zone {
+                rooms: "bedroom".into(),
+                carrying: "kettle".into(),
+                hours: nervros_core::memory::clock::Hours::read("night").ok(),
+                ..zone("no kettle in bed", Vec::new(), false)
+            },
         ];
         let places: Vec<nervros_core::profile::PlaceConfig> =
             serde_json::from_value(serde_json::json!([
@@ -1273,7 +1280,7 @@ mod tests {
                     .fill(theme::BG)
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
-                        let _ = world_view(ui, &rooms, Some(13), &zones);
+                        let _ = world_view(ui, &rooms, Some(13), (&zones, &zones[..3]));
                         let _ = places_view(ui, &places);
                     });
             });
@@ -1371,7 +1378,11 @@ mod tests {
         let profile = dir.path().join("nervros.toml");
         let agent =
             nervros_core::app::start(&profile, robot, &dir.path().join("quota.json")).unwrap();
-        agent.memory.remember("The kitchen door sticks.").unwrap();
+        let note = nervros_core::memory::Note {
+            text: "The kitchen door sticks.".to_owned(),
+            ..Default::default()
+        };
+        agent.memory.kept.notebook.remember(&note, None).unwrap();
         let (rec, input) = nervros_viz::in_process().unwrap();
         let bridge = nervros_viz::spawn(
             &rec,

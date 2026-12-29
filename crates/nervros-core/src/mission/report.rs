@@ -2,16 +2,15 @@
 
 use std::fmt::Write as _;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::check::Observed;
 use super::execution::Ended;
 use super::measured::failed_as;
 use super::plan::Compiled;
 use super::plan::PlannedStep;
-use super::{Missions, Outcome, SERVICE_TIMEOUT, check, hands};
+use super::{Missions, Outcome, check, hands};
 use crate::lock;
-use crate::profile::WorldConfig;
 
 /// What was found out about a mission once it ended, for its report.
 #[derive(Clone, Copy)]
@@ -243,7 +242,7 @@ impl Missions {
     /// What happened to the objects `query` names, a line each, from the world model's history;
     /// none when the profile names no history service or it does not answer.
     pub(crate) async fn object_story(&self, query: &str) -> Vec<String> {
-        let events = self.object_events(query, 0.0).await;
+        let events = self.world.events_of(query, 0.0).await;
         check::story(&events, self.robot().ros_now_s())
     }
 
@@ -272,7 +271,7 @@ impl Missions {
     /// Objects but `leave_out` that moved or went missing since `since_s`, at most
     /// [`MOST_CHANGES`] lines and the rest counted.
     async fn changes(&self, since_s: f64, leave_out: &[&str]) -> Result<Vec<String>, String> {
-        let all = self.try_object_events("", since_s, CHANGE_EVENTS).await?;
+        let all = self.world.events("", since_s, CHANGE_EVENTS).await?;
         // The newest come back: at the cap, older moves may be missing from the lines.
         let capped = all.len() >= usize::try_from(CHANGE_EVENTS).unwrap_or(usize::MAX);
         let events: Vec<Value> = all
@@ -290,49 +289,5 @@ impl Missions {
             lines.push("maybe more before these".to_owned());
         }
         Ok(lines)
-    }
-
-    /// What happened to the objects `query` names since `since_s` on the robot's clock (zero for
-    /// all that is kept), oldest first, as the world model's `ObjectEvent`s; none when it keeps no
-    /// history or does not answer.
-    pub(crate) async fn object_events(&self, query: &str, since_s: f64) -> Vec<Value> {
-        self.try_object_events(query, since_s, 30)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::info!(error = %e, "no object history");
-                Vec::new()
-            })
-    }
-
-    /// As [`Self::object_events`], or why the world model did not say.
-    ///
-    /// # Errors
-    ///
-    /// The profile names no history service, or it did not answer.
-    async fn try_object_events(
-        &self,
-        query: &str,
-        since_s: f64,
-        most: u32,
-    ) -> Result<Vec<Value>, String> {
-        let service = self
-            .profile
-            .world
-            .as_ref()
-            .and_then(|w| w.history.as_ref())
-            .ok_or("the world model keeps no history")?;
-        // `builtin_interfaces/Time` takes whole seconds as an int32, not a float.
-        let sec = i32::try_from(crate::vision::millis(since_s) / 1000).unwrap_or(i32::MAX);
-        let request = json!({
-            "query": query,
-            "since": {"sec": sec, "nanosec": 0},
-            "max_events": most
-        });
-        let reply = self
-            .robot
-            .call(service, WorldConfig::HISTORY_TYPE, request, SERVICE_TIMEOUT)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(reply["events"].as_array().cloned().unwrap_or_default())
     }
 }

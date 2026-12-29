@@ -47,6 +47,8 @@ pub(super) async fn actor(
     let mut dropped_reports = 0_usize;
     // Nobody asked for a report's reply, so a message sent during one waits for it, not refused.
     let (mut answering_report, mut queued) = (false, None::<String>);
+    // The conversation is dropped once the reply under way is given.
+    let mut afresh = false;
     let start = |turn: u64, origin: Origin, history: &History| {
         let span = turn_span(turn, &origin);
         let task = run_turn(
@@ -200,6 +202,8 @@ pub(super) async fn actor(
                         // Whose reasoning it holds is not kept: the next model starts without it.
                         *lock(&shared.answered_by) = None;
                     }
+                    Command::StartAfresh if running.is_some() => afresh = true,
+                    Command::StartAfresh => drop_conversation(&shared, &mut history),
                     Command::Approve(id) => shared.answer(id, Answer::Approve),
                     Command::AllowForSession(id) => shared.answer(id, Answer::AllowForSession),
                     Command::Deny(id) => shared.answer(id, Answer::Deny),
@@ -245,6 +249,9 @@ pub(super) async fn actor(
                         cut_off(&shared, &mut history);
                     }
                     shared.emit(Event::TurnFinished { turn });
+                    if std::mem::take(&mut afresh) {
+                        drop_conversation(&shared, &mut history);
+                    }
                 }
                 // What the operator said that no tool result carried goes in a turn of its own.
                 let unread = std::mem::take(&mut *lock(&shared.steer));
@@ -260,6 +267,14 @@ pub(super) async fn actor(
             }
         }
     }
+}
+
+/// Ends the conversation so far: the model reads none of it again, and its file is emptied.
+fn drop_conversation(shared: &Shared, history: &mut History) {
+    *history = History::default();
+    save(shared, history);
+    *lock(&shared.answered_by) = None;
+    shared.emit(Event::StartedAfresh);
 }
 
 /// Condenses the conversation as a turn of its own, so a stop is never held up by a summary.
