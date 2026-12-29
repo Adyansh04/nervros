@@ -618,18 +618,17 @@ pub(crate) fn lasting(events: Vec<Value>) -> Vec<Value> {
 }
 
 /// canopy's object history (`ObjectEvent`s, oldest first) as a line per object: "O12 mug:
-/// appeared 2 h ago in R2; went missing 1 h ago; removed 58 min ago". `now_s` is on the robot's
-/// clock, as the events' stamps are.
+/// appeared 2 h ago in the kitchen (R2); went missing 1 h ago; removed 58 min ago", as of `seen`.
 #[must_use]
-pub fn story(events: &[Value], now_s: f64) -> Vec<String> {
+pub fn story(events: &[Value], seen: &Observed) -> Vec<String> {
     let mut lines: Vec<(String, String)> = Vec::new();
     for e in events {
         let id = text(e, "id");
-        let ago = how_long(now_s - crate::stamp_s(&e["stamp"]));
+        let ago = how_long(seen.now_s - crate::stamp_s(&e["stamp"]));
         let mut phrase = format!("{} {ago} ago", event_verb(e));
         let room = text(e, "room_id");
         if !room.is_empty() && event_says_where(e) {
-            let _ = write!(phrase, " in {room}");
+            let _ = write!(phrase, " in {}", room_said(seen, room));
         }
         phrase.push_str(&event_doubts(e));
         match lines.iter_mut().find(|(i, _)| i == id) {
@@ -981,10 +980,16 @@ mod tests {
             event("O31", "appeared", 2400.0, "R3", "O12"),
             event("O12", "removed", 1800.0, "R2", ""),
         ];
+        let seen = Observed {
+            now_s: 10_000.0,
+            rooms: json!({"rooms": [{"id": "R2", "type": "living room", "name": "room B"}]}),
+            ..Observed::default()
+        };
         assert_eq!(
-            story(&events, 10_000.0),
+            story(&events, &seen),
             [
-                "O12 mug: appeared 2 h ago in R2; went missing 60 min ago; removed 30 min ago",
+                "O12 mug: appeared 2 h ago in the living room (R2); went missing 60 min ago; \
+                 removed 30 min ago",
                 "O31 mug: appeared 40 min ago in R3, maybe O12 moved there",
             ]
         );
@@ -993,7 +998,7 @@ mod tests {
             event("O12", "placed", 60.0, "R3", ""),
         ];
         assert_eq!(
-            story(&carried, 10_000.0),
+            story(&carried, &seen),
             ["O12 mug: picked up 2 min ago; put down 60 s ago in R3"]
         );
     }

@@ -257,7 +257,7 @@ impl Missions {
     /// none when the profile names no history service or it does not answer.
     pub(crate) async fn object_story(&self, query: &str) -> Vec<String> {
         let events = self.world.events_of(query, 0.0).await;
-        check::story(&events, self.robot().ros_now_s())
+        check::story(&events, &self.observe().await)
     }
 
     /// Objects the plan did not name that moved or went missing since `since_s` on the robot's
@@ -292,7 +292,7 @@ impl Missions {
             .into_iter()
             .filter(|e| !leave_out.contains(&e["id"].as_str().unwrap_or_default()))
             .collect();
-        let mut lines = check::story(&events, self.robot().ros_now_s());
+        let mut lines = check::story(&events, &self.observe().await);
         if lines.len() > MOST_CHANGES {
             let more = lines.len() - MOST_CHANGES;
             lines.truncate(MOST_CHANGES);

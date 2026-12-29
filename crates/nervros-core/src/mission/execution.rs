@@ -13,6 +13,7 @@ use super::ledger::{MissionRecord, StepRecord};
 use super::measured::Measuring;
 use super::plan::{Author as By, Compiled, PlannedStep, arg};
 use super::report::Evidence;
+use super::rules::Forbidden;
 use super::{
     Claim, EXECUTE, Fault, LIVENESS, LOST_AFTER, Missions, Outcome, Running, SERVICE_TIMEOUT,
     STATE, STATE_FRESH, STATUSES, camera, check, goals, history, inbox, ledger,
@@ -648,7 +649,7 @@ impl Missions {
                         self.emit(Event::MissionPaused { id: id.to_owned(), paused });
                     }
                     let turned = self.progress(id, &fb, times);
-                    if let Some(why) = forbidden_now(compiled, &turned) {
+                    if let Some(why) = forbidden_at(crate::now_s(), &compiled.forbidden, &turned) {
                         self.end_for(id, why, &cancel).await;
                     }
                     measuring.follow(self, compiled, &turned);
@@ -892,14 +893,17 @@ impl Missions {
     }
 }
 
-/// Why a step that has just begun may not run at this hour, if it may not: the one before it
+/// Why a step that has just begun may not run at the hour of `now_s`, if it may not: the one before it
 /// began in time and was left to end.
-fn forbidden_now<'c>(compiled: &'c Compiled, turned: &[(String, &'static str)]) -> Option<&'c str> {
-    let now_s = crate::now_s();
+fn forbidden_at<'c>(
+    now_s: f64,
+    forbidden: &'c Forbidden,
+    turned: &[(String, &'static str)],
+) -> Option<&'c str> {
     turned
         .iter()
         .filter(|(_, status)| *status == "running")
-        .filter_map(|(step, _)| compiled.forbidden.get(step))
+        .filter_map(|(step, _)| forbidden.get(step))
         .flatten()
         .find(|(hours, _)| hours.hold(now_s))
         .map(|(_, why)| why.as_str())
@@ -1242,5 +1246,32 @@ mod tests {
         let s1 = &times.steps["s1"];
         let end = s1.end.map_or(f64::NAN, |(at, _)| at);
         assert!((end - s1.start - 3.0).abs() < 1e-9, "{s1:?}");
+    }
+
+    #[test]
+    fn a_step_that_begins_in_its_forbidden_hours_is_stopped_and_one_under_way_is_not() {
+        let hours = |from: u16, to: u16| serde_json::from_value(json!({"from": from, "to": to}));
+        let now = jiff::Zoned::now();
+        let minute = |plus: i32| {
+            let of_day = i32::from(now.hour()) * 60 + i32::from(now.minute());
+            u16::try_from((of_day + plus).rem_euclid(1440)).unwrap()
+        };
+        let forbidden = Forbidden::from([
+            (
+                "s2".to_owned(),
+                vec![(hours(minute(-60), minute(60)).unwrap(), "rule 1".to_owned())],
+            ),
+            (
+                "s3".to_owned(),
+                vec![(hours(minute(60), minute(120)).unwrap(), "rule 2".to_owned())],
+            ),
+        ]);
+        let why = |step: &str, status| {
+            forbidden_at(crate::now_s(), &forbidden, &[(step.to_owned(), status)])
+        };
+        assert_eq!(why("s2", "running"), Some("rule 1"));
+        assert_eq!(why("s2", "success"), None, "it began in time");
+        assert_eq!(why("s3", "running"), None, "its hours are to come");
+        assert_eq!(why("s1", "running"), None);
     }
 }
