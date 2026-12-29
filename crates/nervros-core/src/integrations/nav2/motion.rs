@@ -175,7 +175,14 @@ impl Motions {
         self.clear_of_zones(&goal)?;
         let asked = json!({"goal": goal, "use_poses": true, "use_start": false});
         let types = ("compute_route", "nav2_msgs/action/ComputeRoute");
-        let route = self.send(types, asked, ctl, None).await?;
+        let route = self
+            .send(types, asked, ctl, None)
+            .await
+            .map_err(|failed| match failed {
+                // The route server aborts without a word while it has no lanes.
+                f if f == failed_with(0) => failed_with(NO_LANES),
+                f => f,
+            })?;
         let path = &route["path"];
         // A route's edges are the graph's, which Nav2's keep-out filter never sees.
         if let Some(zone) = self.crossed(path, &goal) {
@@ -394,17 +401,28 @@ fn ended(r: GoalResult) -> Result<Value, Failed> {
         }
         GoalStatus::Canceled => return Err("Nav2 cancelled it".into()),
         _ if !msg.is_empty() => format!("Nav2: {msg}"),
-        _ => format!("Nav2: {}", error_words(code)),
+        _ => return Err(failed_with(code)),
     };
     Err(Failed {
         why,
+        ..failed_with(code)
+    })
+}
+
+/// A failure with Nav2's `code`, 0 for none.
+fn failed_with(code: u64) -> Failed {
+    Failed {
+        why: format!("Nav2: {}", error_words(code)),
         code: if code == 0 {
             String::new()
         } else {
             format!("nav2:{code}")
         },
-    })
+    }
 }
+
+/// Nav2's code for a route server without a graph.
+const NO_LANES: u64 = 402;
 
 /// Nav2's error codes in words: the navigators pass on their planner's and controller's.
 fn error_words(code: u64) -> &'static str {
@@ -421,7 +439,7 @@ fn error_words(code: u64) -> &'static str {
         208 => "no path reaches it",
         703 | 723 => "something is in the way",
         724 => "it was asked for something it cannot do",
-        402 => "no route graph is loaded",
+        NO_LANES => "no route graph is loaded",
         403 => "the route graph has no node near the start or the goal",
         405 => "the route graph has no way there",
         901 => "no such dock",
@@ -442,6 +460,10 @@ pub(crate) fn another_try(code: u64) -> Option<(bool, &'static str)> {
             "the goal itself is no place to stand: choose another",
         ),
         208 | 405 => (false, "the way is blocked: clear it, or go another way"),
+        NO_LANES => (
+            false,
+            "the route server has no lanes yet: it gets them with the world model's next save",
+        ),
         203 | 205 => (
             false,
             "the robot stands where Nav2 cannot start: step clear, or localise",
@@ -968,11 +990,17 @@ mod tests {
             .iter()
             .map(|x| json!({"pose": {"position": {"x": x, "y": 0.0}}}))
             .collect();
+        // Without lanes the route server aborts, and leaves its error code at 0.
+        let status = if poses.is_empty() {
+            GoalStatus::Aborted
+        } else {
+            GoalStatus::Succeeded
+        };
         let fake = Arc::new(
             nervros_ros::fake::FakeRobot::new()
                 .with_action("/compute_route", move |_| nervros_ros::fake::ScriptedRun {
                     result: Ok(GoalResult {
-                        status: GoalStatus::Succeeded,
+                        status,
                         result: json!({"path": {"poses": poses.clone()}, "error_code": 0}),
                     }),
                     ..Default::default()
@@ -1051,6 +1079,19 @@ mod tests {
             .unwrap_err();
         assert!(why.why.contains("wet floor"), "{why:?}");
         assert_eq!(sent(&fake), ["/compute_route"]);
+    }
+
+    #[tokio::test]
+    async fn a_route_server_without_lanes_is_said_to_have_none() {
+        let (walk, _fake) = along_the_graph(&[], before_and_after()[0]);
+        let (_stop, stop) = tokio::sync::watch::channel(false);
+        let (_pause, paused) = tokio::sync::watch::channel(false);
+        let args = BTreeMap::from([("target".to_owned(), "far".to_owned())]);
+        let failed = walk.run(&args, &Control { stop, paused }).await;
+        assert_eq!(failed, Err(failed_with(NO_LANES)));
+        assert_eq!(failed_with(NO_LANES).code, "nav2:402");
+        let (helps, why) = another_try(NO_LANES).unwrap();
+        assert!(!helps && why.contains("no lanes yet"), "{why}");
     }
 
     #[tokio::test]
