@@ -12,7 +12,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::catalog::{Arg, Catalog, GO_TO_PLACE, GO_TO_POSE, GO_TO_TARGET, Skill, WALK_ROUTE};
+use super::catalog::{
+    Arg, Catalog, GO_TO_PLACE, GO_TO_POSE, GO_TO_TARGET, Skill, WALK_GRAPH, WALK_ROUTE,
+};
 use super::hands::in_words;
 use crate::profile::PlaceConfig;
 use crate::zones::Held;
@@ -952,30 +954,37 @@ fn retry_refusal(id: &str, step: &Step, skill: &Skill) -> Option<Problem> {
     })
 }
 
-/// The step's `SubTree` element, with the outputs later steps take, its timeout in seconds and,
-/// for `GoToPlace`, where it leaves the robot.
-/// Where a route ends: its last place, or the centre of its last room.
-fn route_end(step: &Step, world: &World) -> Option<Spot> {
-    let last = arg(&step.args, "places")?
-        .split([',', ';'])
-        .map(str::trim)
-        .rfind(|n| !n.is_empty())?;
-    let same = |a: &str| crate::places::same_words(a, last);
-    if let Some(p) = crate::places::find(&world.places, last) {
+/// Where a walk that names its own end leaves the robot: at the last place of a route, or where the
+/// lanes were to take it. None when only the walk will tell, as with an object by what it is.
+fn walk_end(step: &Step, world: &World) -> Option<Spot> {
+    let end = match step.skill.as_str() {
+        WALK_ROUTE => arg(&step.args, "places")?
+            .split([',', ';'])
+            .map(str::trim)
+            .rfind(|n| !n.is_empty())?,
+        WALK_GRAPH => arg(&step.args, "target")?,
+        _ => return None,
+    };
+    if let Some(p) = crate::places::find(&world.places, end) {
         return Some(Spot {
             id: p.name.clone(),
             xy: Some((p.pose.x, p.pose.y)),
             yaw: Some(p.pose.yaw),
         });
     }
-    let room = world.rooms.iter().find(|r| r.id == last || same(&r.name))?;
+    let is_room = |r: &&Thing| r.id == end || crate::places::same_words(&r.name, end);
+    let mut objects = world.objects.iter();
+    let thing = world.rooms.iter().find(is_room);
+    let thing = thing.or_else(|| objects.find(|o| o.id == end))?;
     Some(Spot {
-        id: room.id.clone(),
-        xy: room.xy,
+        id: thing.id.clone(),
+        xy: thing.xy,
         yaw: None,
     })
 }
 
+/// The step's `SubTree` element, with the outputs later steps take, its timeout in seconds and,
+/// for a walk, where it leaves the robot.
 fn compile_step<'c>(
     id: &str,
     step: &Step,
@@ -1007,7 +1016,7 @@ fn compile_step<'c>(
             format!("retries is 0 to {MAX_RETRIES}"),
         ));
     }
-    let mut spot = None;
+    let spot;
     let taken = links.taken(step);
     let (skill, mut ports) = if step.skill == GO_TO_PLACE {
         let label_ok = taken.is_some_and(|t| t.contains("target_id"));
@@ -1033,9 +1042,7 @@ fn compile_step<'c>(
         ));
         return Err(problems);
     } else if let Some(skill) = catalog.skill(&step.skill) {
-        if step.skill == WALK_ROUTE {
-            spot = route_end(step, world);
-        }
+        spot = walk_end(step, world);
         match ports_for(id, step, skill, world, links) {
             Ok(ports) => (skill, ports),
             Err(mut p) => {
@@ -1482,44 +1489,6 @@ pub(crate) fn xml_attr(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_route_ends_at_its_last_place_or_room() {
-        let place = crate::profile::PlaceConfig {
-            name: "dock".into(),
-            aliases: vec!["the dock".into()],
-            frame: "map".into(),
-            pose: crate::profile::PlacePose {
-                x: 1.0,
-                y: 2.0,
-                yaw: 0.0,
-            },
-            near: Vec::new(),
-        };
-        let world = World {
-            places: vec![place],
-            rooms: vec![Thing {
-                id: "R8".into(),
-                name: "hallway".into(),
-                xy: Some((8.0, 0.0)),
-                ..Thing::default()
-            }],
-            ..World::default()
-        };
-        let route = |places: &str| -> Step {
-            serde_json::from_value(serde_json::json!({
-                "skill": WALK_ROUTE, "args": [{"name": "places", "value": places}],
-            }))
-            .unwrap()
-        };
-        let end = |places: &str| route_end(&route(places), &world).map(|s| (s.id, s.xy));
-        assert_eq!(
-            end("hallway, the dock"),
-            Some(("dock".into(), Some((1.0, 2.0))))
-        );
-        assert_eq!(end("dock; hallway "), Some(("R8".into(), Some((8.0, 0.0)))));
-        assert_eq!(end("nowhere"), None);
-    }
     use crate::mission::catalog::tests::CATALOG;
     use crate::profile::PlacePose;
     use serde_json::json;
@@ -1562,6 +1531,48 @@ mod tests {
 
     fn catalog() -> Catalog {
         Catalog::parse(CATALOG).unwrap()
+    }
+
+    #[test]
+    fn a_walk_ends_where_its_route_or_lanes_lead() {
+        let place = crate::profile::PlaceConfig {
+            name: "dock".into(),
+            aliases: vec!["the dock".into()],
+            frame: "map".into(),
+            pose: crate::profile::PlacePose {
+                x: 1.0,
+                y: 2.0,
+                yaw: 0.0,
+            },
+            near: Vec::new(),
+        };
+        let world = World {
+            places: vec![place],
+            rooms: vec![Thing {
+                id: "R8".into(),
+                name: "hallway".into(),
+                xy: Some((8.0, 0.0)),
+                ..Thing::default()
+            }],
+            objects: vec![thing("O4", "chair", 8.0, 1.0)],
+            ..World::default()
+        };
+        let ends = |skill: &str, arg: &str, value: &str| {
+            let step = json!({"skill": skill, "args": [{"name": arg, "value": value}]});
+            walk_end(&serde_json::from_value(step).unwrap(), &world).map(|s| (s.id, s.xy))
+        };
+        let end = |places: &str| ends(WALK_ROUTE, "places", places);
+        assert_eq!(
+            end("hallway, the dock"),
+            Some(("dock".into(), Some((1.0, 2.0))))
+        );
+        assert_eq!(end("dock; hallway "), Some(("R8".into(), Some((8.0, 0.0)))));
+        assert_eq!(end("nowhere"), None);
+        let lanes = |target: &str| ends(WALK_GRAPH, "target", target).map(|(id, _)| id);
+        assert_eq!(lanes("hallway"), Some("R8".into()));
+        assert_eq!(lanes("O4"), Some("O4".into()));
+        assert_eq!(lanes("a chair"), None, "which one, only the walk tells");
+        assert_eq!(ends(GO_TO_PLACE, "place", "R8"), None);
     }
 
     #[test]
