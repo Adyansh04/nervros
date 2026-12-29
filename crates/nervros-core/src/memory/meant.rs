@@ -65,22 +65,34 @@ fn holds(said: &str, phrases: &[&str]) -> bool {
 }
 
 /// What the operator says yes to in answering a question, and their answer; a no takes the
-/// question's words with it.
-fn agreed(text: &str) -> &str {
+/// question's words with it. None for what answers no question.
+fn agreed(text: &str) -> Option<&str> {
     const NO: [&str; 6] = ["no", "nope", "not", "don't", "never mind", "rather not"];
-    let Some((answer, _)) = text.split_once(" (asked: ") else {
-        return text;
-    };
+    let (answer, _) = text.split_once(" (asked: ")?;
     let first = answer
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
         .next()
         .unwrap_or_default()
         .to_lowercase();
-    if NO.contains(&first.as_str()) {
+    Some(if NO.contains(&first.as_str()) {
         answer
     } else {
         text
+    })
+}
+
+/// What the operator said, message by message, each answer with the message it was asked about:
+/// "never into the study" holds for the room they then pick.
+fn messages(entries: &[Entry]) -> Vec<String> {
+    let mut said: Vec<String> = Vec::new();
+    for e in entries.iter().filter(|e| e.who == Who::Operator) {
+        said.push(match (agreed(&e.text), said.last()) {
+            (Some(answer), Some(before)) => format!("{before} {answer}"),
+            (Some(answer), None) => answer.to_owned(),
+            (None, _) => e.text.clone(),
+        });
     }
+    said
 }
 
 /// Whether `text` is something the operator said to keep, of what they said lately (`entries`,
@@ -95,14 +107,10 @@ pub(super) fn to_keep(entries: &[Entry], text: &str, ends: bool) -> Result<(), S
         let said = content_words(said);
         wanted.iter().filter(|w| said.contains(w)).count()
     };
-    let said: Vec<&str> = entries
-        .iter()
-        .filter(|e| e.who == Who::Operator)
-        .map(|e| agreed(&e.text))
-        .collect();
+    let said = messages(entries);
     // The message it comes from: the one that has most of its words, the newest among equals.
-    let best = said.iter().max_by_key(|s| theirs(s)).copied();
-    let Some(from) = best.filter(|s| theirs(s) * 2 >= wanted.len()) else {
+    let best = (0..said.len()).max_by_key(|at| theirs(&said[*at]));
+    let Some(from) = best.filter(|at| theirs(&said[*at]) * 2 >= wanted.len()) else {
         return Err(
             "the operator did not say this, and only their own words are kept; if it is worth \
              keeping, `ask` them"
@@ -110,7 +118,8 @@ pub(super) fn to_keep(entries: &[Entry], text: &str, ends: bool) -> Result<(), S
         );
     };
     // "Remember that" may be a message of its own, right after.
-    let after = said.iter().skip_while(|s| **s != from).nth(1);
+    let after = said.get(from + 1);
+    let from = &said[from];
     let standing = holds(from, &STANDING) || after.is_some_and(|s| holds(s, &STANDING));
     if holds(from, &ONCE) && !standing {
         return Err("the operator meant this once, so it is not kept".to_owned());
@@ -198,5 +207,12 @@ mod tests {
         assert!(!answered("No, only now"));
         let after = said(&["Mugs go on the tray.", "Remember that."]);
         assert!(to_keep(&after, "Mugs go on the tray.", false).is_ok());
+        let which = |message: &str| {
+            let answer = "the one to the garden (asked: Which back door do you mean?)";
+            let note = "Use the back door to the garden.";
+            to_keep(&said(&[message, answer]), note, false).is_ok()
+        };
+        assert!(which("Always use the back door."), "for the door they pick");
+        assert!(!which("Use the back door."));
     }
 }

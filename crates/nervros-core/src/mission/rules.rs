@@ -534,17 +534,17 @@ impl RuleTool {
                 hours: Hours::read(text(args, "hours"))?,
             },
             "with" => {
-                let given = |key: &str| {
+                let given = |key: &str, what: &str| {
                     let value = text(args, key).trim();
-                    let missing = || format!("`{key}` is missing");
+                    let missing = || format!("`{key}` is missing: {what}");
                     (!value.is_empty())
                         .then(|| value.to_owned())
                         .ok_or_else(missing)
                 };
                 Form::With {
                     what: doing("what")?,
-                    arg: given("arg")?,
-                    value: given("value")?,
+                    arg: given("arg", "the skill's argument to set, such as \"arm\"")?,
+                    value: given("value", "what to set it to, such as \"left\"")?,
                 }
             }
             _ => return Err("`form` is before, not_at or with".to_owned()),
@@ -573,12 +573,15 @@ impl Tool for RuleTool {
     }
 
     async fn assess(&self, args: &Value) -> Option<Result<Assessment, ToolOutcome>> {
-        let reason = match args["action"].as_str() {
+        let (risk, reason) = match args["action"].as_str() {
             Some("add") => match self.asked_for(args) {
-                Ok(rule) => format!(
-                    "keeps a rule for every mission, until you remove it: {} (\"{}\")",
-                    rule.checked(),
-                    rule.said
+                Ok(rule) => (
+                    Risk::Annotate,
+                    format!(
+                        "keeps a rule for every mission, until you remove it: {} (\"{}\")",
+                        rule.checked(),
+                        rule.said
+                    ),
                 ),
                 Err(why) => return Some(Err(ToolOutcome::failed(why))),
             },
@@ -588,7 +591,10 @@ impl Tool for RuleTool {
                     .iter()
                     .find(|r| Some(u64::from(r.id)) == args["id"].as_u64())
                 {
-                    Some(rule) => format!("removes the rule \"{}\"", rule.said),
+                    Some(rule) => (
+                        Risk::Annotate,
+                        format!("removes the rule \"{}\"", rule.said),
+                    ),
                     None => {
                         return Some(Err(ToolOutcome::failed(
                             "no rule has that number: list them first",
@@ -596,10 +602,10 @@ impl Tool for RuleTool {
                     }
                 }
             }
-            _ => return None,
+            _ => (Risk::Observe, "lists the rules".to_owned()),
         };
         Some(Ok(Assessment {
-            risk: Risk::Annotate,
+            risk,
             resources: Vec::new(),
             reason,
             args: None,
@@ -633,7 +639,11 @@ impl Tool for RuleTool {
                     .iter()
                     .map(|r| json!({"id": r.id, "said": r.said, "checked": r.checked()}))
                     .collect();
-                Ok(ToolOutcome::ok(json!({ "rules": rules })))
+                let mut out = ToolOutcome::ok(json!({ "rules": rules }));
+                // Asked for their rules, the operator means these as well.
+                "where the robot may not go, or goes slowly, is in the list of `geofence`"
+                    .clone_into(&mut out.message);
+                Ok(out)
             }
         };
         done.unwrap_or_else(ToolOutcome::failed)
@@ -855,6 +865,10 @@ mod tests {
         );
         assert_eq!(tool.call(add.clone()).await.status, Status::Succeeded);
         assert_eq!(tool.call(add).await.status, Status::Failed, "kept already");
+        let list = json!({"action": "list"});
+        let listed = tool.assess(&list).await.unwrap().unwrap();
+        assert_eq!(listed.risk, Risk::Observe, "nobody is asked");
+        assert!(tool.call(list).await.message.contains("geofence"));
         let empty = json!({"action": "add", "said": "Never do anything", "form": "not_at",
             "what": {}, "hours": "night"});
         assert!(tool.assess(&empty).await.unwrap().is_err());
