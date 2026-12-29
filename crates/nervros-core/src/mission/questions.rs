@@ -467,15 +467,7 @@ fn meant_at<'v>(words: &[String], at: usize, seen: &'v Observed) -> Mention<'v> 
     if adjectives.iter().any(|w| WHICH.contains(&w.as_str())) {
         return Mention::Unread;
     }
-    let all: Vec<&Value> = standing(seen)
-        .filter(|o| {
-            [text(o, "name"), text(o, "label")].iter().any(|n| {
-                n.split_whitespace()
-                    .next_back()
-                    .is_some_and(|w| w.eq_ignore_ascii_case(noun))
-            })
-        })
-        .collect();
+    let all: Vec<&Value> = standing(seen).filter(|o| called_by(o, noun)).collect();
     // An adjective nothing is described by, "the good mug", says nothing here.
     let described = |o: &&&Value| {
         let about = format!(
@@ -505,8 +497,40 @@ fn meant_at<'v>(words: &[String], at: usize, seen: &'v Observed) -> Mention<'v> 
     if !there.is_empty() {
         fitting = there;
     }
+    let with = start.map_or(Vec::new(), |i| having(&words[..i], &fitting, seen));
+    if !with.is_empty() {
+        fitting = with;
+    }
     let called = words[start.map_or(at, |i| i + 1)..=at].join(" ");
     Mention::These(called, fitting)
+}
+
+/// Those of `things` that have on or in them what the words `before` name: of two nightstands, "the
+/// clock on the nightstand" means the one with the clock. Where something is to be put says nothing
+/// of what is there.
+fn having<'v>(before: &[String], things: &[&'v Value], seen: &'v Observed) -> Vec<&'v Value> {
+    const PUT: [&str; 7] = ["put", "place", "set", "lay", "leave", "drop", "stand"];
+    let [.., thing, on] = before else {
+        return Vec::new();
+    };
+    if !matches!(on.as_str(), "on" | "in" | "inside" | "from" | "off")
+        || before.iter().any(|w| PUT.contains(&w.as_str()))
+    {
+        return Vec::new();
+    }
+    let bears = |o: &&&Value| {
+        standing(seen).any(|t| text(t, "support_id") == text(o, "id") && called_by(t, thing))
+    };
+    things.iter().filter(bears).copied().collect()
+}
+
+/// Whether `noun` is what a thing is called: the last word of its name or label.
+fn called_by(thing: &Value, noun: &str) -> bool {
+    [text(thing, "name"), text(thing, "label")].iter().any(|n| {
+        n.split_whitespace()
+            .next_back()
+            .is_some_and(|w| w.eq_ignore_ascii_case(noun))
+    })
 }
 
 /// Where a thing is, in words: "on dining table in the kitchen (R2)".
@@ -631,6 +655,30 @@ mod tests {
         );
         assert_eq!(asked("Bring me any red mug", "red mug"), this("O1"));
         assert_eq!(asked("Pick up the tray", "tray"), None);
+    }
+
+    #[test]
+    fn what_stands_on_a_thing_says_which_it_is() {
+        let mut seen = seen();
+        let second = json!({"id": "O7", "label": "desk", "name": "office desk", "state": 0,
+                            "support_id": "", "room_id": "R1"});
+        let objects = seen.objects["objects"].as_array_mut().unwrap();
+        objects.push(second);
+        let which = |request: &str| match meant(request, "O5", &seen) {
+            Some(Meant::OneOf(_, things)) => things.len(),
+            Some(Meant::This(_)) | None => 0,
+        };
+        assert_eq!(which("Walk to the desk"), 2);
+        assert_eq!(
+            which("Pick up the tray on the desk"),
+            0,
+            "only one has a tray on it"
+        );
+        assert_eq!(
+            which("Put the tray on the desk"),
+            2,
+            "where it goes, not where it is"
+        );
     }
 
     #[test]
