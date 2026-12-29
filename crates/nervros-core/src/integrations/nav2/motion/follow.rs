@@ -376,9 +376,10 @@ impl Looking {
     }
 }
 
-/// How the world model is asked to look for `target`, for `for_s`; an empty one ends it.
-fn track(target: &str, for_s: f64) -> Value {
-    json!({"target": target, "robot": "", "for_s": for_s})
+/// How the world model is asked, by the robot it calls `asker`, to look for `target` for `for_s`; an
+/// empty target ends it.
+fn track(asker: &str, target: &str, for_s: f64) -> Value {
+    json!({"target": target, "robot": asker, "for_s": for_s})
 }
 
 impl Eyes {
@@ -394,8 +395,9 @@ impl Eyes {
         let TrackConfig { service, topic } = m.tracker(target)?.clone();
         let robot = std::sync::Arc::clone(&m.robot);
         let types = WorldConfig::TRACK_TYPE;
+        let asker = m.profile.named_to_world().to_owned();
         let answer = robot
-            .call(&service, types, track(target, KEEP_S), ASK_WAIT)
+            .call(&service, types, track(&asker, target, KEEP_S), ASK_WAIT)
             .await
             .map_err(|e| format!("the world model was not asked to look for `{target}`: {e}"))?;
         if answer["success"].as_bool() != Some(true) {
@@ -409,12 +411,13 @@ impl Eyes {
         // It ends with the step: however that ends, it drops the sender.
         let task = tokio::spawn(async move {
             while tokio::time::timeout(RENEW_EVERY, &mut gone).await.is_err() {
-                let again = track(&target, KEEP_S);
+                let again = track(&asker, &target, KEEP_S);
                 if let Err(e) = robot.call(&service, types, again, ASK_WAIT).await {
                     tracing::warn!(%target, error = %e, "the world model was not asked again to look for it");
                 }
             }
-            let _ = robot.call(&service, types, track("", 0.0), ASK_WAIT).await;
+            let end = track(&asker, "", 0.0);
+            let _ = robot.call(&service, types, end, ASK_WAIT).await;
         });
         Ok(Self::World {
             topic,

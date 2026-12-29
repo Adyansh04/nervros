@@ -715,6 +715,10 @@ pub struct WorldConfig {
     pub judge_change: Option<String>,
     /// What keeps a moving thing in sight, for a robot that follows it.
     pub track: Option<TrackConfig>,
+    /// What canopy calls this robot, when it serves several on one map (its `robots`): where this
+    /// one can stand, what its cameras look at and whom it follows is then asked in its name.
+    #[serde(default)]
+    pub robot: String,
 }
 
 /// `[world] track`: who looks for a moving thing, and where its place comes out.
@@ -907,6 +911,12 @@ impl Profile {
         profile.dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         profile.check()?;
         Ok(profile)
+    }
+
+    /// What the world model calls this robot, `[world] robot`: empty when it has but one.
+    #[must_use]
+    pub fn named_to_world(&self) -> &str {
+        self.world.as_ref().map_or("", |world| &world.robot)
     }
 
     /// The zones' names are unique and each zone and speed usable, within the speeds allowed.

@@ -376,7 +376,7 @@ mod tests {
             "image = \"/camera\"\ndetections = { topic = \"/m\", type = \"canopy_msgs/msg/InstanceMaskArray\" }\n",
         )
         .unwrap();
-        let cameras = Cameras::start(&look, &robot).unwrap();
+        let cameras = Cameras::start(&look, "", &robot).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let config = KeyframesConfig {
             period_s: 0.2,

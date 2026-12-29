@@ -344,6 +344,11 @@ a room or an object, and which way it faces an object there. NervROS's own walks
 `nav_check` go to that spot. Without the service they take a room's centre, which may be under a
 table, and a spot half a metre beside an object, which may be in a wall.
 
+`robot` is what canopy calls this robot when it serves several on one map (its own `robots`
+parameter): `robot = "lifter"`. Where the robot can stand, what its cameras look at and whom it
+follows are then asked in its name, and answered for its size and its cameras. Each robot runs a
+NervROS of its own.
+
 `nervros-cli doctor` and `health_check` give each of these topics and services a line, so a world
 model that is not running shows before the agent misreads an empty map.
 

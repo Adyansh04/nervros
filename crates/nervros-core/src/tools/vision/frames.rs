@@ -141,6 +141,8 @@ pub struct Camera {
     pub(crate) max_age: Duration,
     /// The service asked for new detections when the newest are older.
     pub(crate) refresh: Option<String>,
+    /// What the world model calls the robot whose camera it is.
+    pub(crate) asker: String,
     /// At most this many marks, the surest first: a mark's number means one thing in every tool.
     pub(crate) max_marks: usize,
 }
@@ -285,7 +287,7 @@ impl Camera {
     /// detector's answers to the frames it takes are out before this returns.
     async fn ask_to_look(&self, robot: &dyn RobotPort, service: &str) -> Result<(), String> {
         let request = json!({
-            "robot": "",
+            "robot": self.asker,
             "cameras": [self.name],
             "also": [],
             "save": false,
@@ -342,13 +344,15 @@ fn keep(
 pub struct Cameras(Vec<Camera>);
 
 impl Cameras {
-    /// Starts keeping frames of every camera. Must be called inside a tokio runtime.
+    /// Starts keeping frames of every camera of the robot the world model calls `asker`. Must be
+    /// called inside a tokio runtime.
     ///
     /// # Errors
     ///
     /// An image subscription could not be created.
     pub fn start(
         look: &LookConfig,
+        asker: &str,
         robot: &Arc<dyn RobotPort>,
     ) -> Result<Arc<Self>, nervros_ros::RosError> {
         let mut cameras = Vec::new();
@@ -366,6 +370,7 @@ impl Cameras {
                 detected,
                 max_age: look.max_age,
                 refresh: look.refresh.clone(),
+                asker: asker.to_owned(),
                 max_marks: look.max_marks,
             });
         }

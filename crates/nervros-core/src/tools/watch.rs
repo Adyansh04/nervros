@@ -1119,7 +1119,7 @@ mod tests {
             "image = \"/camera\"\ndetections = { topic = \"/m\", type = \"canopy_msgs/msg/InstanceMaskArray\" }\n",
         )
         .unwrap();
-        let cameras = Cameras::start(&look, &robot).unwrap();
+        let cameras = Cameras::start(&look, "", &robot).unwrap();
         tokio::task::yield_now().await;
         let model = Arc::new(CountsNo(std::sync::atomic::AtomicU32::new(0)));
         let watches = Watches::new(Arc::clone(&robot), Vec::new());
@@ -1175,7 +1175,7 @@ mod tests {
             "image = \"/camera\"\ndetections = { topic = \"/m\", type = \"canopy_msgs/msg/InstanceMaskArray\" }\n",
         )
         .unwrap();
-        let cameras = Cameras::start(&look, &robot).unwrap();
+        let cameras = Cameras::start(&look, "", &robot).unwrap();
         tokio::task::yield_now().await;
         let watches = Watches::new(Arc::clone(&robot), Vec::new());
         watches.see_through(Arc::clone(&cameras), Arc::new(Says("Yes, a cat.")));

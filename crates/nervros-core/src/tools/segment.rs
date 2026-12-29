@@ -711,7 +711,7 @@ mod tests {
             ""
         })
         .unwrap();
-        let cameras = Cameras::start(&look, &robot).unwrap();
+        let cameras = Cameras::start(&look, "", &robot).unwrap();
         SegmentTool::new(
             config,
             cameras,

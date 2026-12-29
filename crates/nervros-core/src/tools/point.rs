@@ -296,7 +296,7 @@ mod tests {
              detections = { topic = \"/masks\", type = \"canopy_msgs/msg/InstanceMaskArray\" }\n",
         )
         .unwrap();
-        let cameras = Cameras::start(&look, &robot).unwrap();
+        let cameras = Cameras::start(&look, "", &robot).unwrap();
         tokio::task::yield_now().await;
         let point = PointTool::new(cameras, robot, Arc::default(), Arc::new(Bin));
         let out = point.call(json!({"what": "the bin"})).await;
@@ -330,7 +330,7 @@ mod tests {
              detections = { topic = \"/masks\", type = \"canopy_msgs/msg/InstanceMaskArray\" }\n",
         )
         .unwrap();
-        let cameras = Cameras::start(&look, &robot).unwrap();
+        let cameras = Cameras::start(&look, "", &robot).unwrap();
         tokio::task::yield_now().await;
         let camera = cameras.get(None).unwrap();
         let newest = camera.newest_soon().await.unwrap();

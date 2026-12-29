@@ -17,7 +17,8 @@ pub(crate) async fn look(profile_path: &Path, camera: Option<String>, out: &Path
         .clone()
         .context("the profile has no [look] section")?;
     let robot = nervros_core::app::connect(&profile)?;
-    let cameras = Cameras::start(&config, &robot).context("subscribing to the cameras")?;
+    let cameras = Cameras::start(&config, profile.named_to_world(), &robot)
+        .context("subscribing to the cameras")?;
     let tool = LookTool::new(cameras, robot, Arc::new(SnapshotStore::default()));
     run_once(&tool, serde_json::json!({ "camera": camera }), out).await
 }
@@ -41,7 +42,8 @@ pub(crate) async fn segment(
     let router = nervros_core::app::router(&profile).context("loading the models")?;
     let llm = Arc::new(Llm::new(router));
     let robot = nervros_core::app::connect(&profile)?;
-    let cameras = Cameras::start(&look, &robot).context("subscribing to the cameras")?;
+    let cameras = Cameras::start(&look, profile.named_to_world(), &robot)
+        .context("subscribing to the cameras")?;
     let tool = SegmentTool::new(
         config,
         cameras,

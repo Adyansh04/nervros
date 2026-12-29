@@ -232,7 +232,8 @@ fn seeing_tools(
     let mut seen_by = None;
     let mut looked_by = None;
     if let Some(look) = profile.look.clone() {
-        let cameras = Cameras::start(&look, &robot).map_err(StartError::Look)?;
+        let cameras =
+            Cameras::start(&look, profile.named_to_world(), &robot).map_err(StartError::Look)?;
         seen_by = Some(Arc::clone(&cameras));
         let look_tool = Arc::new(LookTool::new(
             Arc::clone(&cameras),

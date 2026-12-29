@@ -327,7 +327,7 @@ pub(crate) mod tests {
         robot: Arc<dyn RobotPort>,
         store: Arc<SnapshotStore>,
     ) -> LookTool {
-        let cameras = Cameras::start(config, &robot).unwrap();
+        let cameras = Cameras::start(config, "", &robot).unwrap();
         LookTool::new(cameras, robot, store)
     }
 

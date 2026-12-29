@@ -38,6 +38,7 @@ fn world() -> WorldConfig {
         change_report: service("changes"),
         judge_change: service("judge"),
         track: None,
+        robot: String::new(),
     }
 }
 
