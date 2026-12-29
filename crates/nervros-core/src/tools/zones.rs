@@ -13,6 +13,7 @@
 //! every check and Nav2's masks read that.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -169,6 +170,17 @@ struct Room {
     outline: Vec<[f64; 2]>,
 }
 
+impl Room {
+    /// As the operator reads it: "entrance hall (R8)".
+    fn said(&self) -> String {
+        if self.name.is_empty() {
+            self.id.clone()
+        } else {
+            format!("{} ({})", self.name, self.id)
+        }
+    }
+}
+
 /// What decides which zones are in force, beside the clock.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Given {
@@ -243,19 +255,22 @@ impl Zone {
         if self.rooms.is_empty() {
             return vec![self.clone()];
         }
-        rooms
-            .iter()
-            .filter(|r| {
-                r.id.eq_ignore_ascii_case(&self.rooms)
-                    || [&r.name, &r.kind]
-                        .iter()
-                        .any(|n| crate::places::same_words(n, &self.rooms))
-            })
+        self.of_its_kind(rooms)
             .map(|r| Self {
                 polygon: r.outline.clone(),
                 ..self.clone()
             })
             .collect()
+    }
+
+    /// The rooms it stands for as every room of a kind.
+    fn of_its_kind<'r>(&self, rooms: &'r [Room]) -> impl Iterator<Item = &'r Room> {
+        rooms.iter().filter(|r| {
+            r.id.eq_ignore_ascii_case(&self.rooms)
+                || [&r.name, &r.kind]
+                    .iter()
+                    .any(|n| crate::places::same_words(n, &self.rooms))
+        })
     }
 
     /// Whether it keeps the robot out.
@@ -592,6 +607,29 @@ impl Zones {
     #[must_use]
     pub fn mind_what_is_carried(&self) -> bool {
         self.all().iter().any(|z| !z.carrying.is_empty())
+    }
+
+    /// Takes the world model's rooms as they are now.
+    fn know(&self, rooms: Vec<Room>) {
+        crate::lock(&self.given).rooms = rooms;
+    }
+
+    /// The rooms that `zone`, for every room of a kind, covers by the map as last known; none for
+    /// any other zone.
+    fn covered(&self, zone: &Zone) -> Option<Vec<String>> {
+        let given = crate::lock(&self.given);
+        let rooms = zone.of_its_kind(&given.rooms).map(Room::said);
+        (!zone.rooms.is_empty()).then(|| rooms.collect())
+    }
+
+    /// How much of the map `zone` covers, m².
+    fn area_of(&self, zone: &Zone) -> f64 {
+        let area: f64 = zone
+            .over(&crate::lock(&self.given).rooms)
+            .iter()
+            .map(Zone::area)
+            .sum();
+        (area * 100.0).round() / 100.0
     }
 
     /// The zones in force now, one for each polygon they stand for.
@@ -1218,6 +1256,13 @@ impl GeofenceTool {
             Ok(z) => z,
             Err(why) => return ToolOutcome::failed(why),
         };
+        if !zone.rooms.is_empty() {
+            // It holds from now on, not from the next look at the map, and the answer says where.
+            let topic = self.profile.world.as_ref().and_then(|w| w.rooms.as_ref());
+            if let Some(rooms) = rooms_of(self.robot.as_ref(), topic).await {
+                self.zones.know(rooms);
+            }
+        }
         // A keep-out zone around the robot would leave it nowhere to plan a way out; a slow one
         // only slows it on its way.
         let (map, base) = (&self.profile.ros.map_frame, &self.profile.ros.base_frame);
@@ -1253,9 +1298,10 @@ impl GeofenceTool {
                 ));
             }
         }
-        let area = zone.area();
+        let area = self.zones.area_of(&zone);
         let name = zone.name.clone();
-        let message = match zone.rule {
+        let covered = self.zones.covered(&zone);
+        let mut message = match zone.rule {
             Rule::KeepOut => format!("added the keep-out zone `{name}`{}", zone.when()),
             Rule::KeepIn => format!("added the keep-in zone `{name}`: the robot stays inside it"),
             Rule::Slow(limit) => format!(
@@ -1264,10 +1310,27 @@ impl GeofenceTool {
                 zone.when()
             ),
         };
+        let mut data = json!({"added": name, "area_m2": area});
+        if let Some(covered) = covered {
+            let kind = &zone.rooms;
+            let _ = if covered.is_empty() {
+                write!(
+                    message,
+                    "; no room on the map is a {kind} yet: it holds as soon as one is"
+                )
+            } else {
+                write!(
+                    message,
+                    "; it covers {} now, and every {kind} found later",
+                    covered.join(", ")
+                )
+            };
+            data["covers"] = json!(covered);
+        }
         match self.zones.add(zone) {
             Ok(()) => ToolOutcome {
                 message,
-                ..ToolOutcome::ok(json!({"added": name, "area_m2": (area * 100.0).round() / 100.0}))
+                ..ToolOutcome::ok(data)
             },
             Err(why) => ToolOutcome::failed(why),
         }
@@ -1396,14 +1459,16 @@ impl Tool for GeofenceTool {
                                 Rule::Slow(_) => "slow",
                             },
                             "set_in": if z.fixed { "profile" } else { "chat" },
-                            "area_m2": (z.area() * 100.0).round() / 100.0,
-                            "polygon": z.polygon,
+                            "area_m2": self.zones.area_of(z),
                         });
                         if let Rule::Slow(limit) = z.rule {
                             out["speed"] = json!(limit.words());
                         }
-                        if !z.rooms.is_empty() {
-                            out["rooms"] = json!(z.rooms);
+                        if let Some(covered) = self.zones.covered(z) {
+                            out["rooms"] = json!(format!("every {}", z.rooms));
+                            out["covers"] = json!(covered);
+                        } else {
+                            out["polygon"] = json!(z.polygon);
                         }
                         if !z.when().is_empty() {
                             out["holds"] = json!(z.when().trim());
@@ -1737,6 +1802,36 @@ mod tests {
             .call(json!({"action": "remove", "name": "bedroom"}))
             .await;
         assert_eq!(removed.message, "removed the keep-out zone `bedroom`");
+    }
+
+    #[tokio::test]
+    async fn a_zone_for_a_kind_of_room_says_what_it_covers_and_holds_at_once() {
+        let (tool, zones) = tool_on(flat());
+        let added = tool
+            .call(json!({"action": "add", "rooms": "bedroom", "slow_percent": 50}))
+            .await;
+        assert_eq!(
+            added.message,
+            "added the slow zone `every bedroom`: the robot goes at most 50% in it; it covers \
+             bedroom (R3) now, and every bedroom found later"
+        );
+        assert_eq!(added.data["area_m2"], 16.0);
+        assert!(
+            zones.slow_at(1.0, 11.0).is_some(),
+            "without waiting for the next look"
+        );
+        let none = tool
+            .call(json!({"action": "add", "rooms": "hallway", "slow_percent": 50}))
+            .await;
+        assert!(
+            none.message.contains("no room on the map is a hallway yet"),
+            "{}",
+            none.message
+        );
+        let listed = tool.call(json!({"action": "list"})).await;
+        assert_eq!(listed.data["zones"][0]["covers"], json!(["bedroom (R3)"]));
+        assert_eq!(listed.data["zones"][0]["area_m2"], 16.0);
+        assert_eq!(listed.data["zones"][1]["covers"], json!([]));
     }
 
     #[tokio::test]

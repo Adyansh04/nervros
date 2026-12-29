@@ -39,7 +39,7 @@ pub const FIXES: [Fix; 3] = [
     Fix {
         tool: "geofence",
         action: Some("add"),
-        needs_one_of: &["room", "object", "place", "polygon"],
+        needs_one_of: &["room", "rooms", "object", "place", "polygon"],
     },
     Fix {
         tool: "param_set",
