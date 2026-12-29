@@ -6,7 +6,7 @@
 
 pub mod moveit;
 pub mod nav2;
-mod spots;
+pub(crate) mod spots;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};

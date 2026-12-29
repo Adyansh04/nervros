@@ -19,6 +19,7 @@ use super::{
     PREVIEW_TIMEOUT, SERVICE_TIMEOUT, STATE, STATE_FRESH, WORLD_WAIT, advice, ledger, plan,
     preview, sanity,
 };
+use crate::integrations::spots;
 use crate::lock;
 use crate::session::Event;
 use crate::tools::{Status, ToolOutcome};
@@ -837,6 +838,18 @@ impl Missions {
     }
 
     /// The executor's state and the world model now, read together.
+    /// What [`observe`](Self::observe) reads, and where the robot is to stand for those rooms of
+    /// `predicates` that it is not in.
+    pub(super) async fn observe_for(&self, predicates: &[String]) -> Observed {
+        let mut seen = self.observe().await;
+        for room in super::check::rooms_missed(predicates, &seen) {
+            if let Some(spot) = spots::before(&self.profile, self.robot.as_ref(), &room).await {
+                seen.before.insert(room, spot);
+            }
+        }
+        seen
+    }
+
     pub(crate) async fn observe(&self) -> Observed {
         let world = self.profile.world.as_ref();
         // Read together: with the world model down, each waits its full time.
@@ -869,6 +882,7 @@ impl Missions {
             state,
             hands: self.config.hands.clone(),
             arms,
+            before: std::collections::BTreeMap::new(),
         }
     }
 

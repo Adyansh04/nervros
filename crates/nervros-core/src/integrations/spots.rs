@@ -100,6 +100,18 @@ pub(crate) async fn stand_at(
     Ok(Spot { x, y, yaw, what })
 }
 
+/// Where the world model has the robot stand for the room `id`: for one it cannot stand in, a spot
+/// before it; `None` when it knows none.
+pub(crate) async fn before(
+    profile: &Profile,
+    robot: &dyn RobotPort,
+    id: &str,
+) -> Option<(f64, f64)> {
+    let service = profile.world.as_ref()?.approach.as_deref()?;
+    let (x, y, _) = approach(robot, service, profile.named_to_world(), id).await?;
+    Some((x, y))
+}
+
 /// Where the world model says the robot it calls `asker` can stand for room or object `id`, facing
 /// it; `None` when it knows no such spot or does not answer.
 async fn approach(

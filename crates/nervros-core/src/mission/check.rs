@@ -14,6 +14,8 @@ use crate::text;
 
 /// How far from a place's pose still counts as there.
 const AT_PLACE_M: f64 = 0.5;
+/// The spot before a room the robot cannot stand in moves a little as the map is filled in.
+const BEFORE_ROOM_M: f64 = 0.8;
 /// How far from an object still counts as at it: arm's reach.
 const AT_OBJECT_M: f64 = 1.2;
 /// Slack around a container's footprint for `inside` and `on`.
@@ -78,6 +80,9 @@ pub struct Observed {
     pub hands: Hands,
     /// The named pose each arm is at, from the robot's arm stack; empty when it has none.
     pub arms: std::collections::BTreeMap<String, String>,
+    /// By a room's id, the spot outside it from which the world model has a robot look into it, for
+    /// one it cannot stand in.
+    pub before: std::collections::BTreeMap<String, (f64, f64)>,
 }
 
 pub(crate) fn object<'v>(objects: &'v Value, id: &str) -> Option<&'v Value> {
@@ -140,6 +145,21 @@ pub fn checkable(predicate: &str, hands: &Hands) -> bool {
 #[must_use]
 pub fn check(goal: &[String], seen: &Observed, since_s: f64) -> Vec<Verdict> {
     goal.iter().map(|p| verdict(p, seen, since_s)).collect()
+}
+
+/// The ids of the rooms `predicates` want the robot at while it stands outside them.
+pub(super) fn rooms_missed(predicates: &[String], seen: &Observed) -> Vec<String> {
+    let Some((x, y)) = seen.pose else {
+        return Vec::new();
+    };
+    predicates
+        .iter()
+        .filter_map(|p| predicate_of(p))
+        .filter(|(name, _)| *name == "at")
+        .filter_map(|(_, args)| args.first().and_then(|target| room(seen, target)))
+        .filter(|room| !holds(&room["outline"], x, y))
+        .map(|room| text(room, "id").to_owned())
+        .collect()
 }
 
 /// Whether [`judge`] judges a step by `predicate`: not by an arm's pose, since one at rest hangs a
@@ -494,6 +514,13 @@ fn at(target: &str, seen: &Observed, out: impl Fn(Option<bool>, String) -> Verdi
     }
     if let Some(room) = room(seen, target) {
         let ok = holds(&room["outline"], x, y);
+        if let Some((bx, by)) = seen.before.get(text(room, "id")).filter(|_| !ok) {
+            let off = (bx - x).hypot(by - y);
+            return out(
+                Some(off <= BEFORE_ROOM_M),
+                format!("{off:.2} m from the spot before {target}, too narrow to stand in"),
+            );
+        }
         return out(
             Some(ok),
             format!("the robot is {}in {target}", if ok { "" } else { "not " }),
@@ -871,6 +898,7 @@ mod tests {
             state: json!({"holding_left": "", "holding_right": "O17"}),
             hands: Hands::default(),
             arms: [("right_arm".to_owned(), "ready".to_owned())].into(),
+            before: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1179,6 +1207,21 @@ mod tests {
         assert_eq!((told.work, told.unseen), (Work::Unknown, true), "{told:?}");
         let there = seen(json!([at("O17", 0.0, 130), at("O31", 0.0, 50)]), (0.0, 0.0));
         assert_eq!(work("on(O17, O31)", &there).work, Work::Done);
+    }
+
+    #[test]
+    fn a_room_too_narrow_to_stand_in_is_reached_at_the_spot_before_it() {
+        let goal = ["at(R1)".to_owned()];
+        let mut seen = seen();
+        seen.pose = Some((40.0, 40.0));
+        assert_eq!(rooms_missed(&goal, &seen), ["R1"]);
+        assert_eq!(check(&goal, &seen, 0.0)[0].ok, Some(false));
+        seen.before.insert("R1".to_owned(), (40.3, 40.4));
+        let there = &check(&goal, &seen, 0.0)[0];
+        assert_eq!(there.ok, Some(true), "{}", there.detail);
+        assert!(there.detail.contains("before R1"), "{}", there.detail);
+        seen.pose = Some((42.0, 40.0));
+        assert_eq!(check(&goal, &seen, 0.0)[0].ok, Some(false));
     }
 
     #[test]

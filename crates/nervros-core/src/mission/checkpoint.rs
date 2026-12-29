@@ -81,7 +81,7 @@ impl Missions {
     ) -> Judged {
         let until = Instant::now() + LOOK_AGAIN;
         loop {
-            let seen = self.observe().await;
+            let seen = self.observe_for(&step.expect).await;
             let judged = check::judge(&step.expect, outputs, &seen, since_s);
             if !judged.unseen || Instant::now() >= until {
                 return judged;

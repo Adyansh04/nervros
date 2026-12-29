@@ -408,7 +408,7 @@ impl Missions {
         ),
         for_goal: Option<u32>,
     ) {
-        let seen = self.observe().await;
+        let seen = self.observe_for(&compiled.goal).await;
         // What happened to what the failed step was about: often it was moved, not missed. The
         // robot's own missions with it say so where the world model cannot tell which it is.
         let failed = compiled
