@@ -200,6 +200,9 @@ pub struct Sight {
     pub ask: Option<String>,
 }
 
+/// How long a zone or a rule holds, said with it, or the model would note it down as well.
+pub(crate) const KEPT: &str = "until it is removed, in later sessions too: it needs no note";
+
 /// What a call returned.
 #[derive(Debug, Clone)]
 pub struct ToolOutcome {

@@ -28,7 +28,7 @@ use crate::memory::clock::Hours;
 use crate::mission::hands::Hands;
 use crate::places::Places;
 use crate::profile::{Profile, TopicRef, ZoneConfig};
-use crate::tools::{Assessment, Risk, Tool, ToolOutcome, ToolSpec};
+use crate::tools::{Assessment, KEPT, Risk, Tool, ToolOutcome, ToolSpec};
 
 /// A zone smaller than this is a mistake, not a fence.
 const MIN_AREA_M2: f64 = 0.05;
@@ -1026,12 +1026,12 @@ impl GeofenceTool {
              rooms it is every room of a kind (\"hallway\"), also ones found later; with carrying \
              it holds only while the robot carries that (\"never take the kettle into the \
              bedroom\"), with hours only then (\"not at night\"), and with once only until what they \
-             ask for now is done (\"slowly this once\"). speed changes a slow zone's speed; remove one the operator added, only when they ask \
-             for it to go and never to make way for a mission; propose draws a \
-             keep-in zone round the mapped space the robot stands in (its openings cut where the \
-             floor runs on beyond them), and approve adds that one (`site` unless named). Removing a zone or \
-             speeding one up needs the operator's approval; a zone the profile sets cannot be \
-             changed here.",
+             ask for now is done (\"slowly this once\"). speed changes a slow zone's speed; remove \
+             one the operator added, only when they ask for it to go and never to make way for a \
+             mission; propose draws a keep-in zone round the mapped space the robot stands in (its \
+             openings cut where the floor runs on beyond them), and approve adds that one (`site` \
+             unless named). Removing a zone or speeding one up needs the operator's approval; a \
+             zone the profile sets cannot be changed here.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1336,6 +1336,9 @@ impl GeofenceTool {
             ),
         };
         let mut data = json!({"added": name, "area_m2": area});
+        if !zone.once {
+            data["kept"] = json!(KEPT);
+        }
         if let Some(covered) = covered {
             let kind = &zone.rooms;
             let _ = if covered.is_empty() {
@@ -1843,6 +1846,7 @@ mod tests {
             .call(json!({"action": "add", "place": "dock", "slow_percent": 0}))
             .await;
         assert_eq!(dock.message, "added the keep-out zone `dock`");
+        assert_eq!(dock.data["kept"], KEPT);
         assert!(
             zones.at(8.6, 8.6).is_some(),
             "the place's square with its margin"

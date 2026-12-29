@@ -26,7 +26,7 @@ use crate::memory::clock::Hours;
 use crate::memory::{Journal, Store};
 use crate::places::same_words;
 use crate::text;
-use crate::tools::{Assessment, Risk, Tool, ToolOutcome, ToolSpec};
+use crate::tools::{Assessment, KEPT, Risk, Tool, ToolOutcome, ToolSpec};
 use crate::zones::Held;
 
 /// Enough for what one operator rules, little enough to list.
@@ -612,8 +612,9 @@ impl Tool for RuleTool {
                 .asked_for(&args)
                 .and_then(|rule| self.rules.add(&rule.said, &rule.form))
                 .map(|rule| {
-                    let mut out =
-                        ToolOutcome::ok(json!({"id": rule.id, "checked": rule.checked()}));
+                    let mut out = ToolOutcome::ok(
+                        json!({"id": rule.id, "checked": rule.checked(), "kept": KEPT}),
+                    );
                     out.message = format!("kept as rule {}", rule.id);
                     out
                 }),
