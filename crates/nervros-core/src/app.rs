@@ -1169,10 +1169,12 @@ impl Parts {
         let skills = skill_tools(profile, &mut registry)?;
         let stop = stop_tool(&port, &integrations, &mut registry)?;
         let kept = robot_memory(profile, ledger)?;
-        let pictures = seeing
-            .editor
-            .clone()
-            .map(|e| e as Arc<dyn crate::asks::Pictures>);
+        let world = WorldMemory::new(Some(Arc::clone(robot)), profile.world.clone());
+        let pictures: Option<Arc<dyn crate::asks::Pictures>> = if world.keeps_pictures() {
+            Some(Arc::new(world.clone()))
+        } else {
+            seeing.editor.clone().map(|e| e as Arc<_>)
+        };
         let asks = crate::asks::Asks::new(profile.policy.question_ttl).with_pictures(pictures);
         let asks = Arc::new(asks);
         let missions = missions(
@@ -1190,7 +1192,6 @@ impl Parts {
         registry.add(Arc::new(crate::asks::AskTool::new(Arc::clone(&asks))))?;
         let schedules =
             mission_tools(missions.as_ref(), (guard, &incidents, &kept), &mut registry)?;
-        let world = WorldMemory::new(Some(Arc::clone(robot)), profile.world.clone());
         camera_memory(
             (profile, &seeing),
             (&llm, &snapshots),

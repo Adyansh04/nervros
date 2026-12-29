@@ -535,7 +535,8 @@ impl Recall {
     }
 
     /// Adds pictures to an answer: of the thing asked about, the world model's best from the
-    /// time; else, or beside them, the frames the cameras kept nearest to what happened.
+    /// time; else, or beside them, the frames the cameras kept nearest to what happened. With
+    /// neither, as when asked about a place long ago, the world model's of what was there last.
     async fn show(
         &self,
         out: &mut ToolOutcome,
@@ -546,32 +547,7 @@ impl Recall {
         let now_s = crate::now_s();
         let mut shown: Vec<Value> = Vec::new();
         for id in question.things.iter().take(MOST_PICTURES) {
-            let Ok(view) = self.records.world.view_of(id, question.period).await else {
-                continue;
-            };
-            let label = object(&question.seen.objects, id)
-                .map(|o| text(o, "label"))
-                .unwrap_or_default();
-            let what = format!("{label} {id}").trim().to_owned();
-            let marks: Vec<Instance> = view
-                .roi
-                .map(|bbox| Instance {
-                    label: what.clone(),
-                    score: 1.0,
-                    bbox,
-                    mask: None,
-                })
-                .into_iter()
-                .collect();
-            let (jpeg, at_s) = (view.jpeg, view.at_s);
-            let Ok(snapshot) = self.snapshots.keep(jpeg, at_s, marks).await else {
-                continue;
-            };
-            shown.push(
-                json!({"snapshot": snapshot.id, "shows": what, "camera": view.camera,
-                              "taken": clock::said(at_s, now_s)}),
-            );
-            out.images.push(snapshot.image.clone());
+            shown.extend(self.show_thing(id, question, out).await);
         }
         let left = MOST_PICTURES - shown.len();
         if let Some(keyframes) = self.records.keyframes.clone().filter(|_| left > 0) {
@@ -606,9 +582,50 @@ impl Recall {
                 out.images.push(snapshot.image.clone());
             }
         }
+        if shown.is_empty() && question.things.is_empty() {
+            let mut last: Vec<&String> = Vec::new();
+            for id in moments.iter().rev().flat_map(|m| &m.things) {
+                if last.len() < MOST_PICTURES && !last.contains(&id) {
+                    last.push(id);
+                }
+            }
+            for id in last {
+                shown.extend(self.show_thing(id, question, out).await);
+            }
+        }
         if !shown.is_empty() {
             out.data["pictures"] = json!(shown);
         }
+    }
+
+    /// Adds the world model's best picture of object `id` from the question's time to an answer;
+    /// what to say of it, none when it kept none.
+    async fn show_thing(
+        &self,
+        id: &str,
+        question: &Question<'_>,
+        out: &mut ToolOutcome,
+    ) -> Option<Value> {
+        let view = self.records.world.view_of(id, question.period).await.ok()?;
+        let label = object(&question.seen.objects, id).map_or("", |o| text(o, "label"));
+        let what = format!("{label} {id}").trim().to_owned();
+        let marks: Vec<Instance> = view
+            .roi
+            .map(|bbox| Instance {
+                label: what.clone(),
+                score: 1.0,
+                bbox,
+                mask: None,
+            })
+            .into_iter()
+            .collect();
+        let (jpeg, at_s) = (view.jpeg, view.at_s);
+        let snapshot = self.snapshots.keep(jpeg, at_s, marks).await.ok()?;
+        out.images.push(snapshot.image.clone());
+        Some(
+            json!({"snapshot": snapshot.id, "shows": what, "camera": view.camera,
+                   "taken": clock::said(at_s, crate::now_s())}),
+        )
     }
 }
 

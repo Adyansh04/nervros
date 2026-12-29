@@ -327,6 +327,9 @@ impl Tool for AskTool {
             serde_json::from_value(args["choices"].clone()).unwrap_or_default();
         choices.retain(|c| !c.label.trim().is_empty());
         choices.truncate(MOST_CHOICES);
+        for choice in choices.iter_mut().filter(|c| c.object.is_empty()) {
+            choice.object = id_in(&choice.label);
+        }
         let question = Question {
             text: text.to_owned(),
             choices,
@@ -337,6 +340,19 @@ impl Tool for AskTool {
             None => unanswered(),
         }
     }
+}
+
+/// The object a choice's own words name by its id, as "the mug in the kitchen (O19)" does; empty
+/// for none.
+fn id_in(label: &str) -> String {
+    label
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .rfind(|word| {
+            let number = word.strip_prefix(|c: char| c.is_ascii_uppercase());
+            number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// What the model is told of a question nobody answered.
@@ -384,6 +400,13 @@ mod tests {
             Ok(Event::Answered { answer: Some(a), .. }) if a == "the red one"
         ));
         assert!(!asks.waiting());
+    }
+
+    #[test]
+    fn a_choice_that_names_its_object_in_words_only_still_shows_it() {
+        assert_eq!(id_in("The mug in the kitchen (O19)"), "O19");
+        assert_eq!(id_in("O7, the one on tray O31"), "O31");
+        assert_eq!(id_in("The 2nd shelf, USB and all"), "");
     }
 
     #[test]

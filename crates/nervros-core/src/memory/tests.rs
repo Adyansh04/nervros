@@ -360,6 +360,34 @@ async fn a_time_and_a_place_keep_to_what_happened_then_and_there() {
 }
 
 #[tokio::test]
+async fn a_place_no_camera_frame_is_left_of_shows_what_the_map_saw_there_last() {
+    let mut day = day();
+    let records = Arc::get_mut(&mut day.records).unwrap();
+    records.keyframes = None;
+    let out = day
+        .recall(json!({"place": "kitchen", "when": "last 40 h"}))
+        .await;
+    let shown = out.data["pictures"].as_array().unwrap();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0]["shows"], "red mug O12");
+    assert_eq!(out.images.len(), 1);
+}
+
+#[tokio::test]
+async fn a_question_shows_the_thing_a_choice_names_cut_out_of_its_picture() {
+    use crate::asks::Pictures as _;
+    let day = day();
+    let whole = image::load_from_memory(&jpeg()).unwrap();
+    let cut = day.records.world.picture("O12").await.unwrap();
+    let cut = image::load_from_memory(&cut).unwrap();
+    assert!(
+        cut.width() < whole.width() && cut.width() >= 20,
+        "{}",
+        cut.width()
+    );
+}
+
+#[tokio::test]
 async fn a_time_before_anything_happened_still_says_where_the_thing_was() {
     let day = day();
     let out = day

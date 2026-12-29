@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use nervros_ros::RobotPort;
 use serde_json::{Value, json};
 
@@ -56,6 +57,11 @@ impl WorldMemory {
     #[must_use]
     pub fn new(robot: Option<Arc<dyn RobotPort>>, config: Option<WorldConfig>) -> Self {
         Self { robot, config }
+    }
+
+    /// Whether it keeps pictures of its things.
+    pub(crate) fn keeps_pictures(&self) -> bool {
+        self.config.as_ref().is_some_and(|w| w.view.is_some())
     }
 
     /// The same memory, its pictures out of reach.
@@ -322,6 +328,33 @@ impl WorldMemory {
         let count = |key: &str| reply[key].as_u64().unwrap_or(0);
         Ok(count("views") + count("crops"))
     }
+}
+
+#[async_trait]
+impl crate::asks::Pictures for WorldMemory {
+    async fn picture(&self, id: &str) -> Option<Vec<u8>> {
+        let view = self.view_of(id, Period::ALWAYS).await.ok()?;
+        crate::contain::blocking(move || cut_to_it(view))
+            .await
+            .ok()?
+    }
+}
+
+/// A view's picture, cut to the thing asked about with a little of what is round it.
+fn cut_to_it(view: View) -> Option<Vec<u8>> {
+    let Some((x, y, width, height)) = view.roi else {
+        return Some(view.jpeg);
+    };
+    let whole = image::load_from_memory(&view.jpeg).ok()?.to_rgb8();
+    let (beside, above) = (width / 5, height / 5);
+    let cut = image::imageops::crop_imm(
+        &whole,
+        x.saturating_sub(beside),
+        y.saturating_sub(above),
+        width + 2 * beside,
+        height + 2 * above,
+    );
+    crate::tools::vision::jpeg(&cut.to_image()).ok()
 }
 
 /// A reply that says it did what was asked, or why not.
