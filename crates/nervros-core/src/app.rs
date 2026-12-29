@@ -223,7 +223,7 @@ fn seeing_tools(
     profile: &Profile,
     robot: &Arc<dyn RobotPort>,
     (llm, ledger): (&Arc<Llm>, &Path),
-    snapshots: &Arc<SnapshotStore>,
+    (snapshots, kept): (&Arc<SnapshotStore>, Option<Arc<dyn crate::asks::Pictures>>),
     registry: &mut Registry,
 ) -> Result<Seeing, StartError> {
     let robot = Arc::clone(robot);
@@ -270,7 +270,7 @@ fn seeing_tools(
         None => None,
     };
     if let Some(editor) = &editor {
-        for tool in crate::editor::tools(editor, &robot, &snapshots) {
+        for tool in crate::editor::tools(editor, kept, &robot, &snapshots) {
             registry.add(tool)?;
         }
     }
@@ -1163,7 +1163,17 @@ impl Parts {
         let schemas: Arc<dyn SchemaSource> = Arc::new(RosidlSchemas::load(profile)?);
         let mut registry = Registry::from_config(&profile.tools, robot, &schemas, guard)?;
         let snapshots = Arc::new(SnapshotStore::default());
-        let mut seeing = seeing_tools(profile, robot, (&llm, ledger), &snapshots, &mut registry)?;
+        let world = WorldMemory::new(Some(Arc::clone(robot)), profile.world.clone());
+        // What an eval does without is missing from what the robot recalls, not from its questions.
+        let recalled = if unaided.map_memory {
+            WorldMemory::new(Some(Arc::clone(robot)), None)
+        } else if unaided.pictures {
+            world.clone().without_pictures()
+        } else {
+            world.clone()
+        };
+        let views = (&snapshots, recalled.pictures());
+        let mut seeing = seeing_tools(profile, robot, (&llm, ledger), views, &mut registry)?;
         let places = place_tools(profile, robot, ledger, &mut registry)?;
         let stack_parts = (ledger, &places, guard, &llm);
         let (zones, integrations, port) =
@@ -1175,13 +1185,10 @@ impl Parts {
         let skills = skill_tools(profile, &mut registry)?;
         let stop = stop_tool(&port, &integrations, &mut registry)?;
         let kept = robot_memory(profile, ledger)?;
-        let world = WorldMemory::new(Some(Arc::clone(robot)), profile.world.clone());
-        let pictures: Option<Arc<dyn crate::asks::Pictures>> = if world.keeps_pictures() {
-            Some(Arc::new(world.clone()))
-        } else {
-            seeing.editor.clone().map(|e| e as Arc<_>)
-        };
-        let asks = crate::asks::Asks::new(profile.policy.question_ttl).with_pictures(pictures);
+        let shown = world
+            .pictures()
+            .or_else(|| seeing.editor.clone().map(|e| e as Arc<_>));
+        let asks = crate::asks::Asks::new(profile.policy.question_ttl).with_pictures(shown);
         let asks = Arc::new(asks);
         let missions = missions(
             profile,
@@ -1204,17 +1211,9 @@ impl Parts {
             (watches.as_ref(), &world),
             &mut registry,
         )?;
-        // What an eval does without, it does without in the memory alone.
-        let world = if unaided.map_memory {
-            WorldMemory::new(Some(Arc::clone(robot)), None)
-        } else if unaided.pictures {
-            world.without_pictures()
-        } else {
-            world
-        };
         let records = Records {
             kept,
-            world,
+            world: recalled,
             places: Arc::clone(&places),
             incidents: incidents.store(),
             keyframes: seeing.keyframes.clone().filter(|_| !unaided.pictures),

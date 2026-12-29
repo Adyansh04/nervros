@@ -59,9 +59,10 @@ impl WorldMemory {
         Self { robot, config }
     }
 
-    /// Whether it keeps pictures of its things.
-    pub(crate) fn keeps_pictures(&self) -> bool {
-        self.config.as_ref().is_some_and(|w| w.view.is_some())
+    /// The pictures it keeps of its things, when it does.
+    pub(crate) fn pictures(&self) -> Option<Arc<dyn crate::asks::Pictures>> {
+        self.has(|w| w.view.as_ref())
+            .then(|| Arc::new(self.clone()) as Arc<_>)
     }
 
     /// The same memory, its pictures out of reach.

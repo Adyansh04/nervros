@@ -325,7 +325,7 @@ tool is there when its service is named:
 | Key | canopy's service | For |
 |---|---|---|
 | `history` | `canopy_msgs/srv/ObjectHistory` | What happened to each object: `recall`, `when`, and a failed mission's report. |
-| `view` | `GetView` | The best picture it kept of an object: `recall`, `search_views`, `changes`, and a question's choices. |
+| `view` | `GetView` | The best picture it kept of an object: `recall`, `search_views`, `changes`, a question's choices, and `inspect_object` while no [editor](#editor) runs. |
 | `search_views` | `SearchViews` | A thing the map does not hold, looked for in the pictures it kept: `search_views`. |
 | `change_report`, `judge_change` | `ChangeReport`, `JudgeChange` | What is different since a time, and the operator's word on one change: `changes`. |
 | `tell_place` | `TellPlace` | Where the operator says a thing is: `tell_place`. |
