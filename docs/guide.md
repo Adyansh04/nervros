@@ -267,8 +267,9 @@ Some things only you know. NervROS asks before it plans around a guess:
 - It asks when several things on the map fit your words, with a picture and the place of each; when a
   plan needs an amount nobody gave; and when a request has failed as often as it may. The agent can
   ask too.
-- Press an answer, or type one. In the terminal a number picks the choice. "The one in the kitchen"
-  picks the only choice that says kitchen, and other words go to the agent.
+- Press an answer, or type one. In the terminal a number picks the choice, and of several things on
+  the map "the one in the kitchen" picks the only one there. Any other words go to the agent as you
+  typed them.
 - Say "a little", "until you see it", or "any mug", and it does not ask.
 - Without an answer nothing runs.
 

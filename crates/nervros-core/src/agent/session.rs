@@ -30,6 +30,7 @@ mod window;
 
 use actor::actor;
 use approval::Asked;
+pub(super) use approval::is_yes;
 pub use approval::{Unanswered, take_unanswered};
 pub use config::{EVENT_BACKLOG, PULSE_PERIOD, Pulse, SessionConfig};
 pub use event::{Command, Event, NotApproved, is_stop_word, only_pause_word, pause_word};

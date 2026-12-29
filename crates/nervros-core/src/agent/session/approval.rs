@@ -89,6 +89,11 @@ pub(super) fn typed(text: &str) -> Answer {
     }
 }
 
+/// Whether a message is a plain yes: "ok", "go ahead".
+pub(in crate::agent) fn is_yes(text: &str) -> bool {
+    matches!(typed(text), Answer::Approve)
+}
+
 /// How an approval ended, for its trace span.
 fn outcome_word(outcome: Result<(), NotApproved>) -> &'static str {
     match outcome {

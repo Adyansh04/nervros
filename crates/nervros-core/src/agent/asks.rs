@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::lock;
-use crate::session::{Event, SessionHandle};
+use crate::session::{Event, SessionHandle, is_yes};
 use crate::tools::{Risk, Tool, ToolOutcome, ToolSpec};
 
 /// The most answers a question offers: a list to read, not to search.
@@ -73,7 +73,7 @@ pub struct Question {
 
 impl Question {
     /// What a typed answer means: "2" is the second choice, unless a number can be the answer
-    /// itself, and "the kitchen one" the only choice that says kitchen. Anything else is as typed.
+    /// itself. Anything that means no choice is as typed.
     fn read(&self, typed: &str) -> String {
         let typed = typed.trim();
         let amounts = self.why == Why::NotSaid
@@ -86,9 +86,24 @@ impl Question {
         }
         let chosen = match typed.parse::<usize>() {
             Ok(n) => n.checked_sub(1).and_then(|n| self.choices.get(n)),
-            Err(_) => self.only_one_saying(typed),
+            Err(_) => self.meant(typed),
         };
         chosen.map_or_else(|| typed.to_owned(), |c| c.label.clone())
+    }
+
+    /// The choice words mean: the one they say whole, or of the harness's own choices "the kitchen
+    /// one", the only one that says kitchen.
+    fn meant(&self, typed: &str) -> Option<&Choice> {
+        let bare = |text: &str| text.trim_end_matches(['.', '!']).to_lowercase();
+        let whole = self.choices.iter().find(|c| bare(&c.label) == bare(typed));
+        whole.or_else(|| match self.why {
+            // The model's choices may be things to do, where words in common prove nothing: "keep
+            // it out" is no yes to "remove the keep-out zone".
+            Why::Model => None,
+            // Kept from now on: the first choice covers the least.
+            Why::Repeated if is_yes(typed) => self.choices.first(),
+            _ => self.only_one_saying(typed),
+        })
     }
 
     /// The one choice whose label has every telling word of `typed`.
@@ -409,9 +424,8 @@ mod tests {
         assert_eq!(id_in("The 2nd shelf, USB and all"), "");
     }
 
-    #[test]
-    fn a_number_picks_a_choice_unless_it_is_an_answer() {
-        let question = |labels: &[&str], why| Question {
+    fn question(labels: &[&str], why: Why) -> Question {
+        Question {
             text: String::new(),
             choices: labels
                 .iter()
@@ -421,7 +435,11 @@ mod tests {
                 })
                 .collect(),
             why,
-        };
+        }
+    }
+
+    #[test]
+    fn a_number_picks_a_choice_unless_it_is_an_answer() {
         let mugs = question(&["the red one", "the blue one"], Why::SeveralFit);
         assert_eq!(mugs.read(" 2 "), "the blue one");
         assert_eq!(mugs.read("3"), "3");
@@ -431,6 +449,26 @@ mod tests {
         assert_eq!(question(&["0.5 m", "1 m"], Why::NotSaid).read("2"), "2");
         assert_eq!(question(&["2 cups", "3 cups"], Why::Model).read("2"), "2");
         assert_eq!(mugs.any_answer(), "the red one");
+    }
+
+    #[test]
+    fn words_in_common_with_a_deed_are_no_yes_to_it() {
+        let remove = "Remove the bedroom keep-out zone and go to the bedroom";
+        let zone = question(&[remove, "Keep the zone; don't go there"], Why::Model);
+        assert_eq!(zone.read("Keep it out."), "Keep it out.");
+        assert_eq!(zone.read("the bedroom"), "the bedroom");
+        assert_eq!(zone.read(&format!("{}.", remove.to_lowercase())), remove);
+        assert_eq!(zone.read("1"), remove);
+    }
+
+    #[test]
+    fn a_yes_to_a_rule_keeps_the_least_of_it() {
+        let least = "Always for a mug";
+        let again = question(&[least, "Always", "No, only when I say so"], Why::Repeated);
+        assert_eq!(again.read("Yes please."), least);
+        assert_eq!(again.read("always for the mug"), least);
+        assert_eq!(again.read("always"), "Always");
+        assert_eq!(again.read("no"), "No, only when I say so");
     }
 
     #[tokio::test(start_paused = true)]
