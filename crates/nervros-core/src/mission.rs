@@ -694,6 +694,9 @@ impl Missions {
                         if let Some(guard) = me.guard.get() {
                             guard.begin_request();
                         }
+                        if !me.busy() {
+                            me.end_once();
+                        }
                         *lock(&me.request) = text;
                         me.said.fetch_add(1, Ordering::SeqCst);
                         me.plan_failures.store(0, Ordering::SeqCst);
@@ -743,6 +746,13 @@ impl Missions {
     fn emit(&self, event: Event) {
         if let Some(s) = self.session.get() {
             s.emit(event);
+        }
+    }
+
+    /// Ends the zones that were only for what the robot was asked for.
+    fn end_once(&self) {
+        if let Some(zones) = self.guard.get().and_then(|g| g.zones()) {
+            zones.end_once();
         }
     }
 

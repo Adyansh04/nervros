@@ -130,6 +130,9 @@ pub struct Zone {
     /// Only while the robot carries this: an id, words for it, or "anything".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub carrying: String,
+    /// Only for what the robot is asked for now, as "slowly, this once".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
 }
 
 /// Something the robot has in a hand.
@@ -216,13 +219,14 @@ impl Default for Zone {
             rooms: String::new(),
             hours: None,
             carrying: String::new(),
+            once: false,
         }
     }
 }
 
 impl Zone {
     /// When and over what it holds, for a sentence: " while carrying the kettle, from 22:00 to
-    /// 07:00"; empty for always.
+    /// 07:00", " this once"; empty for always.
     #[must_use]
     pub fn when(&self) -> String {
         let carrying = match self.carrying.as_str() {
@@ -231,7 +235,8 @@ impl Zone {
             what => Some(format!("while carrying {what}")),
         };
         let hours = self.hours.as_ref().map(Hours::said);
-        let said: Vec<String> = [carrying, hours].into_iter().flatten().collect();
+        let once = self.once.then(|| "this once".to_owned());
+        let said: Vec<String> = [carrying, hours, once].into_iter().flatten().collect();
         if said.is_empty() {
             String::new()
         } else {
@@ -560,7 +565,9 @@ impl Zones {
     #[must_use]
     pub fn new(profile: &Profile, file: Option<PathBuf>) -> Arc<Self> {
         let fixed = profile.geofence.zones.iter().map(Zone::from).collect();
-        let added = file.as_deref().map(remembered).unwrap_or_default();
+        let mut added = file.as_deref().map(remembered).unwrap_or_default();
+        // What they were for ended with the NervROS that added them.
+        added.retain(|z| !z.once);
         let zones = Self {
             fixed,
             added: Mutex::new(added),
@@ -905,6 +912,21 @@ impl Zones {
         Ok(())
     }
 
+    /// Lets go of the zones that were for what the robot was asked, now that it is done.
+    pub fn end_once(&self) {
+        let mut added = self.lock();
+        let before = added.len();
+        added.retain(|z| !z.once);
+        if added.len() == before {
+            return;
+        }
+        if let Err(e) = self.save(&added) {
+            tracing::warn!(error = %e, "the zones file keeps a zone that has ended; the next start drops it");
+        }
+        drop(added);
+        self.changed();
+    }
+
     /// Sets a slow zone of the operator's to `limit`; the speed it had.
     ///
     /// # Errors
@@ -1003,7 +1025,8 @@ impl GeofenceTool {
              keep_in a keep-in zone the robot stays inside (where none reaches is kept out). With \
              rooms it is every room of a kind (\"hallway\"), also ones found later; with carrying \
              it holds only while the robot carries that (\"never take the kettle into the \
-             bedroom\"), with hours only then (\"not at night\"). speed changes a slow zone's speed; remove one the operator added, only when they ask \
+             bedroom\"), with hours only then (\"not at night\"), and with once only until what they \
+             ask for now is done (\"slowly this once\"). speed changes a slow zone's speed; remove one the operator added, only when they ask \
              for it to go and never to make way for a mission; propose draws a \
              keep-in zone round the mapped space the robot stands in (its openings cut where the \
              floor runs on beyond them), and approve adds that one (`site` unless named). Removing a zone or \
@@ -1018,6 +1041,7 @@ impl GeofenceTool {
                     "rooms": {"type": "string", "description": "Instead of room: every room of this kind or name, such as hallway"},
                     "carrying": {"type": "string", "description": "Only while the robot carries this: an id, words such as kettle, or anything"},
                     "hours": {"type": "string", "description": "Only then, such as \"22:00 to 07:00\", \"night\" or \"sunday\""},
+                    "once": {"type": "boolean", "description": "Only for what they ask for now: it goes by itself when that is done"},
                     "object": {"type": "string"},
                     "place": {"type": "string"},
                     "polygon": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
@@ -1248,6 +1272,7 @@ impl GeofenceTool {
             rooms: text("rooms").unwrap_or_default().to_owned(),
             hours: text("hours").map(Hours::read).transpose()?,
             carrying: text("carrying").unwrap_or_default().to_owned(),
+            once: args["once"].as_bool() == Some(true),
         })
     }
 
@@ -1644,6 +1669,35 @@ mod tests {
         assert!(zones.at(0.5, 0.5).is_some());
         assert!(given(&zones, outside, &["mug"], Vec::new()).is_empty());
         assert_eq!(zones.all().len(), 1, "listed, whether it holds now or not");
+    }
+
+    #[test]
+    fn a_zone_for_this_once_ends_with_it_and_with_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("zones.json");
+        let zones = Zones::new(&bare_profile(), Some(file.clone()));
+        let slow = Rule::Slow(SpeedLimit::Percent(40.0));
+        zones.add(zone("stairs", &UNIT)).unwrap();
+        for name in ["once", "again"] {
+            let once = Zone {
+                rule: slow,
+                once: true,
+                ..zone(name, &UNIT)
+            };
+            assert_eq!(once.when(), " this once");
+            zones.add(once).unwrap();
+            assert!(zones.slow_at(0.5, 0.5).is_some());
+            let names = |zones: &Zones| -> Vec<String> {
+                zones.all().into_iter().map(|z| z.name).collect()
+            };
+            assert_eq!(
+                names(&Zones::new(&bare_profile(), Some(file.clone()))),
+                ["stairs"]
+            );
+            zones.end_once();
+            assert_eq!(names(&zones), ["stairs"], "what was to last stays");
+            assert!(zones.slow_at(0.5, 0.5).is_none());
+        }
     }
 
     #[test]

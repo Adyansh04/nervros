@@ -957,7 +957,8 @@ something:
 A zone for a kind of room follows the map: a hallway found later is in it. A plan is checked with
 what it will have in the robot's hands by then, so a walk into the bedroom is refused after the kettle
 is picked up and fine before. A zone that begins while the robot stands in it waits until the
-robot has left. The World tab says when each one holds.
+robot has left. "To the living room, slowly this once" makes a zone that goes by itself when that
+walk is done. The World tab says when each one holds.
 
 The 3D view draws keep-out zones in red and slow zones in amber with their speed (the Layers tab
 can hide them), and the World tab lists them. **Keep out** and **Slow zone** start the request in

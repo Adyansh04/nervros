@@ -312,6 +312,9 @@ impl Missions {
         // nothing does not stand against the model's own plan.
         if reported == Reported::ToModel {
             *lock(&self.last) = Some((compiled.sha256.clone(), ended.how()));
+            if ended.outcome == Outcome::Success {
+                self.end_once();
+            }
         }
         self.emit(Event::MissionFinished {
             id: id.clone(),
