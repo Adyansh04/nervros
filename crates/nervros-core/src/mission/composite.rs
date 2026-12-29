@@ -47,6 +47,9 @@ const EXECUTOR_VERSION: &str = "executor_catalog_version";
 const MAX_PAUSE: Duration = Duration::from_mins(10);
 /// Lent for the step's runs and this much more, for a pause the deadline moves on by.
 const LEND_MARGIN_S: f64 = 60.0;
+/// How often a lent base is asked for again while its step runs: an executor may lend it for less
+/// time than was asked for.
+const LEND_AGAIN: Duration = Duration::from_secs(30);
 /// The longest a checkpoint after a native step waits for its answer, as the executor's
 /// `checkpoint_wait_s`: without one nobody could tell, and the mission goes on.
 const CHECKPOINT_WAIT: Duration = Duration::from_secs(10);
@@ -860,7 +863,21 @@ fn diagnostics(message: &str) -> String {
 struct LentBase {
     robot: Arc<dyn RobotPort>,
     service: String,
+    /// The requests that keep it and give it back.
+    again: Value,
     back: Value,
+}
+
+/// Asks an executor to lend or take back what `request` names: why it did not, none when it did.
+async fn lend(
+    robot: &dyn RobotPort,
+    service: &str,
+    request: Value,
+) -> Result<Option<String>, RosError> {
+    let answer = robot.call(service, LEND_TYPE, request, CALL_WAIT).await?;
+    let granted = answer["granted"].as_bool() == Some(true);
+    let why = answer["reason"].as_str().unwrap_or("no reason given");
+    Ok((!granted).then(|| why.to_owned()))
 }
 
 impl Drop for LentBase {
@@ -1157,7 +1174,7 @@ impl Run {
         }
         let limit = Duration::from_secs_f64(skill["max_duration_s"].as_f64().unwrap_or(60.0));
         let timeout = step.timeout.map_or(limit, |t| t.min(limit));
-        let _base = match self.lend_base(&skill, timeout * step.attempts.max(1)).await {
+        let base = match self.lend_base(&skill, timeout * step.attempts.max(1)).await {
             Ok(lent) => lent,
             Err(why) => return Some(self.result(OUTCOME_FAILURE, &step.name, why, outputs)),
         };
@@ -1168,7 +1185,9 @@ impl Run {
                 break;
             }
             self.event(&step.name, 0, RUNNING).await;
-            let ran = self.attempt(step, native, &args, timeout).await;
+            let ran = self
+                .attempt(step, (native, &args), timeout, base.as_ref())
+                .await;
             timed_out = ran.is_err();
             match ran {
                 Ok(Ok(handed)) => {
@@ -1256,32 +1275,41 @@ impl Run {
             json!({"client": crate::mission::client_id(), "resources": ["base"], "lend": lend,
                    "max_s": runs.as_secs_f64() + LEND_MARGIN_S})
         };
-        let lent = self
-            .inner
-            .call(&service, LEND_TYPE, ask(true), CALL_WAIT)
+        let refused = lend(self.inner.as_ref(), &service, ask(true))
             .await
             .map_err(|e| format!("the executor did not lend the base: {e}"))?;
-        if lent["granted"].as_bool() != Some(true) {
-            return Err(format!(
-                "the executor kept the base: {}",
-                lent["reason"].as_str().unwrap_or("no reason given")
-            ));
+        if let Some(why) = refused {
+            return Err(format!("the executor kept the base: {why}"));
         }
         Ok(Some(LentBase {
             robot: Arc::clone(&self.inner),
             service,
+            again: ask(true),
             back: ask(false),
         }))
     }
 
+    /// Asks for a lent base once more; an executor that will not lend it any longer ends the
+    /// mission, since something else may move the robot then.
+    async fn keep(&self, base: &LentBase) {
+        match lend(base.robot.as_ref(), &base.service, base.again.clone()).await {
+            Ok(None) => {}
+            Ok(Some(why)) => {
+                self.stop_for(format!("the executor took the base back: {why}"));
+            }
+            // Its silence is judged by its state and NervROS's heartbeat, not by one lost answer.
+            Err(e) => tracing::warn!(error = %e, "the base was not asked for again"),
+        }
+    }
+
     /// One run of a native step within `timeout`, which a pause does not count against: the
-    /// deadline moves on by it. `Err` when it ran out.
+    /// deadline moves on by it. `Err` when it ran out. A lent `base` is kept lent meanwhile.
     async fn attempt(
         &self,
         step: &TreeStep,
-        native: &Arc<dyn NativeSkill>,
-        args: &BTreeMap<String, String>,
+        (native, args): (&Arc<dyn NativeSkill>, &BTreeMap<String, String>),
         timeout: Duration,
+        base: Option<&LentBase>,
     ) -> Result<Result<BTreeMap<String, String>, Failed>, ()> {
         let run = native.run(args, &self.ctl);
         tokio::pin!(run);
@@ -1291,6 +1319,8 @@ impl Run {
         let mut paused_at: Option<tokio::time::Instant> = None;
         let mut tick = tokio::time::interval(TICK);
         tick.tick().await;
+        let mut again = tokio::time::interval(LEND_AGAIN);
+        again.tick().await;
         loop {
             let too_long = paused_at.map_or_else(tokio::time::Instant::now, |at| at + MAX_PAUSE);
             tokio::select! {
@@ -1300,10 +1330,7 @@ impl Run {
                 // every resource and refuse every other plan.
                 () = tokio::time::sleep_until(too_long), if paused_at.is_some() => {
                     let why = format!("paused longer than {} s", MAX_PAUSE.as_secs());
-                    if let Some(r) = crate::lock(&self.running).as_mut() {
-                        r.stopped_for.clone_from(&why);
-                        r.stop.send_replace(true);
-                    }
+                    self.stop_for(why.clone());
                     return Ok(Err(why.into()));
                 }
                 true = crate::integrations::turns(&mut paused, paused_at.is_none()) => {
@@ -1318,6 +1345,11 @@ impl Run {
                 _ = tick.tick() => {
                     self.still(&step.name).await;
                     self.stop_unless_free().await;
+                }
+                _ = again.tick() => {
+                    if let Some(base) = base {
+                        self.keep(base).await;
+                    }
                 }
             }
         }
@@ -1340,9 +1372,13 @@ impl Run {
         if state["mission_id"] == self.goal["mission_id"] {
             state["mission_id"] = json!("");
         }
-        let Some(why) = executor_busy(&state) else {
-            return;
-        };
+        if let Some(why) = executor_busy(&state) {
+            self.stop_for(why);
+        }
+    }
+
+    /// Stops the mission here, for `why`, unless it is stopped already.
+    fn stop_for(&self, why: String) {
         if let Some(r) = crate::lock(&self.running).as_mut()
             && !*r.stop.borrow()
         {

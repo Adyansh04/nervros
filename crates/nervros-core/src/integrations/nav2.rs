@@ -56,6 +56,28 @@ pub struct Nav2Config {
     /// Whether the robot runs Nav2's route server with a graph, for walks along its lanes.
     #[serde(default)]
     pub route_server: bool,
+    /// How the robot follows something that moves.
+    #[serde(default)]
+    pub follow: FollowConfig,
+}
+
+/// `[nav2.follow]`: how the robot follows something that moves.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FollowConfig {
+    /// How far it stays from the target unless told otherwise, m: near enough for its cameras.
+    pub distance_m: f64,
+    /// How long it looks for a target it has lost before it gives up, s.
+    pub lost_s: f64,
+}
+
+impl Default for FollowConfig {
+    fn default() -> Self {
+        Self {
+            distance_m: 1.5,
+            lost_s: 60.0,
+        }
+    }
 }
 
 fn default_drive_speed() -> f64 {
@@ -89,6 +111,7 @@ impl Default for Nav2Config {
             drive_speed_mps: default_drive_speed(),
             docking: false,
             route_server: false,
+            follow: FollowConfig::default(),
         }
     }
 }

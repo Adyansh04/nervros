@@ -217,9 +217,11 @@ async fn world_checks(
         ),
         ("judge_change", &world.judge_change, WorldConfig::JUDGE_TYPE),
     ];
+    let track = world.track.as_ref();
     let named = services
         .into_iter()
         .filter_map(|(what, name, ty)| Some((what, name.as_ref()?, ty)))
+        .chain(track.map(|t| ("track", &t.service, WorldConfig::TRACK_TYPE)))
         .collect();
     out.extend(answering("world", named, robot).await);
     out

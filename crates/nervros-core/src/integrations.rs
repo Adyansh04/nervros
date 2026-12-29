@@ -387,6 +387,41 @@ impl Drop for Unfinished {
     }
 }
 
+/// A goal its server took: kept among the open goals and cancelled when dropped, until it is known
+/// to have ended.
+struct Underway {
+    open: Unfinished,
+    feedback: tokio::sync::mpsc::Receiver<Value>,
+    result: tokio::sync::oneshot::Receiver<Result<nervros_ros::GoalResult, RosError>>,
+}
+
+impl Underway {
+    async fn send(
+        robot: &dyn RobotPort,
+        goals: &Arc<Goals>,
+        (action, action_type): (&str, &str),
+        goal: Value,
+    ) -> Result<Self, String> {
+        let sent = robot
+            .send_goal(action, action_type, goal, SEND_WAIT)
+            .await
+            .map_err(|e| format!("{action} did not take the goal: {e}"))?;
+        let open = Unfinished(Some((
+            sent.canceller(),
+            goals.track(action, &sent),
+            action.to_owned(),
+        )));
+        let nervros_ros::Goal {
+            feedback, result, ..
+        } = sent;
+        Ok(Self {
+            open,
+            feedback,
+            result,
+        })
+    }
+}
+
 /// Makes the goal that does the rest of a paused one, from it and its last feedback.
 pub(crate) type Again<'a> = &'a (dyn Fn(&Value, &Value) -> Value + Sync);
 
@@ -420,20 +455,11 @@ pub(crate) async fn run_goal(
         if ctl.stopped() {
             return Err("stopped".to_owned());
         }
-        let sent = robot
-            .send_goal(action, action_type, goal.clone(), SEND_WAIT)
-            .await
-            .map_err(|e| format!("{action} did not take the goal: {e}"))?;
-        let mut unfinished = Unfinished(Some((
-            sent.canceller(),
-            goals.track(action, &sent),
-            action.to_owned(),
-        )));
-        let nervros_ros::Goal {
+        let Underway {
+            open: mut unfinished,
             mut feedback,
             result,
-            ..
-        } = sent;
+        } = Underway::send(robot, goals, (action, action_type), goal.clone()).await?;
         tokio::pin!(result);
         let mut last = Value::Null;
         let ended = loop {

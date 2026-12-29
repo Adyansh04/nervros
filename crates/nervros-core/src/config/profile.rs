@@ -713,6 +713,19 @@ pub struct WorldConfig {
     pub change_report: Option<String>,
     /// canopy's `JudgeChange` service: whether a change it reported is so, for `changes`.
     pub judge_change: Option<String>,
+    /// What keeps a moving thing in sight, for a robot that follows it.
+    pub track: Option<TrackConfig>,
+}
+
+/// `[world] track`: who looks for a moving thing, and where its place comes out.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackConfig {
+    /// canopy's `Track` service, asked again and again while the thing is followed.
+    pub service: String,
+    /// Where the thing is each time it is seen, as a `geometry_msgs/msg/PoseStamped` in the map
+    /// frame.
+    pub topic: String,
 }
 
 impl WorldConfig {
@@ -732,6 +745,8 @@ impl WorldConfig {
     pub const CHANGES_TYPE: &str = "canopy_msgs/srv/ChangeReport";
     /// The type of the `judge_change` service.
     pub const JUDGE_TYPE: &str = "canopy_msgs/srv/JudgeChange";
+    /// The type of the `track` service.
+    pub const TRACK_TYPE: &str = "canopy_msgs/srv/Track";
 }
 
 /// What the viewer draws beyond the world model.

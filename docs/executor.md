@@ -243,7 +243,10 @@ whether the balance controller is active, with some hysteresis, and says why in 
   - `narrowed: true` marks an argument that had no list and that the robot narrowed to what it can
     do where it is, such as the only names a simulated detector knows. What an earlier step found
     on the robot may stand in for one, though not a world model's id.
-  - `max_duration_s` must be positive, and `template` names the macro.
+  - `max_duration_s` must be positive, and `template` names the macro. `lasts` names the argument
+    that says how long the skill takes, in seconds, as a wait's `seconds`: its step then has that
+    long and 30 s more, which is what the approval card says, rather than the whole
+    `max_duration_s`.
 - **`approach`** says how a skill brings the base up to what it handles, as a pick that walks up to a
   table does: `{"m": 1.0, "edge_m": 0.2, "to_m": 0.36, "ahead_deg": 35}`. It moves the base at most
   `m`, no nearer than `edge_m` to the edge of what the thing stands on, leaves the thing at most `to_m`

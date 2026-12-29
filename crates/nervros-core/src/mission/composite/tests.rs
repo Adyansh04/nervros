@@ -18,7 +18,8 @@ impl NativeSkill for Counting {
             "name": self.name, "description": "a test motion",
             "args": [{"name": "how", "type": "string"}],
             "outputs": [{"name": "said", "type": "string"}],
-            "resources": ["base"], "max_duration_s": 30.0, "template": self.name,
+            "resources": ["base"], "max_duration_s": f64::max(30.0, self.secs + 1.0),
+            "template": self.name,
         })
     }
 
@@ -275,11 +276,19 @@ async fn run(c: &Composite, tree: &str) -> (Value, Vec<Value>) {
         .unwrap();
     let Goal {
         mut feedback,
-        result,
+        mut result,
         ..
     } = goal;
-    let result = result.await.unwrap().unwrap().result;
     let mut events = Vec::new();
+    // Read as it comes: a long mission's feedback fills its channel.
+    let result = loop {
+        tokio::select! {
+            r = &mut result => break r.unwrap().unwrap().result,
+            Some(fb) = feedback.recv() => {
+                events.extend(fb["events"].as_array().cloned().unwrap_or_default());
+            }
+        }
+    };
     while let Ok(fb) = feedback.try_recv() {
         events.extend(fb["events"].as_array().cloned().unwrap_or_default());
     }
@@ -551,6 +560,62 @@ async fn a_native_walk_borrows_the_base_from_the_executor_and_gives_it_back() {
         1,
         "no walk without the base"
     );
+}
+
+/// The composite over an executor that lends the base for `lends` requests and then no more, with
+/// a walk of 65 s; and the requests it had.
+fn lending(lends: usize) -> (Composite, Arc<std::sync::Mutex<Vec<bool>>>) {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let heard = Arc::clone(&asked);
+    let catalog = json!({"catalog_version": "v1", "skills": []});
+    let robot = FakeRobot::new()
+        .with_topic("/x/robot_state", free_state())
+        .with_service("/x/get_catalog", move |_| {
+            Ok(json!({"catalog_json": catalog.to_string()}))
+        })
+        .with_service("/x/lend", move |r| {
+            let mut heard = heard.lock().unwrap();
+            heard.push(r["lend"] == true);
+            Ok(json!({"granted": heard.len() <= lends, "reason": "the robot has fallen"}))
+        });
+    let mut real = real_config();
+    real.lend = Some("/x/lend".to_owned());
+    let walk = native("Walk", 0, 65.0);
+    (
+        Composite::new(Arc::new(robot), Some(real), vec![walk]),
+        asked,
+    )
+}
+
+const LONG_WALK: &str = r#"<root BTCPP_format="4" main_tree_to_execute="Mission">
+  <BehaviorTree ID="Mission">
+    <Sequence name="mission">
+      <SubTree ID="Walk" name="s1_Walk" how="slowly" said="{s1_said}"/>
+    </Sequence>
+  </BehaviorTree>
+</root>"#;
+
+#[tokio::test(start_paused = true)]
+async fn a_long_native_walk_keeps_the_base_lent() {
+    let (c, asked) = lending(usize::MAX);
+    let (result, _) = run(&c, LONG_WALK).await;
+    assert_eq!(result["outcome"], 0, "{result}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(*asked.lock().unwrap(), [true, true, true, false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_base_the_executor_takes_back_ends_the_walk() {
+    let (c, asked) = lending(1);
+    let (result, _) = run(&c, LONG_WALK).await;
+    assert_eq!(result["outcome"], OUTCOME_CANCELED, "{result}");
+    let why = result["failure_reason"].as_str().unwrap();
+    assert!(
+        why.contains("took the base back: the robot has fallen"),
+        "{why}"
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(*asked.lock().unwrap(), [true, true, false]);
 }
 
 #[tokio::test]

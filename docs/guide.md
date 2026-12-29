@@ -136,6 +136,23 @@ report> Mission 01a165ec (Walk to the bedroom, room R3) ended: success after 22 
         Goal checks: at(R3) holds (the robot is in R3).
 ```
 
+### Following someone
+
+```
+Follow me.
+Follow the cart two metres behind it until it stops.
+```
+
+The robot walks after the person or the thing its cameras see, at the distance you say (1.5 m unless
+the profile says otherwise), and stands when it stands. It goes the way the target went, so it takes
+corners as you do, keeps to the slow zones and waits outside a keep-out zone you walk into.
+It ends when you say stop, when the time is over (ten minutes unless you give one), or, with "until it
+stops", once the target has walked and then stood still for ten seconds. If it loses you, it goes to where it last saw
+you and looks round; after a minute without you it gives up and says where that was.
+
+"Follow me" follows a person: with several in view it takes the nearest and keeps to that one by its
+place and its colours. Stay in view of the cameras while it starts.
+
 ### A short one, and the plan check
 
 https://github.com/user-attachments/assets/c4b51018-663f-4dbb-8f6a-ebbc0410c6e0
@@ -995,8 +1012,9 @@ runs their standard motions itself where the robot's executor has no skill for t
 
 Plans may hold motions NervROS runs itself beside the executor's skills: a route through places
 without stopping at each (`WalkRoute`), a walk along the robot's fixed lanes (`WalkGraph`, with
-`route_server` in the profile), a wait, a short straight hand move (`HandLine`), and, on a robot
-whose executor lacks them, walks, turns, arm poses and grips. `HandTo` keeps what a hand holds as
+`route_server` in the profile), a walk [behind something that moves](#following-someone) (`Follow`), a
+wait, a short straight hand move (`HandLine`), and, on a robot whose executor lacks them, walks,
+turns, arm poses and grips. `HandTo` keeps what a hand holds as
 level as it is now, all the way. `nav_status` says what failed in Nav2's behaviour tree lately. `WalkGraph` takes the way the graph
 gives and walks through points along it with Nav2's planner between them, so it goes round what the
 graph does not know of. The plan card marks such a

@@ -80,7 +80,8 @@ behave and runs their motions, on any robot whose profile names them
 
 - **Nav2:** keep-out and slow zones through its costmap filters; the collision monitor, each
   polygon and its shape; costmaps, localization, the navigation servers and maps; path checks.
-  Routes, poses, turns, straight moves, waits and docking run as mission steps.
+  Routes, poses, turns, straight moves, waits, docking and following a person or a thing run as
+  mission steps.
 - **MoveIt:** where each arm is, reach and collision checks, and the path an arm would take, drawn
   in the 3D view; the planning scene, objects held, the octomap; arm speed, planner and named
   poses. Moves to a pose or a point, straight hand moves and grips run as mission steps.

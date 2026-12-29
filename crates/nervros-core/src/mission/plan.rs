@@ -19,6 +19,8 @@ use crate::zones::Held;
 
 /// Plans longer than this are split by the model into several missions.
 pub const MAX_STEPS: usize = 12;
+/// What a step that says how long it takes has beside that, to start and to end, s.
+const LASTS_SPARE_S: f64 = 30.0;
 /// What a `Checkpoint` in the tree is named by, before the id of the step it judges: `check_s2`.
 pub(super) const CHECKPOINT_NAME: &str = "check_";
 const MAX_RETRIES: u8 = 2;
@@ -1063,7 +1065,7 @@ fn compile_step<'c>(
             problems.push(Problem::new(id, "timeout_s", "timeout_s must be positive"));
             skill.max_duration_s
         }
-        None => skill.max_duration_s,
+        None => lasting(skill, &ports).unwrap_or(skill.max_duration_s),
     };
     // What later steps take goes under this step's own key, which their arguments name. A job
     // reads what its mission found from the mission's end, so a job's steps hand on everything.
@@ -1086,6 +1088,16 @@ fn compile_step<'c>(
     }
     node.push_str("/>");
     Ok((node, timeout_s, spot, skill, filled))
+}
+
+/// How long a step may take by the argument its skill names for that; none when it names none, or an
+/// earlier step hands it on.
+fn lasting(skill: &Skill, ports: &[(String, String)]) -> Option<f64> {
+    let named = skill.lasts.as_ref()?;
+    let (_, value) = ports.iter().find(|(name, _)| name == named)?;
+    let seconds: f64 = value.trim().parse().ok()?;
+    (seconds.is_finite() && seconds >= 0.0)
+        .then(|| (seconds + LASTS_SPARE_S).min(skill.max_duration_s))
 }
 
 /// What the tree carries beyond the model's words: a value derived, or the one allowed. A walk's
@@ -2129,6 +2141,27 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    #[test]
+    fn a_step_that_says_how_long_it_takes_has_that_long_and_a_little_more() {
+        let mut c: Value = serde_json::from_str(CATALOG).unwrap();
+        c["skills"].as_array_mut().unwrap().push(json!({
+            "name": "Wait", "template": "Wait", "resources": ["base"], "lasts": "seconds",
+            "max_duration_s": 600, "args": [{"name": "seconds", "type": "string"}]}));
+        let catalog = Catalog::parse(&c.to_string()).unwrap();
+        let limit = |step: Value| {
+            let c = compile(&plan(&json!([step])), &catalog, &world(), Author::Model).unwrap();
+            assert!((c.worst_case_s - c.steps[0].timeout_s).abs() < 1e-9);
+            c.steps[0].timeout_s
+        };
+        let wait = |seconds: &str| json!({"skill": "Wait", "args": {"seconds": seconds}});
+        assert!((limit(wait("10")) - 40.0).abs() < 1e-9);
+        assert!((limit(wait("590")) - 600.0).abs() < 1e-9);
+        assert!((limit(wait("a while")) - 600.0).abs() < 1e-9);
+        let mut short = wait("10");
+        short["timeout_s"] = json!(12);
+        assert!((limit(short) - 12.0).abs() < 1e-9);
     }
 
     #[test]

@@ -37,6 +37,7 @@ fn world() -> WorldConfig {
         tell_place: service("tell"),
         change_report: service("changes"),
         judge_change: service("judge"),
+        track: None,
     }
 }
 

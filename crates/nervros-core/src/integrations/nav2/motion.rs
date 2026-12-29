@@ -1,6 +1,8 @@
-//! Nav2's motions as mission steps NervROS runs itself: walks, routes, turns, straight walks, waits
-//! and docking, for a robot whose executor has no skill of the name or that has no executor. They
-//! take the names an executor's skills would, so plans read the same either way.
+//! Nav2's motions as mission steps NervROS runs itself: walks, routes, turns, straight walks, waits,
+//! docking and following, for a robot whose executor has no skill of the name or that has no
+//! executor. They take the names an executor's skills would, so plans read the same either way.
+
+mod follow;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -18,7 +20,7 @@ use crate::integrations::{
 };
 use crate::mission::catalog::GO_TO_PLACE;
 use crate::places::Places;
-use crate::profile::Profile;
+use crate::profile::{Profile, WorldConfig};
 use crate::zones::Zones;
 
 /// The action that goes through poses without stopping, and its type.
@@ -31,6 +33,13 @@ const READ_WAIT: Duration = Duration::from_secs(3);
 const WALK_S: f64 = 240.0;
 const TURN_S: f64 = 60.0;
 const STRAIGHT_S: f64 = 60.0;
+/// The longest one step follows something, and how long it does unless told, s.
+const FOLLOW_S: f64 = 1800.0;
+const FOLLOW_USUAL_S: f64 = 600.0;
+/// Past its own time, a step that follows has this long to let go of the base, s.
+const FOLLOW_SPARE_S: f64 = 30.0;
+/// The last word of a step that follows, for one that ends with its target's walk.
+const IT_STOPS: &str = "it_stops";
 /// The longest straight walk one step takes, as executors' walks keep it.
 const STRAIGHT_MAX_M: f64 = 2.0;
 /// Points along a straight walk tested for a slow zone, after its start.
@@ -56,6 +65,7 @@ enum Kind {
     Wait,
     Dock,
     Undock,
+    Follow,
 }
 
 /// What the motions share.
@@ -100,6 +110,7 @@ impl Motions {
             Kind::TurnInPlace,
             Kind::WalkStraight,
             Kind::Wait,
+            Kind::Follow,
         ];
         if world {
             kinds.push(Kind::GoToTarget);
@@ -606,12 +617,42 @@ impl NativeSkill for Native {
                 base,
                 60.0,
             ),
+            Kind::Follow => {
+                let usual = self.shared.config.follow.distance_m;
+                (
+                    "Follow",
+                    "Walk behind something that moves, a person or a thing, and stay a set distance \
+                     from it. It stands when the target stands and looks for one it has lost. For \
+                     \"follow me\" the target is person. To go to something that stands still, go \
+                     to it.",
+                    json!([
+                        {"name": "target", "type": "string",
+                         "description": "What to follow: what it is in plain words, such as person or cart; its id in the world model; or a TF frame that tracks it."},
+                        {"name": "distance_m", "type": "string", "format": "number", "min": 0.6, "max": 5.0,
+                         "default": usual.to_string(),
+                         "description": format!("How far to stay from it, in metres; {usual} unless the operator says.")},
+                        {"name": "seconds", "type": "string", "format": "number", "min": 5, "max": FOLLOW_S,
+                         "default": FOLLOW_USUAL_S.to_string(),
+                         "description": format!("For how long at most, in seconds; {FOLLOW_USUAL_S} unless the operator says.")},
+                        {"name": "until", "type": "string", "enum": ["told", IT_STOPS],
+                         "description": "told: until the operator stops the robot or the time is over; it_stops: also once the target has walked and then stood still for a while"},
+                    ]),
+                    json!([]),
+                    json!([]),
+                    base,
+                    FOLLOW_S + FOLLOW_SPARE_S,
+                )
+            }
         };
-        json!({
+        let mut skill = json!({
             "name": name, "description": description, "args": args, "outputs": outputs,
             "requires": [], "effects": effects, "resources": resources, "risk": "motion",
             "idempotent": false, "max_duration_s": max, "template": name, "native": "Nav2",
-        })
+        });
+        if matches!(self.kind, Kind::Wait | Kind::Follow) {
+            skill["lasts"] = json!("seconds");
+        }
+        skill
     }
 
     fn needs(&self) -> Vec<String> {
@@ -625,7 +666,27 @@ impl NativeSkill for Native {
             Kind::Wait => Vec::new(),
             Kind::Dock => vec![name("dock_robot")],
             Kind::Undock => vec![name("undock_robot")],
+            Kind::Follow => vec![name("navigate_to_pose"), name("spin")],
         }
+    }
+
+    async fn check(&self, args: &BTreeMap<String, String>) -> Option<String> {
+        if self.kind != Kind::Follow {
+            return None;
+        }
+        let m = &self.shared;
+        let target = args.get("target").map_or("", |v| v.trim());
+        if m.has_frame(target) {
+            return None;
+        }
+        let service = match m.tracker(target) {
+            Ok(tracker) => &tracker.service,
+            Err(why) => return Some(why),
+        };
+        let types = WorldConfig::TRACK_TYPE;
+        let there = m.robot.service_available(service, types, READ_WAIT).await;
+        (!there)
+            .then(|| format!("{service} is not running, so nothing can keep `{target}` in sight"))
     }
 
     async fn preview(&self, args: &BTreeMap<String, String>) -> Option<Value> {
@@ -661,6 +722,10 @@ impl NativeSkill for Native {
             }
             Kind::Wait => (None, Vec::new(), format!("waits {} s", arg("seconds"))),
             Kind::Dock => (None, Vec::new(), format!("docks at {}", arg("dock"))),
+            Kind::Follow => {
+                let note = format!("follows {} at {} m", arg("target"), arg("distance_m"));
+                (None, Vec::new(), note)
+            }
             _ => return None,
         };
         let map = &m.profile.ros.map_frame;
@@ -769,6 +834,15 @@ impl NativeSkill for Native {
                 m.send(types, goal, ctl, Some(&same_again))
                     .await
                     .map(|_| none)
+            }
+            Kind::Follow => {
+                let wanted = follow::Wanted {
+                    target: arg("target"),
+                    distance_m: number(args, "distance_m")?,
+                    seconds: number(args, "seconds")?.clamp(0.0, FOLLOW_S),
+                    until_it_stops: arg("until") == IT_STOPS,
+                };
+                m.follow(wanted, ctl).await.map(|()| none)
             }
         }
     }

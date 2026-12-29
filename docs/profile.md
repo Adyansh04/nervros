@@ -334,6 +334,11 @@ A failed mission's report says where its object was last seen. An id the world m
 as an executor's `mug_4`, names its object only when one object of that kind is known. With
 several mugs, the robot's own missions with `mug_4` say where it went instead.
 
+`track = { service = "/canopy/track", topic = "/canopy/tracked" }` names what keeps one moving thing
+in sight, for a step that follows it ([`[nav2]`](#nav2)): canopy's `canopy_msgs/srv/Track` service, which
+is told what to look for, and the `geometry_msgs/msg/PoseStamped` it sends for each sighting, in the
+map frame. Without it only a TF frame can be followed.
+
 `approach` names canopy's `canopy_msgs/srv/GetApproachPose` service: where the robot can stand for
 a room or an object, and which way it faces an object there. NervROS's own walks and routes and
 `nav_check` go to that spot. Without the service they take a room's centre, which may be under a
@@ -626,11 +631,13 @@ info = "/speed_filter_info"             # optional: NervROS publishes the filter
 | `drive_speed_mps` | `0.25` | How fast a straight move NervROS runs itself goes. |
 | `docking` | `false` | Whether the robot runs Nav2's docking server: then missions may dock and undock. |
 | `route_server` | `false` | Whether the robot runs Nav2's route server with a graph: then missions may follow its lanes with `WalkGraph`, given a world model. |
+| `follow.distance_m` | `1.5` | How far the robot stays from what it follows unless the operator says. Choose it so that its cameras still see the target from there. |
+| `follow.lost_s` | `60` | How long it looks for a target it has lost before the step fails. |
 
 Missions also get Nav2's motions as steps NervROS runs itself, where the robot's executor has no
 skill of the name: `GoToPose`, `GoToTarget` (with a world model), `WalkRoute`, `TurnInPlace`,
-`WalkStraight`, `Wait`, `WalkGraph` with `route_server`, and `Dock` and `Undock` with `docking`; see
-[integrations](integrations.md#native-steps).
+`WalkStraight`, `Wait`, `Follow`, `WalkGraph` with `route_server`, and `Dock` and `Undock` with
+`docking`; see [integrations](integrations.md#native-steps).
 
 `nervros-cli doctor` says whether Nav2's navigation server is up and whether a costmap filter reads
 each mask.
