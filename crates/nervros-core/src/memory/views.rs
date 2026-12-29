@@ -253,7 +253,7 @@ impl Changes {
     async fn report(&self, args: &Value) -> Result<ToolOutcome, String> {
         let now_s = crate::now_s();
         let since = given(args, "since")
-            .map(|since| clock::period(since, now_s).map(|p| p.from_s))
+            .map(|since| clock::since(since, now_s))
             .transpose()?;
         let world = &self.records.world;
         let seen = world.now().await;

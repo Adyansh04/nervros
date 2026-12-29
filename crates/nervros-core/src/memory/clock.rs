@@ -104,6 +104,18 @@ pub fn period(text: &str, now_s: f64) -> Result<Period, String> {
         })
 }
 
+/// Reads when what `text` names began, seen from `now_s`: a time of day to the minute, as "since
+/// yesterday 18:00" means it, and else the start of its [`period`].
+///
+/// # Errors
+///
+/// As for [`period`].
+pub fn since(text: &str, now_s: f64) -> Result<f64, String> {
+    period(&format!("since {text}"), now_s)
+        .or_else(|_| period(text, now_s))
+        .map(|p| p.from_s)
+}
+
 /// Reads until when `text` says something holds, seen from `now_s`: a day lasts to its end
 /// ("today", "friday", "31 Dec"), a time comes next ("18:00", "tomorrow 9:00"), and a length runs
 /// from now ("2 h", "for three days").
@@ -584,7 +596,7 @@ fn part_of(date: Option<Date>, rest: &[&str], now: &Zoned) -> Option<Period> {
         ["evening"] => return Some(between(&at(on, 17), &at(on, 23))),
         // The night a day ends with: "last night" is yesterday's.
         ["night" | "tonight"] => return Some(between(&at(on, 20), &at(next, 6))),
-        ["last", "night"] => {
+        ["last", "night"] | ["overnight"] => {
             let before = on.checked_sub(1.day()).ok()?;
             return Some(between(&at(before, 20), &at(on, 6)));
         }
@@ -646,6 +658,11 @@ fn times(words: &[&str]) -> Option<(Option<Time>, Option<Time>)> {
 
 /// `word` as a time of day, with `next` when that is its "am" or "pm"; and whether it was.
 fn clock_time(word: &str, next: &str) -> Option<(Time, bool)> {
+    match word {
+        "noon" | "midday" => return Some((Time::constant(12, 0, 0, 0), false)),
+        "midnight" => return Some((Time::midnight(), false)),
+        _ => {}
+    }
     let digits = word
         .find(|c: char| !c.is_ascii_digit() && !matches!(c, ':' | '.'))
         .unwrap_or(word.len());
@@ -705,6 +722,7 @@ mod tests {
             ("yesterday afternoon", "28 12:00 > 28 18:00"),
             ("this morning", "29 05:00 > 29 12:00"),
             ("last night", "28 20:00 > 29 06:00"),
+            ("overnight", "28 20:00 > 29 06:00"),
             ("Sunday", "27 00:00 > 28 00:00"),
             ("on Monday evening", "28 17:00 > 28 23:00"),
             ("last tuesday", "22 00:00 > 23 00:00"),
@@ -758,6 +776,30 @@ mod tests {
         ] {
             assert_eq!(reads(text), means, "{text}");
         }
+    }
+
+    #[test]
+    fn a_start_is_the_time_itself_or_where_its_period_begins() {
+        for (text, means) in [
+            ("yesterday 18:00", "28 18:00"),
+            ("since yesterday 18:00", "28 18:00"),
+            ("18:00", "28 18:00"),
+            ("9 am", "29 09:00"),
+            ("noon", "29 12:00"),
+            ("midnight", "29 00:00"),
+            ("this morning", "29 05:00"),
+            ("last night", "28 20:00"),
+            ("Sunday", "27 00:00"),
+            ("last 3 h", "29 12:20"),
+        ] {
+            let read = since(text, now()).unwrap();
+            assert_eq!(
+                local(read).strftime("%-d %H:%M").to_string(),
+                means,
+                "{text}"
+            );
+        }
+        assert!(since("the kitchen", now()).is_err());
     }
 
     #[test]
