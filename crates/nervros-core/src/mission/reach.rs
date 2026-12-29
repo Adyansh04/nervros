@@ -244,15 +244,15 @@ impl Reach {
         Some(best.unwrap_or(Reached::Not))
     }
 
-    /// Whether the robot at `stance` has thing `id` out of `hand`'s reach for `skill`.
-    pub(super) fn is_out(&self, hand: &str, id: &str, skill: &Skill, stance: Stance) -> bool {
+    /// Whether `hand` gets to thing `id` for `skill` from `stance`; none when nothing tells.
+    pub(super) fn gets(&self, hand: &str, id: &str, skill: &Skill, stance: Stance) -> Option<bool> {
         self.judge(hand, id, skill, stance)
-            .is_some_and(|(how, _)| how == Reached::Not)
+            .map(|(how, _)| how != Reached::Not)
     }
 }
 
-/// A hand that does not get to its thing: why, for the model and the operator, and the hand that
-/// does, if one does.
+/// A hand that does not get to its thing: why and what would help, for the model and the operator,
+/// and the hand that does, if one does.
 struct OutOfReach {
     why: String,
     other: Option<String>,
@@ -379,19 +379,24 @@ impl Missions {
         }
         let arm = self.config.checks.arm.as_deref();
         let hands = skill.args.iter().find(|a| Some(a.name.as_str()) == arm);
+        // What one hand holds, no other can put down.
+        let holds = |need: &String| predicate(need).is_some_and(|(name, _)| name == "holding");
         let other = hands
             .into_iter()
+            .filter(|_| !skill.requires.iter().any(holds))
             .flat_map(|a| &a.choices)
             .filter(|h| h.as_str() != hand)
-            .find(|h| {
-                reach
-                    .judge(h, id, skill, stance)
-                    .is_some_and(|(how, _)| how != Reached::Not)
-            })
+            .find(|h| reach.gets(h, id, skill, stance) == Some(true))
             .cloned();
-        let help = match &other {
-            Some(other) => format!("; the {} does", super::hands::in_words(other)),
-            None => ": stand somewhere else for it".to_owned(),
+        let places = self.places.all();
+        let place = places.iter().find(|p| {
+            let there = (p.pose.x, p.pose.y, Some(p.pose.yaw));
+            reach.gets(hand, id, skill, there) == Some(true)
+        });
+        let help = match (&other, place) {
+            (Some(other), _) => format!("; the {} does", super::hands::in_words(other)),
+            (None, Some(place)) => format!("; from {} it does: walk there first", place.name),
+            (None, None) => ": stand somewhere else for it".to_owned(),
         };
         let why = format!("{said}{help}");
         Some((HandReach { how, said }, Some(OutOfReach { why, other })))
@@ -513,7 +518,7 @@ mod tests {
         assert_eq!(how, Reached::Not);
         assert_eq!(why, "it has it to its left there, not ahead");
         assert!(
-            reach.is_out("right", "O3", &walks, (1.9, 0.0, Some(0.0))),
+            reach.gets("right", "O3", &walks, (1.9, 0.0, Some(0.0))) == Some(false),
             "0.6 m in"
         );
         // One that always leaves its thing right before the robot is stopped sooner.
@@ -521,7 +526,10 @@ mod tests {
             to_m: 0.35,
             ..WALKS
         }));
-        assert!(reach.is_out("right", "O2", &close, (1.6, 0.0, Some(0.0))));
+        assert_eq!(
+            reach.gets("right", "O2", &close, (1.6, 0.0, Some(0.0))),
+            Some(false)
+        );
     }
 
     #[test]

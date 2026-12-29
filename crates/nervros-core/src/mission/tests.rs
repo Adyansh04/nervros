@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::execution::step_of;
 use super::ledger::{Ledger, MissionRecord, StepRecord};
-use super::plan::Author as By;
+use super::plan::{Author as By, PlannedStep};
 use super::sanity::Critic;
 use super::{advice, history, *};
 use crate::guard::{Decision, Guard, Policy};
@@ -1684,8 +1684,8 @@ fn missions_answered(
     (missions, asked)
 }
 
-/// Arms of which the left gets 0.7 m out from the base, ahead of it, and the right half as far.
-struct TwoArms;
+/// Arms of which the left gets so far out from the base, ahead of it, m, and the right 0.35 m.
+struct TwoArms(f64);
 
 #[async_trait]
 impl Arms for TwoArms {
@@ -1694,8 +1694,9 @@ impl Arms for TwoArms {
     }
 
     async fn reach(&self) -> Option<ReachFn> {
-        Some(Arc::new(|hand, [x, y, _]| {
-            let most = if hand == "left" { 0.7 } else { 0.35 };
+        let left = self.0;
+        Some(Arc::new(move |hand, [x, y, _]| {
+            let most = if hand == "left" { left } else { 0.35 };
             Some(if x > 0.0 && x.hypot(y) < most {
                 Reached::Well
             } else {
@@ -1705,8 +1706,17 @@ impl Arms for TwoArms {
     }
 }
 
-/// Missions over a robot at (1.1, 2.0) facing east with [`TwoArms`], a cup `ahead` of it.
+/// Missions over a robot at (1.1, 2.0) facing east, a cup `ahead` of it, whose left hand gets twice
+/// as far as its right.
 fn missions_reaching(ahead: f64, run: ScriptedRun) -> (Arc<FakeRobot>, Arc<Missions>) {
+    missions_with_arms(TwoArms(0.7), ahead, run)
+}
+
+fn missions_with_arms(
+    arms: TwoArms,
+    ahead: f64,
+    run: ScriptedRun,
+) -> (Arc<FakeRobot>, Arc<Missions>) {
     let cup = json!({"objects": [{"id": "O18", "label": "blue cup", "state": 0,
         "pose": {"position": {"x": 1.1 + ahead, "y": 2.0, "z": 0.8},
                  "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}},
@@ -1719,7 +1729,7 @@ fn missions_reaching(ahead: f64, run: ScriptedRun) -> (Arc<FakeRobot>, Arc<Missi
     let port = Arc::clone(&robot) as Arc<dyn RobotPort>;
     let profile = profile_with("checkpoint = \"/x/checkpoint\"");
     let missions = Missions::new(&profile, Places::new(&profile, None), port).unwrap();
-    missions.set_arms(Arc::new(TwoArms));
+    missions.set_arms(Arc::new(arms));
     (robot, missions)
 }
 
@@ -1766,6 +1776,43 @@ async fn a_hand_that_does_not_get_there_is_a_concern_with_the_hand_that_does() {
         Status::Succeeded,
         "said once: {}",
         again.message
+    );
+}
+
+#[tokio::test]
+async fn at_a_place_the_hand_gets_to_it_from_no_walk_is_added() {
+    // The cup is 0.65 m from the place "dock", farther than beside it, and within the hand's 0.7 m.
+    let (_, missions) = missions_reaching(0.55, ScriptedRun::default());
+    let mut plan = pick_the_cup("left");
+    let walk = json!({"skill": "GoToPlace", "args": [{"name": "place", "value": "dock"}]});
+    plan["steps"].as_array_mut().unwrap().insert(0, walk);
+    let planned = missions.plan(plan, By::Model).await;
+    assert_eq!(planned.status, Status::Succeeded, "{}", planned.message);
+    let steps = compiled_steps(&missions, &planned);
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!(steps[1].reach.as_ref().unwrap().how, Reached::Well);
+
+    // The same from where it stands, a hand's breadth beside that place.
+    let (_, missions) = missions_reaching(0.65, ScriptedRun::default());
+    let planned = missions.plan(pick_the_cup("left"), By::Model).await;
+    let steps = compiled_steps(&missions, &planned);
+    assert_eq!(steps.len(), 1, "{steps:?}");
+}
+
+#[tokio::test]
+async fn out_of_reach_names_a_place_the_hand_gets_to_it_from() {
+    // Half a metre beside the cup is too far for either hand; the place "dock" is 0.3 m from it.
+    let (_, missions) = missions_with_arms(TwoArms(0.35), 0.2, ScriptedRun::default());
+    let mut plan = pick_the_cup("left");
+    let walk = json!({"skill": "GoToPlace", "args": [{"name": "place", "value": "O18"}]});
+    plan["steps"].as_array_mut().unwrap().insert(0, walk);
+    let planned = missions.plan(plan, By::Model).await;
+    assert_eq!(planned.status, Status::Failed, "{}", planned.message);
+    let concern = planned.data["concerns"][0].as_str().unwrap();
+    assert!(
+        concern.contains("does not get to blue cup O18 from where s1 ends")
+            && concern.ends_with("; from dock it does: walk there first"),
+        "{concern}"
     );
 }
 
@@ -1826,10 +1873,15 @@ fn one_step(skill: &str, args: &[(&str, &str)]) -> Value {
     json!({"intent": "x", "steps": [{"skill": skill, "args": args}]})
 }
 
+/// The steps the plan was compiled to.
+fn compiled_steps(missions: &Missions, planned: &ToolOutcome) -> Vec<PlannedStep> {
+    let compiled = missions.find(planned.data["hash"].as_str().unwrap());
+    compiled.unwrap().steps.clone()
+}
+
 /// The arguments the plan's step `at` was compiled with.
 fn compiled_args(missions: &Missions, planned: &ToolOutcome, at: usize) -> Vec<String> {
-    let compiled = missions.find(planned.data["hash"].as_str().unwrap());
-    let step = &compiled.unwrap().steps[at];
+    let step = &compiled_steps(missions, planned)[at];
     step.args.iter().map(|a| a.value.clone()).collect()
 }
 

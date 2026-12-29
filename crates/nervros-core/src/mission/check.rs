@@ -14,7 +14,7 @@ use crate::profile::PlaceConfig;
 use crate::text;
 
 /// How far from a place's pose still counts as there.
-const AT_PLACE_M: f64 = 0.5;
+pub(super) const AT_PLACE_M: f64 = 0.5;
 /// The spot before a room the robot cannot stand in moves a little as the map is filled in.
 const BEFORE_ROOM_M: f64 = 0.8;
 /// How far from an object still counts as at it: arm's reach.

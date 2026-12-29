@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use super::catalog::{
     Arg, Catalog, GO_TO_PLACE, GO_TO_POSE, GO_TO_TARGET, Skill, WALK_GRAPH, WALK_ROUTE,
 };
+use super::check::AT_PLACE_M;
 use super::hands::in_words;
 use crate::profile::PlaceConfig;
 use crate::zones::Held;
@@ -344,8 +345,19 @@ impl Sim {
         held.cloned().collect()
     }
 
-    /// Whether the robot is near enough to `target` for `step` to handle it: beside it, and with
-    /// it in its hand's reach.
+    /// The named place the robot is at: the one the plan walked to last or, before any walk, the
+    /// one it stands at now.
+    fn place<'w>(&self, world: &'w World) -> Option<&'w PlaceConfig> {
+        world.places.iter().find(|p| match (&self.at, self.xy) {
+            (Some(at), _) => p.name == *at,
+            (None, Some((x, y))) => (p.pose.x - x).hypot(p.pose.y - y) <= AT_PLACE_M,
+            (None, None) => false,
+        })
+    }
+
+    /// Whether the robot is near enough to `target` for `step` to handle it: beside it with it in
+    /// its hand's reach, or at a named place its hand gets to it from. Such a place was chosen to
+    /// work from, and a walk up to the thing would only take the robot off it.
     fn near(&self, target: &str, (step, skill): (&Step, &Skill), world: &World) -> bool {
         if self.at.as_deref() == Some(target) {
             return true;
@@ -362,13 +374,15 @@ impl Sim {
         let (Some((x, y)), Some((tx, ty))) = (self.xy, thing.and_then(|t| t.xy)) else {
             return false;
         };
-        let hand = world.reach.as_ref().and_then(|reach| {
+        let gets = world.reach.as_ref().and_then(|reach| {
             let (hand, _) = super::reach::handled(&step.args, skill, reach.arm())?;
-            Some((reach, hand))
+            reach.gets(hand, target, skill, (x, y, self.yaw))
         });
-        (tx - x).hypot(ty - y) <= NEAR_M
-            && !hand
-                .is_some_and(|(reach, hand)| reach.is_out(hand, target, skill, (x, y, self.yaw)))
+        match gets {
+            Some(gets) if self.place(world).is_some() => gets,
+            Some(false) => false,
+            _ => (tx - x).hypot(ty - y) <= NEAR_M,
+        }
     }
 
     /// Checks a skill's needs against the robot so far, then applies what it does. Understands

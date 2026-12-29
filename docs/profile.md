@@ -680,10 +680,11 @@ is asked, so it says what the arm's lengths and limits allow, not what stands in
   `[world] approach` gives. A skill that walks up to its thing itself says so in its catalog entry
   ([`approach`](executor.md#the-catalog)), and is stopped by the edge of what the thing stands on.
 - The card says "in reach", or that the hand only just gets there. A hand that does not get there
-  sends the plan back to the model once, with the reason and the hand that does, and then shows as a
-  concern on the card.
+  sends the plan back to the model once, with the reason and the hand that does, or a
+  [place](#place) it does from, and then shows as a concern on the card.
 - A robot near its thing but turned away from it, or with it out of reach, gets the walk up to it
-  added to the plan.
+  added to the plan. At a named place the hand gets to it from, none is added: name the spots in
+  front of work surfaces, and "from the desk's corner" is a plan.
 - When a walk ends where the next step's hand does not get to its thing, its checkpoint fails, and the
   model plans the rest from there.
 - It needs `[mission.checks] arm`, the argument that names a skill's hand. A robot without MoveIt, and
