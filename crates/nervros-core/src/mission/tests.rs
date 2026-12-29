@@ -1766,6 +1766,14 @@ async fn an_amount_nobody_gave_is_asked_and_the_answer_goes_into_the_plan() {
     );
     assert_eq!(theirs.await.status, Status::Succeeded);
     assert!(lock(&asked).is_empty() && lock(&asked_too).is_empty());
+
+    // Nor a step of the way out after a failure, which the card shows.
+    let (missions, asked) = missions_answered("Pick up the mug", &[]);
+    *lock(&missions.run_failures) = vec!["PickObject mug".to_owned()];
+    let back_off = one_step("WalkStraight", &[("distance_m", "-0.3")]);
+    let planned = missions.plan(back_off, By::Model).await;
+    assert_eq!(planned.status, Status::Succeeded, "{}", planned.message);
+    assert!(lock(&asked).is_empty());
 }
 
 #[tokio::test]

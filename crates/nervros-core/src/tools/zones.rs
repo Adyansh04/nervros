@@ -563,11 +563,13 @@ impl Zones {
     }
 
     /// These zones as they would be with `held` in the robot's hands: for a plan that has
-    /// something in them on its way.
+    /// something in them on its way. None of them waits for the robot to leave it: by then it
+    /// stands where the plan has taken it.
     #[must_use]
     pub fn with_held(&self, held: Vec<Held>) -> Self {
         let given = Given {
             held,
+            at: None,
             ..crate::lock(&self.given).clone()
         };
         let zones = Self {
@@ -1527,6 +1529,29 @@ mod tests {
     }
 
     const UNIT: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+
+    #[test]
+    fn a_plan_that_carries_something_back_to_where_the_robot_stands_meets_the_zone_there() {
+        let profile: Profile =
+            toml::from_str("[robot]\nname = \"x\"\n[models]\nfile = \"m.toml\"\n").unwrap();
+        let zones = Zones::new(&profile, None);
+        zones
+            .add(Zone {
+                name: "bedroom".into(),
+                polygon: vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+                carrying: "mug".into(),
+                ..Zone::default()
+            })
+            .unwrap();
+        // It stands in the bedroom with empty hands, and is to fetch the mug from elsewhere.
+        assert!(given(&zones, (0.0, 0.0), &[], Vec::new()).is_empty());
+        let mug = Held {
+            id: "mug_4".to_owned(),
+            name: String::new(),
+        };
+        assert!(zones.at(0.0, 0.0).is_none());
+        assert!(zones.with_held(vec![mug]).at(0.0, 0.0).is_some());
+    }
 
     #[test]
     fn a_zone_for_something_carried_waits_until_the_robot_has_left_it() {

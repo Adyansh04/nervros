@@ -144,6 +144,11 @@ impl Missions {
         let Some(asks) = self.asks.get() else {
             return Ok(false);
         };
+        // The way out of a failure is the agent's to propose, how far it backs off included: the
+        // operator approves it on its card.
+        if !lock(&self.run_failures).is_empty() {
+            return Ok(false);
+        }
         let mut changed = false;
         for unsaid in self.amounts_unsaid(plan, catalog) {
             let total = unsaid.total();

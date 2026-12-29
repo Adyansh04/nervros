@@ -399,11 +399,16 @@ pub fn unnamed(request: &str) -> Option<String> {
     let at = words
         .windows(2)
         .position(|p| HANDLING.contains(&p[0].as_str()) && POINTING.contains(&p[1].as_str()))?;
-    // A thing the request names before it, as in "find the toy robot and pick it up", is what it
-    // is; "go to the kitchen and pick it up" names a place.
+    // A thing the request names before it is what it is: "find the toy robot and pick it up", "take
+    // mug_4 and bring it here". "Go to the kitchen and pick it up" names a place.
+    let word = |i: usize| words[i].as_str();
     let named_before = (0..at).any(|i| {
-        ["the", "a", "an"].contains(&words[i].as_str())
-            && (i == 0 || !WHERE.contains(&words[i - 1].as_str()))
+        let id = word(i).contains(char::is_numeric) && word(i).contains(char::is_alphabetic);
+        let thing = id || ["the", "a", "an"].contains(&word(i));
+        let handled = HANDLING.contains(&word(i))
+            && !["up", "me"].contains(&word(i + 1))
+            && !WHERE.contains(&word(i + 1));
+        handled || (thing && (i == 0 || !WHERE.contains(&word(i - 1))))
     });
     (!named_before).then(|| words[at + 1].clone())
 }
@@ -768,6 +773,15 @@ mod tests {
             None,
             "named before it"
         );
+        for named in [
+            "Take mug_4 and bring it to the bedroom",
+            "Find O46 and pick it up",
+        ] {
+            assert_eq!(unnamed(named), None, "{named}");
+        }
+        for unknown in ["Go to R3 and pick it up", "Walk 2 m ahead and pick it up"] {
+            assert_eq!(unnamed(unknown).as_deref(), Some("it"), "{unknown}");
+        }
     }
 
     #[test]

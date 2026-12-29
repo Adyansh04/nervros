@@ -48,19 +48,9 @@ impl Missions {
         {
             return refusal;
         }
-        let goal = match args["goal"].as_u64() {
-            None => None,
-            Some(n) => match u32::try_from(n)
-                .ok()
-                .filter(|g| self.goals.get().is_some_and(|goals| goals.active(*g)))
-            {
-                Some(g) => Some(g),
-                None => {
-                    return ToolOutcome::refused(format!(
-                        "no active goal {n}; list the goals, or run it without `goal`"
-                    ));
-                }
-            },
+        let goal = match self.goal_of(args) {
+            Ok(goal) => goal,
+            Err(e) => return ToolOutcome::refused(e),
         };
         let steps: Vec<String> = compiled
             .steps
@@ -104,6 +94,21 @@ impl Missions {
                 }
             }
             Err(e) => ToolOutcome::failed(e),
+        }
+    }
+
+    /// The goal that a run given `args` serves, when they name one; an error when no such goal is
+    /// active.
+    pub(super) fn goal_of(&self, args: &Value) -> Result<Option<u32>, String> {
+        let Some(n) = args["goal"].as_u64() else {
+            return Ok(None);
+        };
+        let active = |g: &u32| self.goals.get().is_some_and(|goals| goals.active(*g));
+        match u32::try_from(n).ok().filter(active) {
+            Some(goal) => Ok(Some(goal)),
+            None => Err(format!(
+                "no active goal {n}; list the goals, or run it without `goal`"
+            )),
         }
     }
 
