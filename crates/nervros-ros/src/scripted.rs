@@ -27,6 +27,9 @@ use crate::{
     TopicEndpoints, Transform,
 };
 
+/// The code the path planner refuses every goal with, once a mission failed for want of a path.
+type NoPath = Arc<Mutex<Option<u16>>>;
+
 /// The service every rclcpp component container offers to list what it runs.
 const LIST_NODES: &str = "composition_interfaces/srv/ListNodes";
 
@@ -481,12 +484,19 @@ pub struct Fails {
     pub skill: String,
     /// The skill server's words for it.
     pub reason: String,
-    /// The error code of the stack below, such as `moveit:-31`.
+    /// The error code of the stack below, such as `moveit:-31`; one of Nav2's planner, `nav2:208`,
+    /// is the planner's answer from then on.
     #[serde(default)]
     pub code: String,
 }
 
 impl Fails {
+    /// The code Nav2's planner failed it with, if that is what failed.
+    fn planner_code(&self) -> Option<u16> {
+        let code = self.code.strip_prefix("nav2:")?.parse().ok()?;
+        (200..300).contains(&code).then_some(code)
+    }
+
     /// The steps of the plan in `goal` up to the one that fails, by their names in the tree; none
     /// when the plan has no such step.
     fn steps(&self, goal: &Value) -> Option<Vec<String>> {
@@ -522,8 +532,8 @@ impl Fails {
             feedback.push(json!({"elapsed_s": 1.0, "events": events, "outputs_json": "{}"}));
         }
         let failed = steps.last().map_or("", String::as_str);
-        // One while it runs, for what it changes by then, and one as it fails.
-        for events in [json!([]), json!([event(failed, FAILURE)])] {
+        // One while it runs, one for what it leaves, and one as it fails.
+        for events in [json!([]), json!([]), json!([event(failed, FAILURE)])] {
             feedback.push(json!({"elapsed_s": 1.0, "events": events, "outputs_json": "{}"}));
         }
         let step = failed.split('_').next().unwrap_or_default();
@@ -841,18 +851,30 @@ fn with_actions(
     motion: Option<&Motion>,
 ) -> FakeRobot {
     let (tf, topics) = (robot.tf(), robot.topics());
+    let no_path = NoPath::default();
     if let Some(motion) = motion.cloned() {
-        for planner in [motion.planner.clone(), motion.route.clone()]
-            .into_iter()
-            .flatten()
-        {
+        let planners = [
+            (motion.planner.clone(), Arc::clone(&no_path)),
+            (motion.route.clone(), NoPath::default()),
+        ];
+        for (planner, no_path) in planners {
+            let Some(planner) = planner else { continue };
             let (motion, tf) = (motion.clone(), Arc::clone(&tf));
-            robot = robot.with_action(&planner, move |goal| ScriptedRun {
-                result: Ok(GoalResult {
-                    status: GoalStatus::Succeeded,
-                    result: motion.path(&tf, goal),
-                }),
-                ..ScriptedRun::default()
+            robot = robot.with_action(&planner, move |goal| {
+                let result = match *lock(&no_path) {
+                    Some(code) => GoalResult {
+                        status: GoalStatus::Aborted,
+                        result: json!({"error_code": code, "path": {"poses": []}}),
+                    },
+                    None => GoalResult {
+                        status: GoalStatus::Succeeded,
+                        result: motion.path(&tf, goal),
+                    },
+                };
+                ScriptedRun {
+                    result: Ok(result),
+                    ..ScriptedRun::default()
+                }
             });
         }
         for walk in motion.walks.clone() {
@@ -869,9 +891,9 @@ fn with_actions(
     }
     for (name, run) in actions {
         let motion = motion.cloned().filter(|m| m.action == name);
-        let (tf, topics) = (Arc::clone(&tf), Arc::clone(&topics));
+        let (tf, topics, no_path) = (Arc::clone(&tf), Arc::clone(&topics), Arc::clone(&no_path));
         robot = robot.with_action(&name, move |goal| {
-            run.runs(motion.as_ref(), (&tf, &topics), goal)
+            run.runs(motion.as_ref(), (&tf, &topics, &no_path), goal)
         });
     }
     robot
@@ -882,7 +904,7 @@ impl Run {
     fn runs(
         &self,
         motion: Option<&Motion>,
-        (tf, topics): (&Arc<Mutex<TfBuffer>>, &Arc<Topics>),
+        (tf, topics, no_path): (&Arc<Mutex<TfBuffer>>, &Arc<Topics>, &NoPath),
         goal: &Value,
     ) -> ScriptedRun {
         // An endless or unreadable time is the default step, not a panic.
@@ -911,6 +933,7 @@ impl Run {
         // Moved as the mission ends, not as it starts: a stop half way leaves it put.
         let mut moves = motion.filter(|_| self.status == Ended::Succeeded).cloned();
         let mut until = None;
+        let mut refuses = None;
         let mut leaves = set(&self.after);
         match failing {
             Some((fails, Some(mut steps))) => {
@@ -922,21 +945,28 @@ impl Run {
                         result,
                     }),
                 );
-                let (at, shows) = (steps.len(), set(&self.during));
+                // Its measures are taken by when it says that it failed.
+                let (at, shows, leaves) = (steps.len(), set(&self.during), set(&self.after));
                 run.on_feedback = Some(OnFeedback(Arc::new(move |number| {
                     if number == at {
                         shows();
+                    } else if number == at + 1 {
+                        leaves();
                     }
                 })));
                 moves = motion.cloned();
                 until = steps.pop();
+                refuses = fails.planner_code();
             }
             // The step that would fail is not in this plan.
             Some((_, None)) => leaves = set(&BTreeMap::new()),
             None => set(&self.during)(),
         }
-        let (tf, goal) = (Arc::clone(tf), goal.clone());
+        let (tf, goal, no_path) = (Arc::clone(tf), goal.clone(), Arc::clone(no_path));
         run.on_end = Some(OnEnd(Arc::new(move || {
+            if refuses.is_some() {
+                *lock(&no_path) = refuses;
+            }
             if let Some(motion) = &moves {
                 motion.apply(&tf, &goal, until.as_deref());
             }
@@ -1088,13 +1118,39 @@ mod tests {
         assert_eq!(result["failure_code"], "moveit:-4");
         assert_eq!(
             closed,
-            [0.0, 0.0, 0.5, 0.5, 0.8],
-            "closed while it picks, empty after"
+            [0.0, 0.0, 0.5, 0.8, 0.8, 0.8],
+            "closed while it picks, empty by when it fails"
         );
         let walk = r#"<root><SubTree ID="GoToPlace" name="s1_GoToPlace"/></root>"#;
         let (result, closed) = picks_and_drops(walk).await;
         assert_eq!(result["outcome"], 0, "a plan without a pick succeeds");
         assert_eq!(closed, [0.0], "and closes no hand");
+    }
+
+    #[tokio::test]
+    async fn a_walk_that_fails_for_want_of_a_path_leaves_the_planner_without_one() {
+        let robot = robot(&json!({
+            "motion": {"action": "/run", "planner": "/plan", "parent": "map", "child": "base",
+                       "seconds": 0.0},
+            "actions": {"/run": {"status": "succeeded", "fails": {
+                "skill": "GoToPlace", "reason": "no path leads there", "code": "nav2:208"}}},
+            "transforms": [{"parent": "map", "child": "base"}],
+        }));
+        let end = |action: &'static str, goal: Value| {
+            let robot = &robot;
+            async move {
+                let sent = robot.send_goal(action, "t", goal, Duration::from_secs(1));
+                sent.await.unwrap().result.await.unwrap().unwrap()
+            }
+        };
+        let there = json!({"goal": {"pose": {"position": {"x": 3.0, "y": 0.0}}}});
+        let before = end("/plan", there.clone()).await;
+        assert_eq!(before.status, GoalStatus::Succeeded);
+        let walk = r#"<root><SubTree ID="GoToPlace" name="s1_GoToPlace"/></root>"#;
+        end("/run", json!({"tree_xml": walk})).await;
+        let after = end("/plan", there).await;
+        assert_eq!(after.status, GoalStatus::Aborted);
+        assert_eq!(after.result["error_code"], 208);
     }
 
     #[tokio::test]

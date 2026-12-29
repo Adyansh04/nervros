@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use futures::StreamExt as _;
 use nervros_core::profile::Profile;
-use nervros_core::ros_tools::{BULK_TYPES, param_value};
+use nervros_core::ros_tools::BULK_TYPES;
 use nervros_ros::{GraphDetail, RobotPort};
 use serde_json::{Map, Value, json};
 
@@ -84,8 +84,9 @@ pub(crate) async fn record(profile_path: &Path, out: &Path) -> Result<()> {
     let named = profile_topics(&profile);
     doc.insert("rates".into(), rates(&robot, &graph, &named).await);
     doc.insert("topics".into(), messages(&robot, &graph, &named).await);
-    let (services, actions) = executor(&robot, &profile).await;
-    doc.insert("services".into(), services);
+    let (mut services, actions) = executor(&robot, &profile).await;
+    services.extend(nervros_core::integrations::states(&profile, robot.as_ref()).await);
+    doc.insert("services".into(), Value::Object(services));
     doc.insert("actions".into(), actions);
     doc.insert("frames".into(), frames(&robot, &profile, out).await?);
     if let Some(motion) = motion(&profile, &doc) {
@@ -368,29 +369,22 @@ async fn node_params(
         .iter()
         .filter_map(|n| n.as_str().map(str::to_owned))
         .collect();
-    let values = call(
-        "get_parameters",
-        "rcl_interfaces/srv/GetParameters",
-        json!({"names": names}),
-    )
-    .await?;
+    let values = nervros_core::integrations::get_each(robot.as_ref(), &node, &names)
+        .await
+        .ok()?;
     let described = call(
         "describe_parameters",
         "rcl_interfaces/srv/DescribeParameters",
         json!({"names": names}),
     )
     .await;
-    let values = values["values"].as_array().cloned().unwrap_or_default();
     let descriptors = described
         .and_then(|d| d["descriptors"].as_array().cloned())
         .unwrap_or_default();
     let mut out = Map::new();
-    for (i, name) in names.iter().enumerate() {
-        let value = match values.get(i).map(param_value) {
-            _ if nervros_core::ros_tools::masked(&masked, name) => json!("(hidden)"),
-            Some(v) if has_credentials(&v) => json!("(hidden)"),
-            v => v.unwrap_or_default(),
-        };
+    for (i, (name, (value, _))) in names.iter().zip(values).enumerate() {
+        let hidden = nervros_core::ros_tools::masked(&masked, name) || has_credentials(&value);
+        let value = if hidden { json!("(hidden)") } else { value };
         if value.is_null() {
             continue;
         }
@@ -525,11 +519,11 @@ async fn messages(
 
 /// The mission executor's services and action: its catalog as it is, and answers that accept every
 /// plan and finish every mission.
-async fn executor(robot: &Arc<dyn RobotPort>, profile: &Profile) -> (Value, Value) {
+async fn executor(robot: &Arc<dyn RobotPort>, profile: &Profile) -> (Map<String, Value>, Value) {
     let mut services = Map::new();
     let mut actions = Map::new();
     let Some(m) = &profile.mission else {
-        return (Value::Object(services), Value::Object(actions));
+        return (services, Value::Object(actions));
     };
     if let Ok(catalog) = robot
         .call(
@@ -573,7 +567,7 @@ async fn executor(robot: &Arc<dyn RobotPort>, profile: &Profile) -> (Value, Valu
             "result": {"outcome": 0, "failed_node": "", "failed_step_id": "", "failure_reason": "", "diagnostics_json": "[]", "elapsed_s": 1.0},
         }),
     );
-    (Value::Object(services), Value::Object(actions))
+    (services, Value::Object(actions))
 }
 
 #[cfg(test)]

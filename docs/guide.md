@@ -1333,7 +1333,8 @@ places = { kitchen = { x = 3.0, y = 4.0 } }   # a step's argument naming one goe
 
 A mission can fail as well: `fails` names the skill whose first step in a plan fails, with the skill
 server's words and the stack's error code, `during` what topics hold while that step runs and `after`
-what they hold from then on. A case takes such a robot for itself with `robot = "failures/slipped.toml"`,
+what they hold from then on. A code of Nav2's planner, `nav2:208`, is the scripted planner's answer from
+then on as well. A case takes such a robot for itself with `robot = "failures/slipped.toml"`,
 a file beside the suite that is laid over the run's `--robot`:
 
 ```toml

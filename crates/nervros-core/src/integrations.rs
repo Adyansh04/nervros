@@ -665,6 +665,23 @@ pub async fn discover(profile: &Profile, robot: &dyn RobotPort) -> Vec<Check> {
     out
 }
 
+/// A call that reads a stack's state: the service, its type and the request.
+pub(crate) type Asked = (String, &'static str, Value);
+
+/// What the profile's stacks answer where its tools read their state, by service: a recording of the
+/// robot without it has them down.
+pub async fn states(profile: &Profile, robot: &dyn RobotPort) -> Vec<(String, Value)> {
+    let nav2 = profile.nav2.iter().map(nav2::asked);
+    let moveit = profile.moveit.iter().flat_map(moveit::asked);
+    let mut out = Vec::new();
+    for (service, ty, request) in nav2.chain(moveit) {
+        if let Ok(answer) = robot.call(&service, ty, request, READ_WAIT).await {
+            out.push((service, answer));
+        }
+    }
+    out
+}
+
 /// `name` under `namespace` when it is relative, as a node in that namespace resolves it.
 pub(crate) fn resolve(namespace: &str, name: &str) -> String {
     if name.starts_with('/') {
@@ -710,9 +727,13 @@ pub(crate) async fn get_params(
         .collect())
 }
 
-/// `names`' values in one read; one by one when a name declared without a value spoils it, as
-/// rclcpp then answers none.
-async fn get_each(
+/// The values of `names`, all of which `node` declares, each with its type id: in one read, or one
+/// by one when a name declared without a value spoils it, as rclcpp then answers none.
+///
+/// # Errors
+///
+/// The node did not answer.
+pub async fn get_each(
     robot: &dyn RobotPort,
     node: &str,
     names: &[String],
@@ -825,6 +846,32 @@ pub(crate) fn has_action(topics: &nervros_ros::NamesAndTypes, name: &str) -> boo
 mod tests {
     use super::*;
     use crate::memory::Notes as _;
+
+    #[tokio::test]
+    async fn the_stacks_say_how_they_stand_and_one_that_is_down_is_left_out() {
+        let profile: Profile = toml::from_str(
+            "[robot]\nname = \"x\"\n[models]\nfile = \"m.toml\"\n[nav2]\n[moveit]\n",
+        )
+        .unwrap();
+        let robot = nervros_ros::fake::FakeRobot::new()
+            .with_service("/lifecycle_manager_navigation/is_active", |_| {
+                Ok(json!({"success": true}))
+            })
+            .with_service("/get_planning_scene", |request| {
+                assert_eq!(request["components"]["components"], 28);
+                Ok(json!({"scene": {"name": "home"}}))
+            });
+        let states = states(&profile, &robot).await;
+        let names: Vec<&str> = states.iter().map(|(service, _)| service.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "/lifecycle_manager_navigation/is_active",
+                "/get_planning_scene"
+            ]
+        );
+        assert_eq!(states[1].1["scene"]["name"], "home");
+    }
 
     #[derive(Debug)]
     struct Says(&'static str);

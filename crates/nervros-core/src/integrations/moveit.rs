@@ -24,7 +24,7 @@ use nervros_ros::{RobotPort, Transform};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Goals, Integration, NativeSkill, Parts, get_params, resolve};
+use super::{Asked, Goals, Integration, NativeSkill, Parts, get_params, resolve};
 use crate::doctor::Check;
 use crate::profile::Profile;
 use crate::tools::Tool;
@@ -752,6 +752,16 @@ impl Integration for MoveIt {
 }
 
 /// Whether `move_group` runs.
+/// The calls that say how MoveIt stands: its scene, and whether the arms touch something now.
+pub(crate) fn asked(config: &MoveItConfig) -> [Asked; 2] {
+    let now = json!({"robot_state": {"is_diff": true}});
+    let valid = config.name("check_state_validity");
+    [
+        scene::scene_asked(config),
+        (valid, "moveit_msgs/srv/GetStateValidity", now),
+    ]
+}
+
 pub(crate) async fn discover(config: &MoveItConfig, robot: &dyn RobotPort) -> Vec<Check> {
     let found = robot
         .graph_detail()
