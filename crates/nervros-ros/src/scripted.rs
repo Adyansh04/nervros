@@ -208,6 +208,73 @@ pub struct Motion {
     /// How long a mission takes, seconds.
     #[serde(default = "mission_seconds")]
     pub seconds: f64,
+    /// What its steps do with the robot's hands; without it, those never change.
+    pub hands: Option<Hands>,
+}
+
+/// The skills that fill and empty the robot's hands.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hands {
+    /// The topic of the robot's state, whose `holding_<hand>` is the id of what a hand holds.
+    pub state: String,
+    /// Skills that take a thing.
+    #[serde(default)]
+    pub takes: Vec<Handling>,
+    /// Skills that leave a hand empty.
+    #[serde(default)]
+    pub empties: Vec<Handling>,
+}
+
+/// A skill that uses a hand, and its arguments' names.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Handling {
+    /// The skill.
+    pub skill: String,
+    /// The hand.
+    pub hand: String,
+    /// The id of what it takes.
+    #[serde(default)]
+    pub object: String,
+}
+
+impl Hands {
+    /// Fills and empties the hands in the state as the plan in `tree`, up to the step named
+    /// `until`, says. A step that does not name its hand changes none.
+    fn apply(&self, topics: &Topics, tree: &str, until: Option<&str>) {
+        let (Ok(doc), Some(mut state)) =
+            (roxmltree::Document::parse(tree), topics.newest(&self.state))
+        else {
+            return;
+        };
+        for (skill, step) in steps(&doc, until) {
+            let used = |by: &[Handling]| -> Option<(String, String)> {
+                let how = by.iter().find(|h| h.skill == skill)?;
+                let object = step.attribute(how.object.as_str()).unwrap_or_default();
+                Some((
+                    format!("holding_{}", step.attribute(how.hand.as_str())?),
+                    object.to_owned(),
+                ))
+            };
+            if let Some((field, object)) = used(&self.takes).or_else(|| used(&self.empties)) {
+                state[field] = Value::String(object);
+            }
+        }
+        topics.set(&self.state, state);
+    }
+}
+
+/// The steps of a plan's tree, up to the one named `until`, each with its skill: NervROS writes a
+/// step as a `SubTree` that names its skill.
+fn steps<'t>(
+    doc: &'t roxmltree::Document,
+    until: Option<&'t str>,
+) -> impl Iterator<Item = (&'t str, roxmltree::Node<'t, 't>)> {
+    doc.descendants()
+        .filter(roxmltree::Node::is_element)
+        .take_while(move |n| until.is_none() || n.attribute("name") != until)
+        .map(|n| (n.attribute("ID").unwrap_or_else(|| n.tag_name().name()), n))
 }
 
 fn mission_seconds() -> f64 {
@@ -295,12 +362,7 @@ impl Motion {
                 .ok()
                 .filter(|v| v.is_finite())
         };
-        let steps = doc.descendants().filter(roxmltree::Node::is_element);
-        for node in steps.take_while(|n| until.is_none() || n.attribute("name") != until) {
-            // NervROS writes each step as a `SubTree` that names its skill.
-            let skill = node
-                .attribute("ID")
-                .unwrap_or_else(|| node.tag_name().name());
+        for (skill, node) in steps(&doc, until) {
             if let Some(walk) = self.walk.as_ref().filter(|w| w.skill == skill) {
                 let metres = number(&node, &walk.metres).unwrap_or(0.0);
                 // No direction is forward, the skill's own default; one it cannot read is none.
@@ -338,13 +400,17 @@ impl Motion {
         (x, y, yaw)
     }
 
-    /// Moves the robot in `tf` as `goal`'s plan says, up to the step named `until`.
-    fn apply(&self, tf: &Mutex<TfBuffer>, goal: &Value, until: Option<&str>) {
+    /// Moves the robot in `tf`, and what its hands hold in `topics`, as `goal`'s plan says, up to
+    /// the step named `until`.
+    fn apply(&self, (tf, topics): (&Mutex<TfBuffer>, &Topics), goal: &Value, until: Option<&str>) {
+        let tree = goal["tree_xml"].as_str().unwrap_or_default();
+        if let Some(hands) = &self.hands {
+            hands.apply(topics, tree, until);
+        }
         let mut tf = lock(tf);
         let Ok(now) = tf.lookup(&self.parent, &self.child) else {
             return;
         };
-        let tree = goal["tree_xml"].as_str().unwrap_or_default();
         let (x, y, yaw) = self.after(tree, until, now.planar());
         tf.insert(
             &self.parent,
@@ -962,13 +1028,14 @@ impl Run {
             Some((_, None)) => leaves = set(&BTreeMap::new()),
             None => set(&self.during)(),
         }
-        let (tf, goal, no_path) = (Arc::clone(tf), goal.clone(), Arc::clone(no_path));
+        let (tf, topics) = (Arc::clone(tf), Arc::clone(topics));
+        let (goal, no_path) = (goal.clone(), Arc::clone(no_path));
         run.on_end = Some(OnEnd(Arc::new(move || {
             if refuses.is_some() {
                 *lock(&no_path) = refuses;
             }
             if let Some(motion) = &moves {
-                motion.apply(&tf, &goal, until.as_deref());
+                motion.apply((&tf, &topics), &goal, until.as_deref());
             }
             leaves();
         })));
@@ -1125,6 +1192,35 @@ mod tests {
         let (result, closed) = picks_and_drops(walk).await;
         assert_eq!(result["outcome"], 0, "a plan without a pick succeeds");
         assert_eq!(closed, [0.0], "and closes no hand");
+    }
+
+    #[tokio::test]
+    async fn a_hand_holds_what_a_plan_picked_until_it_is_put_down() {
+        let robot = robot(&json!({
+            "topics": {"/state": {"holding_left": "", "holding_right": "", "message": "idle"}},
+            "actions": {"/run": {"status": "succeeded"}},
+            "motion": {"action": "/run", "parent": "map", "child": "base", "seconds": 0.0, "hands": {
+                "state": "/state",
+                "takes": [{"skill": "PickObject", "hand": "arm", "object": "object_id"}],
+                "empties": [{"skill": "PlaceOn", "hand": "arm"}]}},
+        }));
+        let held = |tree: &'static str| {
+            let robot = &robot;
+            async move {
+                let wait = Duration::from_secs(1);
+                let goal = robot.send_goal("/run", "t", json!({"tree_xml": tree}), wait);
+                goal.await.unwrap().result.await.unwrap().unwrap();
+                let state = robot.latest("/state", "t", wait).await.unwrap();
+                [&state["holding_left"], &state["holding_right"]]
+                    .map(|h| h.as_str().unwrap().to_owned())
+            }
+        };
+        let pick = r#"<root><SubTree ID="PickObject" arm="left" object_id="O7"/></root>"#;
+        assert_eq!(held(pick).await, ["O7", ""]);
+        let no_hand = r#"<root><SubTree ID="PickObject" object_id="O8"/></root>"#;
+        assert_eq!(held(no_hand).await, ["O7", ""]);
+        let place = r#"<root><SubTree ID="PlaceOn" arm="left" surface_id="O3"/></root>"#;
+        assert_eq!(held(place).await, ["", ""]);
     }
 
     #[tokio::test]

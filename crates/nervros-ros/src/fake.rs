@@ -143,6 +143,11 @@ pub(crate) struct Topics {
 }
 
 impl Topics {
+    /// A topic's newest message, however old.
+    pub(crate) fn newest(&self, name: &str) -> Option<Value> {
+        lock(&self.messages).get(name).cloned()
+    }
+
     /// Replaces a topic's newest message, just arrived.
     pub(crate) fn set(&self, name: &str, value: Value) {
         lock(&self.quiet).remove(name);

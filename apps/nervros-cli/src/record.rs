@@ -182,6 +182,39 @@ async fn first_frame(robot: &Arc<dyn RobotPort>, topic: &str) -> Result<image::R
     Ok(frame.to_rgb()?)
 }
 
+/// The skills of the recorded catalog.
+fn skills(doc: &Map<String, Value>, catalog: &str) -> Vec<Value> {
+    doc.get("services")
+        .and_then(|s| s.get(catalog))
+        .and_then(|c| c["catalog_json"].as_str())
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(|c| c["skills"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// The skills that fill and empty the hands, by the effects the recorded catalog gives them:
+/// `holding(arm, object_id)` and `hand_empty(arm)`, whose words are the skill's arguments.
+fn hands(doc: &Map<String, Value>, catalog: &str, state: &str) -> Value {
+    let (mut takes, mut empties) = (Vec::new(), Vec::new());
+    for skill in skills(doc, catalog) {
+        for effect in skill["effects"].as_array().into_iter().flatten() {
+            let Some((what, words)) = effect.as_str().and_then(|e| e.split_once('(')) else {
+                continue;
+            };
+            let mut words = words.trim_end_matches(')').split(',').map(str::trim);
+            let (hand, object) = (words.next(), words.next());
+            match what.trim() {
+                "holding" => {
+                    takes.push(json!({"skill": skill["name"], "hand": hand, "object": object}));
+                }
+                "hand_empty" => empties.push(json!({"skill": skill["name"], "hand": hand})),
+                _ => {}
+            }
+        }
+    }
+    json!({"state": state, "takes": takes, "empties": empties})
+}
+
 /// The arguments of the skills that move the base, other than the walk and the turn, from the
 /// recorded catalog: a step sends the recording to the place or station one of them holds.
 fn destinations(
@@ -193,17 +226,8 @@ fn destinations(
         checks.walk.as_ref().map(|w| w.skill.as_str()),
         checks.turn.as_ref().map(|t| t.skill.as_str()),
     ];
-    let skills = doc
-        .get("services")
-        .and_then(|s| s.get(catalog))
-        .and_then(|c| c["catalog_json"].as_str())
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .map(|c| c["skills"].clone())
-        .unwrap_or_default();
-    let names: BTreeSet<String> = skills
-        .as_array()
-        .into_iter()
-        .flatten()
+    let names: BTreeSet<String> = skills(doc, catalog)
+        .iter()
         .filter(|s| s["risk"] == "motion" && !skip.contains(&s["name"].as_str()))
         .flat_map(|s| s["args"].as_array().cloned().unwrap_or_default())
         .filter_map(|a| a["name"].as_str().map(str::to_owned))
@@ -274,6 +298,7 @@ fn motion(profile: &Profile, doc: &Map<String, Value>) -> Option<Value> {
         })),
         "places": places,
         "destinations": destinations(doc, &mission.catalog, checks),
+        "hands": hands(doc, &mission.catalog, &mission.state),
     }))
 }
 
@@ -630,6 +655,8 @@ mod tests {
             {"name": "GoToTarget", "risk": "motion", "args": [{"name": "target"}]},
             {"name": "WalkStraight", "risk": "motion", "args": [{"name": "distance_m"}]},
             {"name": "FindInView", "risk": "observe", "args": [{"name": "phrase"}]},
+            {"name": "PickObject", "effects": ["holding(arm, object_id)"]},
+            {"name": "PlaceOn", "effects": ["on(X, surface_id)", "hand_empty(arm)"]},
         ]});
         let mut doc = Map::new();
         doc.insert(
@@ -641,6 +668,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(destinations(&doc, "/x/catalog", &checks), ["target"]);
+        assert_eq!(
+            hands(&doc, "/x/catalog", "/x/state"),
+            json!({"state": "/x/state",
+                   "takes": [{"skill": "PickObject", "hand": "arm", "object": "object_id"}],
+                   "empties": [{"skill": "PlaceOn", "hand": "arm"}]})
+        );
         assert!(has_credentials(&json!("https://me:pw@example.org/x")));
         assert!(!has_credentials(&json!("https://example.org/a@b")));
     }

@@ -1329,6 +1329,10 @@ child = "base_footprint"
 walk = { skill = "WalkStraight", metres = "distance_m", direction = "direction" }
 turn = { skill = "TurnInPlace", degrees = "degrees" }
 places = { kitchen = { x = 3.0, y = 4.0 } }   # a step's argument naming one goes there
+[motion.hands]                            # which skills fill and empty a hand in the robot's state
+state = "/executor/robot_state"
+takes = [{ skill = "PickObject", hand = "arm", object = "object_id" }]
+empties = [{ skill = "PlaceOn", hand = "arm" }]
 ```
 
 A mission can fail as well: `fails` names the skill whose first step in a plan fails, with the skill
