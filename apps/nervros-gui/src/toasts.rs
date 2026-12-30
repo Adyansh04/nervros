@@ -43,7 +43,7 @@ impl Toasts {
         };
         self.0.push(Toast {
             kind,
-            text: text.into(),
+            text: crate::audience::words(&text.into()).into_owned(),
             until: Instant::now() + shown,
         });
         if self.0.len() > MOST {
@@ -141,7 +141,8 @@ mod tests {
             "failure: put the cup away at s3: the grasp slipped, and the cup is on the floor",
         );
         toasts.add(Kind::Info, "Stopped: patrol the kitchen");
-        let mut harness = crate::testkit::harness(egui::vec2(440.0, 260.0), move |ui| toasts.show(ui.ctx()));
+        let mut harness =
+            crate::testkit::harness(egui::vec2(440.0, 260.0), move |ui| toasts.show(ui.ctx()));
         harness.run_steps(2);
         crate::testkit::compare(
             &mut harness,

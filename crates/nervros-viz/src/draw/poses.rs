@@ -97,12 +97,22 @@ pub(crate) fn many(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
         );
         return Ok(());
     }
-    let list = if msg["goals"] == Val::Null { "poses" } else { "goals" };
+    let list = if msg["goals"] == Val::Null {
+        "poses"
+    } else {
+        "goals"
+    };
     let poses: Vec<Transform> = msg[list]
         .list()
         .iter()
         // Goals carry a header each.
-        .map(|p| if p["pose"] == Val::Null { pose(p) } else { pose(&p["pose"]) })
+        .map(|p| {
+            if p["pose"] == Val::Null {
+                pose(p)
+            } else {
+                pose(&p["pose"])
+            }
+        })
         .collect();
     draw(on, look, "poses", &poses, ONE_OF_MANY);
     Ok(())
@@ -111,7 +121,11 @@ pub(crate) fn many(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
 /// A path as a line, with its poses for the styles `arrows` and `axes`.
 pub(crate) fn path(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
     on.place(msg)?;
-    let poses: Vec<Transform> = msg["poses"].list().iter().map(|p| pose(&p["pose"])).collect();
+    let poses: Vec<Transform> = msg["poses"]
+        .list()
+        .iter()
+        .map(|p| pose(&p["pose"]))
+        .collect();
     let line: Vec<[f32; 3]> = poses
         .iter()
         .map(|p| {
@@ -257,9 +271,9 @@ fn axes_of(mut a: [[f64; 3]; 3]) -> ([f64; 3], [f64; 4]) {
             for row in &mut a {
                 (row[p], row[q]) = (c * row[p] - s * row[q], s * row[p] + c * row[q]);
             }
-            for k in 0..3 {
-                (a[p][k], a[q][k]) = (c * a[p][k] - s * a[q][k], s * a[p][k] + c * a[q][k]);
-            }
+            let (upper, lower) = (a[p], a[q]);
+            a[p] = [0, 1, 2].map(|k| c * upper[k] - s * lower[k]);
+            a[q] = [0, 1, 2].map(|k| s * upper[k] + c * lower[k]);
             for row in &mut v {
                 (row[p], row[q]) = (c * row[p] - s * row[q], s * row[p] + c * row[q]);
             }
@@ -280,6 +294,7 @@ fn axes_of(mut a: [[f64; 3]; 3]) -> ([f64; 3], [f64; 4]) {
 }
 
 /// The quaternion of a rotation matrix.
+#[expect(clippy::many_single_char_names, reason = "the names of the formula")]
 fn of_matrix(m: &[[f64; 3]; 3]) -> [f64; 4] {
     let trace = m[0][0] + m[1][1] + m[2][2];
     if trace > 0.0 {
@@ -370,7 +385,9 @@ pub(crate) fn pushes_and_turns(on: &Canvas<'_>, _look: &Look, msg: &Val) -> Done
     let Some((name, push, turns, per_push, per_turn, unit, turn_unit)) =
         kinds.into_iter().find(|k| msg[k.0] != Val::Null)
     else {
-        return Err(Blank::Nothing("neither a force, a speed nor an acceleration".to_owned()));
+        return Err(Blank::Nothing(
+            "neither a force, a speed nor an acceleration".to_owned(),
+        ));
     };
     // With a covariance the pair lies one deeper.
     let of = match &msg[name][name] {
@@ -407,6 +424,7 @@ fn pushed(on: &Canvas<'_>, child: &str, v: [f64; 3], per: f64, unit: &str, tint:
 }
 
 /// An arc about `v`'s axis, as wide as the turn is strong, with a head the way it goes.
+#[expect(clippy::many_single_char_names, reason = "the names of the formula")]
 fn turned(on: &Canvas<'_>, child: &str, v: [f64; 3], per: f64, unit: &str) {
     let much = size(v);
     if much * per < 0.02 || !much.is_finite() {
@@ -415,7 +433,11 @@ fn turned(on: &Canvas<'_>, child: &str, v: [f64; 3], per: f64, unit: &str) {
     }
     let axis = v.map(|x| x / much);
     // Two directions across the axis.
-    let other = if axis[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let other = if axis[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
     let across = |a: [f64; 3], b: [f64; 3]| {
         [
             a[1] * b[2] - a[2] * b[1],
@@ -479,7 +501,10 @@ pub(crate) fn imu(on: &Canvas<'_>, _look: &Look, msg: &Val) -> Done {
         ..Look::default()
     };
     // The first number of an orientation's covariance is -1 when there is no orientation.
-    let known = msg["orientation_covariance"].floats().first().is_none_or(|c| *c >= 0.0);
+    let known = msg["orientation_covariance"]
+        .floats()
+        .first()
+        .is_none_or(|c| *c >= 0.0);
     if known {
         // The orientation is against the world, not the frame it is measured in.
         let frame = on.frame(frame_of(msg))?;
@@ -493,7 +518,14 @@ pub(crate) fn imu(on: &Canvas<'_>, _look: &Look, msg: &Val) -> Done {
         };
         draw(on, &axes, "turned", &[against.compose(&own)], ONE_OF_MANY);
     }
-    pushed(on, "push", xyz(&msg["linear_acceleration"]), 0.05, "m/s²", PUSH);
+    pushed(
+        on,
+        "push",
+        xyz(&msg["linear_acceleration"]),
+        0.05,
+        "m/s²",
+        PUSH,
+    );
     turned(on, "turn", xyz(&msg["angular_velocity"]), 0.25, "rad/s");
     Ok(())
 }
@@ -568,18 +600,28 @@ mod tests {
             translation: [0.0; 3],
             rotation: turn,
         };
-        let longest = (0..3).max_by(|a, b| sizes[*a].total_cmp(&sizes[*b])).unwrap();
+        let longest = (0..3)
+            .max_by(|a, b| sizes[*a].total_cmp(&sizes[*b]))
+            .unwrap();
         assert!((sizes[longest] - 4.0).abs() < 1e-9, "{sizes:?}");
         let mut unit = [0.0; 3];
         unit[longest] = 1.0;
         let along = turned.apply(unit);
-        assert!((along[0].abs() - c).abs() < 1e-9 && (along[1].abs() - s).abs() < 1e-9, "{along:?}");
+        assert!(
+            (along[0].abs() - c).abs() < 1e-9 && (along[1].abs() - s).abs() < 1e-9,
+            "{along:?}"
+        );
         assert!((sizes.iter().sum::<f64>() - 5.0).abs() < 1e-9);
     }
 
     #[test]
     fn a_rotation_matrix_and_its_quaternion_agree() {
-        for q in [[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0], [0.5, 0.5, 0.5, 0.5], [0.0, 0.8, 0.6, 0.0]] {
+        for q in [
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.5, 0.5],
+            [0.0, 0.8, 0.6, 0.0],
+        ] {
             let t = Transform {
                 translation: [0.0; 3],
                 rotation: q,
@@ -588,7 +630,10 @@ mod tests {
             let m = [0, 1, 2].map(|r| [0, 1, 2].map(|c| axes[c][r]));
             let back = of_matrix(&m);
             let same: f64 = back.iter().zip(&q).map(|(a, b)| a * b).sum();
-            assert!((same.abs() - 1.0).abs() < 1e-9, "{q:?} came back as {back:?}");
+            assert!(
+                (same.abs() - 1.0).abs() < 1e-9,
+                "{q:?} came back as {back:?}"
+            );
         }
     }
 }

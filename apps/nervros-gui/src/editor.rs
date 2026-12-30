@@ -31,6 +31,8 @@ const MAX_DASHED_PX: f32 = 20_000.0;
 
 /// A box's smallest side, in metres, as the web page keeps it.
 const MIN_SIDE_M: f64 = 0.05;
+/// The least of the map around a small thing to review, m across.
+const AROUND_M: f64 = 4.0;
 
 /// What is selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,10 +94,9 @@ impl Default for View {
 }
 
 impl View {
-    /// The whole of `map` in the middle of `rect`; none for a canvas not laid out yet, which has
-    /// no size.
-    fn on(map: &MapMeta, rect: Rect) -> Option<Self> {
-        let [[left, top], [right, bottom]] = map.corners();
+    /// The part of the map between the corners `[left, top]` and `[right, bottom]` in the middle of
+    /// `rect`; none for a canvas not laid out yet, which has no size.
+    fn over([[left, top], [right, bottom]]: [[f64; 2]; 2], rect: Rect) -> Option<Self> {
         #[expect(clippy::cast_possible_truncation, reason = "screen coordinates")]
         let (w, h) = ((right - left) as f32, (top - bottom) as f32);
         let scale = (rect.width() / w).min(rect.height() / h) * 0.95;
@@ -109,6 +110,19 @@ impl View {
         let middle = [f64::midpoint(left, right), f64::midpoint(top, bottom)];
         view.offset = rect.center() - view.to_screen(middle);
         Some(view)
+    }
+
+    /// What lies between `points`, with a little of what is around it, in the middle of `rect`.
+    fn around(points: &[[f64; 2]], rect: Rect) -> Option<Self> {
+        let side = |axis: usize| {
+            let along = || points.iter().map(|p| p[axis]);
+            let (low, high) = (along().reduce(f64::min)?, along().reduce(f64::max)?);
+            let half = ((high - low) * 0.75).max(AROUND_M / 2.0);
+            let middle = f64::midpoint(low, high);
+            Some([middle - half, middle + half])
+        };
+        let ([left, right], [bottom, top]) = (side(0)?, side(1)?);
+        Self::over([[left, top], [right, bottom]], rect)
     }
 
     fn to_screen(self, [x, y]: [f64; 2]) -> Pos2 {
@@ -522,12 +536,16 @@ mod tests {
         editor.show_world(&fixture(), plan());
         editor.select(Picked::Object(2));
         let mut harness = crate::testkit::harness(egui::vec2(1100.0, 560.0), move |ui| {
-                egui::Panel::right("editor_panel")
-                    .exact_size(340.0)
-                    .frame(egui::Frame::new().fill(crate::theme::pan()).inner_margin(12))
-                    .show(ui, |ui| editor.panel(ui));
-                egui::CentralPanel::no_frame().show(ui, |ui| editor.canvas(ui));
-            });
+            egui::Panel::right("editor_panel")
+                .exact_size(340.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(crate::theme::pan())
+                        .inner_margin(12),
+                )
+                .show(ui, |ui| editor.panel(ui));
+            egui::CentralPanel::no_frame().show(ui, |ui| editor.canvas(ui));
+        });
         harness.run_steps(4);
         crate::testkit::compare(
             &mut harness,
@@ -540,7 +558,7 @@ mod tests {
     fn a_map_that_grows_stays_where_it_is_on_screen() {
         let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(800.0, 600.0));
         let map: MapMeta = serde_json::from_value(fixture()["map"].clone()).unwrap();
-        let view = View::on(&map, rect).unwrap();
+        let view = View::over(map.corners(), rect).unwrap();
         // 10 m by 6 m, fitted to 95 % of the 800 points across.
         assert!((view.scale - 76.0).abs() < 1e-3);
         assert!(view.to_screen([5.0, 3.0]).distance(rect.center()) < 1e-2);
@@ -554,9 +572,21 @@ mod tests {
         assert_eq!(larger.corners(), [[-2.0, 6.0], [10.0, -1.0]]);
         assert_eq!(map.corners(), [[0.0, 6.0], [10.0, 0.0]]);
         assert_eq!(
-            View::on(&map, Rect::from_min_size(Pos2::ZERO, Vec2::ZERO)),
+            View::over(map.corners(), Rect::from_min_size(Pos2::ZERO, Vec2::ZERO)),
             None
         );
+    }
+
+    #[test]
+    fn a_thing_to_review_fills_the_canvas_with_what_is_around_it() {
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(800.0, 600.0));
+        let room = [[5.0, 0.0], [9.0, 0.0], [9.0, 6.0], [5.0, 6.0]];
+        let view = View::around(&room, rect).unwrap();
+        assert!(room.iter().all(|p| rect.contains(view.to_screen(*p))));
+        assert!(view.to_screen([7.0, 3.0]).distance(rect.center()) < 1e-2);
+        let cup = View::around(&[[1.0, 1.0], [1.1, 1.1]], rect).unwrap();
+        assert!(rect.contains(cup.to_screen([2.9, 1.0])), "4 m are in view");
+        assert_eq!(View::around(&[], rect), None);
     }
 
     #[test]

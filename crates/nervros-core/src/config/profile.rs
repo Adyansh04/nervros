@@ -817,12 +817,19 @@ pub struct LayerConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayerShape {
+    /// A dot at each place.
     Points,
+    /// An arrow along each pose's x axis.
     Arrows,
+    /// The three axes of each pose.
     Axes,
+    /// Each entry's points joined.
     Lines,
+    /// A box of each entry's size.
     Boxes,
+    /// A ball of each entry's size.
     Spheres,
+    /// Its name alone.
     Text,
 }
 
@@ -1305,15 +1312,13 @@ mod tests {
         );
         let fine = format!("{BASE}{LOOK}[segment]\nservice = \"/segmenter/segment\"\n");
         assert!(check(&fine).is_ok());
-        let odd = format!(
-            "{BASE}[[viz.layer]]\nname = \"Cloud\"\ntopic = \"/c\"\ntype = \"sensor_msgs/msg/PointCloud2\"\n"
-        );
-        assert!(
-            check(&odd)
-                .unwrap_err()
-                .to_string()
-                .contains("the viewer draws")
-        );
+        let layer =
+            |lines: &str| format!("{BASE}[[viz.layer]]\nname = \"L\"\ntopic = \"/l\"\n{lines}");
+        let odd = check(&layer("type = \"PointCloud2\"\n")).unwrap_err();
+        assert!(odd.to_string().contains("is no message type"), "{odd}");
+        let own =
+            "type = \"my_msgs/msg/Tracks\"\ndraw = \"boxes\"\neach = \"tracks\"\nlabel = \"id\"\n";
+        assert!(check(&layer(own)).is_ok(), "a type of another project");
     }
 
     #[test]

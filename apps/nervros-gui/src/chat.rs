@@ -18,7 +18,6 @@ use nervros_core::tools::Status;
 use rerun::external::egui::{self, Color32};
 use serde_json::Value;
 
-
 use crate::kit::Tone;
 
 mod approval;
@@ -34,7 +33,7 @@ mod view;
 
 pub(crate) use job::readable;
 pub(crate) use plan::{bar as plan_bar, plan_card, step_title};
-pub(crate) use view::{decode, spinner, thousands};
+pub(crate) use view::{decode, in_words, spinner, thousands};
 
 use approval::approval_card;
 use approval::unanswered_card;
@@ -165,24 +164,9 @@ pub struct Approval {
 }
 
 impl Approval {
-    /// Answer with this id.
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
     /// The tool that asks.
     pub fn tool(&self) -> &str {
         &self.tool
-    }
-
-    /// Why it asks, such as what a plan runs.
-    pub fn reason(&self) -> &str {
-        &self.reason
-    }
-
-    /// An edit of it is being checked: approving now would approve a plan about to change.
-    pub fn checking(&self) -> bool {
-        self.checking
     }
 
     /// Whether it asks for `plan` to be run.
@@ -288,8 +272,9 @@ impl PlanCard {
         let done = (status != "running").then_some(at_s);
         match self.nodes.iter_mut().find(|n| n.path == path) {
             Some(n) => {
-                // A retried node starts again.
-                if status == "running" && n.ended_s.is_some() {
+                // One that had ended runs again: tried once more, or after a pause. When it ends
+                // within a tick, its end is all that is told.
+                if n.ended_s.is_some() {
                     n.started_s = at_s;
                 }
                 status.clone_into(&mut n.status);
@@ -439,20 +424,6 @@ impl Item {
             text: text.into(),
             retry: None,
         }
-    }
-
-    /// What the agent says or does, as against what the operator, the robot or the app says.
-    fn is_agents(&self) -> bool {
-        matches!(
-            self,
-            Self::Reply { .. }
-                | Self::Tool(_)
-                | Self::Image { .. }
-                | Self::Approval(_)
-                | Self::Ask(_)
-                | Self::Plan(_)
-                | Self::Job(_)
-        )
     }
 }
 
@@ -1053,22 +1024,6 @@ impl Chat {
             Item::Plan(p) if which(p) => Some(&mut **p),
             _ => None,
         })
-    }
-
-    /// What a pending approval would run, for a view beside the chat: a plan's steps one per
-    /// line, or the call's arguments.
-    pub fn details(&self, a: &Approval) -> String {
-        if let Some(p) = self.plan_for(a) {
-            return p
-                .steps
-                .iter()
-                .map(|s| format!("{} {}", s.id, s.summary))
-                .collect::<Vec<_>>()
-                .join("\n");
-        }
-        a.args["source"]
-            .as_str()
-            .map_or_else(|| view::pretty(&a.args), str::to_owned)
     }
 
     /// The plan an approval of `run_mission` refers to.

@@ -71,7 +71,11 @@ pub(crate) fn scan(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
         }
     }
     on.place(msg)?;
-    let colours = if bright { Colours::By(values) } else { Colours::One };
+    let colours = if bright {
+        Colours::By(values)
+    } else {
+        Colours::One
+    };
     put(on, look, Dots { at, colours });
     Ok(())
 }
@@ -102,7 +106,10 @@ struct Field {
 
 impl Field {
     fn named(msg: &Val, name: &str) -> Option<Self> {
-        let of = msg["fields"].list().iter().find(|f| f["name"].as_str() == Some(name))?;
+        let of = msg["fields"]
+            .list()
+            .iter()
+            .find(|f| f["name"].as_str() == Some(name))?;
         Some(Self {
             at: usize::try_from(of["offset"].as_u64()?).ok()?,
             kind: of["datatype"].as_u64()?,
@@ -125,7 +132,11 @@ impl Field {
             ($ty:ty, $size:literal) => {{
                 let mut raw = [0u8; $size];
                 raw.copy_from_slice(&point[self.at..self.at + $size]);
-                if big { <$ty>::from_be_bytes(raw) } else { <$ty>::from_le_bytes(raw) }
+                if big {
+                    <$ty>::from_be_bytes(raw)
+                } else {
+                    <$ty>::from_le_bytes(raw)
+                }
             }};
         }
         #[expect(
@@ -155,7 +166,8 @@ pub(crate) fn cloud(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
     let (step, row_step) = (size("point_step"), size("row_step"));
     let big = msg["is_bigendian"].as_bool().unwrap_or(false);
     let data = msg["data"].bytes();
-    let [Some(x), Some(y), Some(z)] = ["x", "y", "z"].map(|n| Field::named(msg, n)) else {
+    let axes = ["x", "y", "z"].map(|n| Field::named(msg, n));
+    let [Some(x), Some(y), Some(z)] = axes else {
         return Err(Blank::Nothing("a cloud without x, y and z".to_owned()));
     };
     let of_value = match look.style() {
@@ -167,7 +179,9 @@ pub(crate) fn cloud(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
     };
     let rgb = ["rgb", "rgba"].iter().find_map(|n| Field::named(msg, n));
     let rgb = rgb.filter(|_| look.style().is_empty() && !look.chosen);
-    let reach = [Some(x), Some(y), Some(z), of_value, rgb].into_iter().flatten();
+    let reach = [Some(x), Some(y), Some(z), of_value, rgb]
+        .into_iter()
+        .flatten();
     let least = reach.map(|f| f.at + f.size()).max().unwrap_or(0);
     let rows_fit = height == 0 || row_step * (height - 1) + step * width <= data.len();
     if step < least || !rows_fit {
@@ -177,7 +191,11 @@ pub(crate) fn cloud(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
     let every = total.div_ceil(MOST).max(1);
     let room = total / every + 1;
     let mut at = Vec::with_capacity(room);
-    let mut values = Vec::with_capacity(if rgb.is_none() && of_value.is_some() { room } else { 0 });
+    let mut values = Vec::with_capacity(if rgb.is_none() && of_value.is_some() {
+        room
+    } else {
+        0
+    });
     let mut own = Vec::with_capacity(if rgb.is_some() { room } else { 0 });
     for i in (0..total).step_by(every) {
         let from = (i / width) * row_step + (i % width) * step;
@@ -188,8 +206,13 @@ pub(crate) fn cloud(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
         }
         at.push(p);
         if let Some(rgb) = rgb {
-            let [b, g, r] = [point[rgb.at], point[rgb.at + 1], point[rgb.at + 2]];
-            own.push(rerun::Color::from_rgb(r, g, b));
+            // Blue, green, red: the packed number's low byte first.
+            let own_colour = &point[rgb.at..rgb.at + 3];
+            own.push(rerun::Color::from_rgb(
+                own_colour[2],
+                own_colour[1],
+                own_colour[0],
+            ));
         } else if let Some(field) = of_value {
             values.push(field.read(point, big));
         }
@@ -206,5 +229,8 @@ pub(crate) fn cloud(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
 
 /// The colour a cell's or a point's own four shares give.
 pub(crate) fn own_colours(v: &Val) -> Vec<rerun::Color> {
-    v.rows(["r", "g", "b", "a"]).into_iter().map(colour).collect()
+    v.rows(["r", "g", "b", "a"])
+        .into_iter()
+        .map(colour)
+        .collect()
 }

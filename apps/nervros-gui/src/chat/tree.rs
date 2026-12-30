@@ -129,7 +129,10 @@ fn steps(ui: &mut egui::Ui, p: &PlanCard) {
     let painter = ui.painter();
     if let (Some((first, _)), Some((last, _))) = (dots.first(), dots.last()) {
         let spine = [pos2(left, *first), pos2(left, *last)];
-        painter.set(line, egui::Shape::line_segment(spine, Stroke::new(2.0, theme::line())));
+        painter.set(
+            line,
+            egui::Shape::line_segment(spine, Stroke::new(2.0, theme::line())),
+        );
     }
     for (y, state) in dots {
         let centre = pos2(left, y);
@@ -183,15 +186,14 @@ pub(super) fn nodes(ui: &mut egui::Ui, p: &PlanCard, s: &PlannedStep) {
             let depth = rest.matches('/').count();
             let name = rest.rsplit('/').next().unwrap_or(rest).replace('_', " ");
             let size = vec2(ui.available_width(), 21.0);
-            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-            response
-                .on_hover_text(format!("{}: {}", n.path, n.status));
-            if !ui.is_rect_visible(rect) {
+            let (line, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+            response.on_hover_text(format!("{}: {}", n.path, n.status));
+            if !ui.is_rect_visible(line) {
                 continue;
             }
             #[expect(clippy::cast_precision_loss, reason = "a tree is a few levels deep")]
-            let x = rect.left() + 5.0 + 17.0 * depth as f32;
-            let y = rect.center().y;
+            let x = line.left() + 5.0 + 17.0 * depth as f32;
+            let y = line.center().y;
             let painter = ui.painter();
             if depth > 0 {
                 let edge = Stroke::new(1.4, theme::line());
@@ -209,7 +211,7 @@ pub(super) fn nodes(ui: &mut egui::Ui, p: &PlanCard, s: &PlannedStep) {
             let at = pos2(x + 11.0, y);
             painter.text(at, egui::Align2::LEFT_CENTER, name, theme::body(13.0), ink);
             painter.text(
-                pos2(rect.right(), y),
+                pos2(line.right(), y),
                 egui::Align2::RIGHT_CENTER,
                 seconds(took(p, n)),
                 theme::body(12.0),

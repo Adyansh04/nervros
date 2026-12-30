@@ -23,16 +23,10 @@ impl WorldEditor {
         };
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!busy, |ui| {
-                if ui
-                    .add_enabled(world.can_undo, kit::quiet("Undo"))
-                    .clicked()
-                {
+                if ui.add_enabled(world.can_undo, kit::quiet("Undo")).clicked() {
                     self.call(&ctx, Call::Command("undo", "undone"));
                 }
-                if ui
-                    .add_enabled(world.can_redo, kit::quiet("Redo"))
-                    .clicked()
-                {
+                if ui.add_enabled(world.can_redo, kit::quiet("Redo")).clicked() {
                     self.call(&ctx, Call::Command("redo", "redone"));
                 }
                 if ui.add(kit::quiet("Add object")).clicked() {
@@ -71,7 +65,7 @@ impl WorldEditor {
                 "Drop {} edits not saved, and read the saved world again?",
                 world.unsaved
             ));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.add(kit::primary("Reload")).clicked() {
                     self.confirm_reload = false;
                     self.call(
@@ -137,7 +131,7 @@ impl WorldEditor {
                 b.body(|ui| {
                     text_field(ui, "What it is", &mut self.form.label, &world.labels);
                     text_field(ui, "Name", &mut self.form.name, &[]);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let metres = |v| {
                             egui::DragValue::new(v)
                                 .speed(0.01)
@@ -152,7 +146,7 @@ impl WorldEditor {
                     });
                 });
                 b.foot(|ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let named = !self.form.label.trim().is_empty();
                         let ok = named && self.form.high > self.form.low;
                         if ui.add_enabled(ok, kit::primary("Add")).clicked() {
@@ -184,7 +178,7 @@ impl WorldEditor {
                     text_field(ui, "Name", &mut self.form.name, &[]);
                 });
                 b.foot(|ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let named = !self.form.label.trim().is_empty();
                         if ui.add_enabled(named, kit::primary("Split")).clicked() {
                             let op = json!({
@@ -213,9 +207,9 @@ impl WorldEditor {
                 ..Form::default()
             };
         }
-        let title = format!("O{id} {}", object.label);
+        let title = crate::audience::tagged(&format!("O{id}"), &object.label);
         let reasons = Self::suspicion(world, &picked).map_or(&[][..], |s| s.reasons.as_slice());
-        let (tone, word) = if object.state != "active" {
+        let (tone, stands) = if object.state != "active" {
             (Tone::Bad, object.state.as_str())
         } else if object.checked {
             (Tone::Good, "checked")
@@ -230,7 +224,7 @@ impl WorldEditor {
             ""
         };
         Boxed::new(("object", id), tone, &icons::MARK, &title)
-            .head(|h| h.about(about).chip(word, tone))
+            .head(|h| h.about(about).chip(stands, tone))
             .show(ui, |b| {
                 b.body(|ui| {
                     if object.crop
@@ -266,7 +260,7 @@ impl WorldEditor {
     fn object_fields(&mut self, ui: &mut egui::Ui, world: &World, object: &Object) {
         let (ctx, id) = (ui.ctx().clone(), object.id);
         text_field(ui, "What it is", &mut self.form.label, &world.labels);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             // An empty label would put the object back to the detector's votes: that has its
             // own button.
             let label_given = !self.form.label.trim().is_empty();
@@ -286,10 +280,7 @@ impl WorldEditor {
         });
         text_field(ui, "Name", &mut self.form.name, &[]);
         if ui
-            .add_enabled(
-                !self.form.name.trim().is_empty(),
-                kit::quiet("Set name"),
-            )
+            .add_enabled(!self.form.name.trim().is_empty(), kit::quiet("Set name"))
             .clicked()
         {
             let op = json!({"op": "name", "id": id, "name": self.form.name.trim()});
@@ -346,7 +337,7 @@ impl WorldEditor {
                 .find(|o| o.id == other)
                 .map_or("?", |o| o.label.as_str());
             ui.label(format!("Merge O{other} ({label}) into O{id}?"));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.add(kit::primary("Merge")).clicked() {
                     self.stop_mode();
                     let op = json!({"op": "merge", "into": id, "ids": [id, other]});
@@ -365,7 +356,7 @@ impl WorldEditor {
             "Delete O{id} ({}) for good? Remove keeps it, restorable.",
             object.label
         ));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.add(kit::primary("Delete")).clicked() {
                 self.confirm_delete = false;
                 self.edit(
@@ -399,11 +390,7 @@ impl WorldEditor {
             } else {
                 ("Mark checked", "checked")
             };
-            if ui
-                .add(kit::quiet(check))
-                .on_hover_text("C")
-                .clicked()
-            {
+            if ui.add(kit::quiet(check)).on_hover_text("C").clicked() {
                 let op = json!({"op": "check", "id": id, "checked": !object.checked});
                 self.edit(&ctx, op, format!("O{id} {done}"));
             }
@@ -431,14 +418,9 @@ impl WorldEditor {
                 ..Form::default()
             };
         }
-        let kind = if room.kind.is_empty() {
-            &room.name
-        } else {
-            &room.kind
-        };
-        let title = format!("{id} {kind}");
+        let title = crate::audience::tagged(&id, room.called());
         let suspicion = Self::suspicion(world, &picked);
-        let (tone, word) = if room.checked {
+        let (tone, stands) = if room.checked {
             (Tone::Good, "checked")
         } else if suspicion.is_some() {
             (Tone::Warn, "to review")
@@ -451,7 +433,7 @@ impl WorldEditor {
             format!("Typed by {}, {:.2}", room.type_source, room.type_confidence)
         };
         Boxed::new(("room", &id), tone, &icons::ROOM, &title)
-            .head(|h| h.about(typed).chip(word, tone))
+            .head(|h| h.about(typed).chip(stands, tone))
             .show(ui, |b| {
                 b.body(|ui| {
                     for reason in suspicion.iter().flat_map(|s| &s.reasons) {
@@ -501,11 +483,9 @@ impl WorldEditor {
         }
         let asked = group.show(ui, |ui| {
             if self.confirm_phantoms {
-                let what = format!(
-                    "{clean}? They stay in the file and each can be restored."
-                );
+                let what = format!("{clean}? They stay in the file and each can be restored.");
                 kit::empty(ui, &what);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.add(kit::primary("Remove them")).clicked() {
                         self.confirm_phantoms = false;
                         let why = "removed by hand: a likely phantom";
@@ -591,11 +571,12 @@ fn title_of(world: &World, picked: &Picked) -> String {
     match picked {
         Picked::Object(id) => {
             let object = world.objects.iter().find(|o| o.id == *id);
-            format!("O{id} {}", object.map_or("", |o| o.label.as_str()))
+            let label = object.map_or("", |o| o.label.as_str());
+            crate::audience::tagged(&format!("O{id}"), label)
         }
         Picked::Room(id) => {
             let room = world.rooms.iter().find(|r| r.id == *id);
-            format!("{id} {}", room.map_or("", |r| r.kind.as_str()))
+            crate::audience::tagged(id, room.map_or("", |r| r.called()))
         }
     }
 }

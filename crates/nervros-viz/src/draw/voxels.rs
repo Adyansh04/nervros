@@ -18,7 +18,10 @@ fn put(on: &Canvas<'_>, look: &Look, child: &str, cells: &[[i32; 3]], size: [f32
         #[expect(clippy::cast_precision_loss, reason = "a height in cells")]
         let heights: Vec<f32> = cells.iter().map(|c| c[2] as f32).collect();
         let (low, high) = spread(&heights);
-        heights.iter().map(|h| rainbow((h - low) / (high - low))).collect()
+        heights
+            .iter()
+            .map(|h| rainbow((h - low) / (high - low)))
+            .collect()
     };
     on.put(
         child,
@@ -50,7 +53,13 @@ pub(crate) fn voxel_grid(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
     on.place(msg)?;
     let corner = f32s(xyz(&msg["origin"]));
     on.put("cells", &rerun::Transform3D::from_translation(corner));
-    put(on, look, "cells/cubes", &cells, f32s(xyz(&msg["resolutions"])));
+    put(
+        on,
+        look,
+        "cells/cubes",
+        &cells,
+        f32s(xyz(&msg["resolutions"])),
+    );
     Ok(())
 }
 
@@ -119,7 +128,10 @@ impl<'a> Tree<'a> {
 
     /// An occupied leaf `up` levels over the finest, its corner's key at the finest level.
     fn leaf(&mut self, up: u32, key: [i32; 3]) {
-        if let Some(level) = usize::try_from(up).ok().and_then(|u| self.leaves.get_mut(u)) {
+        if let Some(level) = usize::try_from(up)
+            .ok()
+            .and_then(|u| self.leaves.get_mut(u))
+        {
             level.push(key.map(|k| (k - MIDDLE) >> up));
         }
     }
@@ -193,7 +205,11 @@ mod tests {
         let bits: u16 = 0b01 | (0b10 << 14);
         let [a, b] = bits.to_le_bytes();
         let leaves = Tree::new(&[a, b]).binary().unwrap();
-        assert_eq!(leaves[15], [[0, 0, 0]], "a leaf half the tree wide, from the middle up");
+        assert_eq!(
+            leaves[15],
+            [[0, 0, 0]],
+            "a leaf half the tree wide, from the middle up"
+        );
         assert_eq!(leaves.iter().map(Vec::len).sum::<usize>(), 1);
         assert!(Tree::new(&[a]).binary().is_none(), "cut short");
     }

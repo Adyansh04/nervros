@@ -114,12 +114,12 @@ pub fn editor(ui: &mut egui::Ui, salt: egui::Id, steps: &mut Vec<EditStep>) {
                 ui.horizontal(|ui| {
                     let label = RichText::new(name.replace('_', " ")).size(12.5);
                     let label = egui::Label::new(label.color(theme::dim())).truncate();
-                    ui.add_sized([96.0, 22.0], label);
+                    let label = ui.add_sized([96.0, 22.0], label);
                     let field = egui::TextEdit::singleline(value)
                         .id_salt(salt.with((i, name.as_str())))
                         .desired_width(f32::INFINITY)
                         .font(egui::TextStyle::Monospace);
-                    ui.add(field);
+                    ui.add(field).labelled_by(label.id);
                 });
             }
         });

@@ -119,8 +119,9 @@ pub(crate) fn bar(p: &PlanCard) -> Vec<(f32, Tone, f32)> {
         .collect()
 }
 
-/// `GoToPlace` as "Go to place".
-fn words(skill: &str) -> String {
+/// The name of a skill or a tool in words: `GoToPlace` as "Go to place", `list_places` as "list
+/// places".
+pub(super) fn words(skill: &str) -> String {
     let mut out = String::with_capacity(skill.len() + 4);
     for (n, c) in skill.chars().enumerate() {
         if c == '_' {
@@ -148,7 +149,12 @@ pub(crate) fn step_title(s: &PlannedStep) -> String {
     let name = words(&s.skill);
     s.args
         .iter()
-        .filter(|a| matches!(a.name.as_str(), "place" | "phrase" | "label" | "places" | "text"))
+        .filter(|a| {
+            matches!(
+                a.name.as_str(),
+                "place" | "phrase" | "label" | "places" | "text"
+            )
+        })
         .map(|a| a.value.replace('_', " "))
         .find(|v| !v.is_empty() && !is_id(v))
         .map_or_else(|| name.clone(), |what| format!("{name}: {what}"))
@@ -166,7 +172,7 @@ fn warnings(p: &PlanCard, s: &PlannedStep) -> Vec<String> {
     preview
         .chain(barely.map(|r| r.said.as_str()))
         .chain(concerns.map(|c| c.message.as_str()))
-        .map(unfenced)
+        .map(|said| crate::audience::steps(&unfenced(said)))
         .collect()
 }
 
@@ -175,7 +181,8 @@ fn warnings(p: &PlanCard, s: &PlannedStep) -> Vec<String> {
 fn step_about(p: &PlanCard, s: &PlannedStep, state: Step) -> LayoutJob {
     let mut job = LayoutJob::default();
     let plain = |colour| TextFormat::simple(theme::body(12.0), colour);
-    for (n, arg) in s.args.iter().enumerate() {
+    let told = s.args.iter().filter(|a| !crate::audience::hides(&a.value));
+    for (n, arg) in told.enumerate() {
         let lead = if n == 0 { 0.0 } else { 9.0 };
         job.append(&arg.name.replace('_', " "), lead, plain(theme::faint()));
         job.append(&arg.value, 4.0, plain(theme::dim()));
@@ -276,7 +283,9 @@ pub(super) fn step_row(ui: &mut egui::Ui, p: &PlanCard, n: usize, s: &PlannedSte
     // Its state is part of its name, so a step that starts opens, and one that ends well folds.
     let id = ("step", &p.hash, &s.id, format!("{state:?}"));
     let open = edge.is_some();
-    kit::fold(ui, id, head, Row::Own(edge), open, |ui| step_facts(ui, p, s));
+    kit::fold(ui, id, head, Row::Own(edge), open, |ui| {
+        step_facts(ui, p, s);
+    });
 }
 
 /// What is asked of the operator about a plan: the request, and how long an answer has.
@@ -325,6 +334,8 @@ pub fn plan_card(
                 });
             } else if running {
                 b.foot(|ui| running_foot(ui, p, can_pause, actions));
+            } else if p.finished.as_ref().is_some_and(|f| f.0 == Outcome::Success) {
+                b.foot(|ui| kept_foot(ui, p, actions));
             }
         });
     if let Some(key) = key {
@@ -361,10 +372,42 @@ fn plan_body(ui: &mut egui::Ui, p: &PlanCard) {
         } else {
             theme::bad()
         };
-        let text = RichText::new(super::capitalise(reason)).size(13.0).color(ink);
+        let text = RichText::new(super::capitalise(reason))
+            .size(13.0)
+            .color(ink);
         ui.add(egui::Label::new(text).wrap());
     }
     measured(ui, &p.measured);
+}
+
+/// A plan that worked can be kept: it is then a button over the message field.
+fn kept_foot(ui: &mut egui::Ui, p: &PlanCard, actions: &mut Vec<Action>) {
+    let id = egui::Id::new(("kept", &p.hash));
+    let kept: bool = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+    ui.horizontal(|ui| {
+        if kept {
+            ui.label(
+                RichText::new("★ Kept as a button")
+                    .size(13.0)
+                    .color(theme::kept()),
+            );
+            return;
+        }
+        let hint = "Keeps the plan under its name; it runs again at a press, once you approve it";
+        if ui
+            .add(kit::quiet("★ Keep as a button"))
+            .on_hover_text(hint)
+            .clicked()
+        {
+            actions.push(Action::Send(Command::Run {
+                tool: "plans".to_owned(),
+                args: serde_json::json!({
+                    "action": "save", "name": kept_name(&p.intent), "hash": p.hash,
+                }),
+            }));
+            ui.data_mut(|d| d.insert_temp(id, true));
+        }
+    });
 }
 
 /// Stop, and Pause where the executor can, while the mission runs.
@@ -407,6 +450,24 @@ fn measured(ui: &mut egui::Ui, lines: &[String]) {
     });
 }
 
+/// The name a plan is kept under: its intent, cut between words at 42 characters.
+pub(super) fn kept_name(intent: &str) -> String {
+    let mut name = String::new();
+    for word in intent.split_whitespace() {
+        if !name.is_empty() && name.chars().count() + word.chars().count() > 41 {
+            break;
+        }
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        name.push_str(word);
+    }
+    name.trim_end_matches(['.', ',', ';'])
+        .chars()
+        .take(60)
+        .collect()
+}
+
 /// `word` with its first letter in capitals, unless it begins with a name such as a model's id,
 /// `gemini-3.1-flash-lite`, which is written as it is.
 pub fn capitalise(word: &str) -> String {
@@ -425,6 +486,16 @@ pub fn capitalise(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_is_kept_under_whole_words_of_its_intent() {
+        assert_eq!(
+            kept_name("take the mug to the kitchen."),
+            "take the mug to the kitchen"
+        );
+        let long = kept_name("walk to the office and look for the red mug on the desk");
+        assert_eq!(long, "walk to the office and look for the red");
+    }
 
     #[test]
     fn a_skill_reads_as_words_and_an_id_is_no_name() {

@@ -69,7 +69,11 @@ impl Shape {
         let mesh = if sent.is_empty() {
             (!file.is_empty()).then(|| Mesh::File(file.to_owned(), own))
         } else {
-            Some(Mesh::Sent(file.to_owned(), Arc::new(sent.into_owned()), own))
+            Some(Mesh::Sent(
+                file.to_owned(),
+                Arc::new(sent.into_owned()),
+                own,
+            ))
         };
         let c = &m["color"];
         Self {
@@ -86,23 +90,38 @@ impl Shape {
 
 type Quat = rerun::Quaternion;
 
+type Points = Vec<[f32; 3]>;
+type Colours = Vec<rerun::Color>;
+/// Centres, half sizes, turns, colours.
+type Solids = (Points, Points, Vec<Quat>, Colours);
+/// Lengths, radii, centres, turns, colours.
+type Rods = (Vec<f32>, Vec<f32>, Points, Vec<Quat>, Colours);
+/// Origins, vectors, radii, colours.
+type Arrows = (Points, Points, Vec<f32>, Colours);
+
 /// Shapes of each sort, in the map, as the viewer takes them.
 #[derive(Debug, Default, PartialEq)]
 struct Batch {
-    /// Centres, half sizes, turns, colours.
-    boxes: (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<Quat>, Vec<rerun::Color>),
-    balls: (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<Quat>, Vec<rerun::Color>),
-    /// Lengths, radii, centres, turns, colours.
-    rods: (Vec<f32>, Vec<f32>, Vec<[f32; 3]>, Vec<Quat>, Vec<rerun::Color>),
-    /// Origins, vectors, radii, colours.
-    arrows: (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<f32>, Vec<rerun::Color>),
-    lines: (Vec<Vec<[f32; 3]>>, Vec<f32>, Vec<rerun::Color>),
-    dots: (Vec<[f32; 3]>, Vec<f32>, Vec<rerun::Color>),
-    words: (Vec<[f32; 3]>, Vec<String>, Vec<rerun::Color>),
+    boxes: Solids,
+    balls: Solids,
+    rods: Rods,
+    arrows: Arrows,
+    lines: (Vec<Points>, Vec<f32>, Colours),
+    dots: (Points, Vec<f32>, Colours),
+    words: (Points, Vec<String>, Colours),
     /// Corners, three for each face, and their colours.
-    faces: (Vec<[f32; 3]>, Vec<rerun::Color>),
+    faces: (Points, Colours),
     /// Meshes from files, each an entity of its own.
-    meshes: Vec<(Mesh, Transform, [f32; 3], rerun::Color)>,
+    meshes: Vec<Placed>,
+}
+
+/// A mesh where it stands.
+#[derive(Debug, Clone, PartialEq)]
+struct Placed {
+    mesh: Mesh,
+    at: Transform,
+    scale: [f32; 3],
+    tint: rerun::Color,
 }
 
 fn away(from: [f32; 3], to: [f32; 3]) -> [f32; 3] {
@@ -207,7 +226,12 @@ impl Batch {
                 let Some(mesh) = &shape.mesh else {
                     return false;
                 };
-                self.meshes.push((mesh.clone(), *at, shape.scale, shape.colour));
+                self.meshes.push(Placed {
+                    mesh: mesh.clone(),
+                    at: *at,
+                    scale: shape.scale,
+                    tint: shape.colour,
+                });
             }
             _ => return false,
         }
@@ -225,87 +249,87 @@ impl Batch {
                 what();
             }
         };
-        let b = &self.boxes;
-        send(*b != shown.boxes, b.0.is_empty(), "boxes", &|| {
-            let all = rerun::Boxes3D::from_centers_and_half_sizes(b.0.clone(), b.1.clone())
-                .with_quaternions(b.2.clone())
+        let of = &self.boxes;
+        send(*of != shown.boxes, of.0.is_empty(), "boxes", &|| {
+            let all = rerun::Boxes3D::from_centers_and_half_sizes(of.0.clone(), of.1.clone())
+                .with_quaternions(of.2.clone())
                 .with_fill_mode(solid)
-                .with_colors(b.3.clone());
+                .with_colors(of.3.clone());
             on.put("boxes", &all);
         });
-        let b = &self.balls;
-        send(*b != shown.balls, b.0.is_empty(), "balls", &|| {
-            let all = rerun::Ellipsoids3D::from_centers_and_half_sizes(b.0.clone(), b.1.clone())
-                .with_quaternions(b.2.clone())
+        let of = &self.balls;
+        send(*of != shown.balls, of.0.is_empty(), "balls", &|| {
+            let all = rerun::Ellipsoids3D::from_centers_and_half_sizes(of.0.clone(), of.1.clone())
+                .with_quaternions(of.2.clone())
                 .with_fill_mode(solid)
-                .with_colors(b.3.clone());
+                .with_colors(of.3.clone());
             on.put("balls", &all);
         });
-        let r = &self.rods;
-        send(*r != shown.rods, r.0.is_empty(), "rods", &|| {
-            let all = rerun::Cylinders3D::from_lengths_and_radii(r.0.clone(), r.1.clone())
-                .with_centers(r.2.clone())
-                .with_quaternions(r.3.clone())
+        let of = &self.rods;
+        send(*of != shown.rods, of.0.is_empty(), "rods", &|| {
+            let all = rerun::Cylinders3D::from_lengths_and_radii(of.0.clone(), of.1.clone())
+                .with_centers(of.2.clone())
+                .with_quaternions(of.3.clone())
                 .with_fill_mode(solid)
-                .with_colors(r.4.clone());
+                .with_colors(of.4.clone());
             on.put("rods", &all);
         });
-        let a = &self.arrows;
-        send(*a != shown.arrows, a.0.is_empty(), "arrows", &|| {
-            let all = rerun::Arrows3D::from_vectors(a.1.clone())
-                .with_origins(a.0.clone())
-                .with_radii(a.2.clone())
-                .with_colors(a.3.clone());
+        let of = &self.arrows;
+        send(*of != shown.arrows, of.0.is_empty(), "arrows", &|| {
+            let all = rerun::Arrows3D::from_vectors(of.1.clone())
+                .with_origins(of.0.clone())
+                .with_radii(of.2.clone())
+                .with_colors(of.3.clone());
             on.put("arrows", &all);
         });
-        let l = &self.lines;
-        send(*l != shown.lines, l.0.is_empty(), "lines", &|| {
-            let all = rerun::LineStrips3D::new(l.0.clone())
-                .with_radii(l.1.clone())
-                .with_colors(l.2.clone());
+        let of = &self.lines;
+        send(*of != shown.lines, of.0.is_empty(), "lines", &|| {
+            let all = rerun::LineStrips3D::new(of.0.clone())
+                .with_radii(of.1.clone())
+                .with_colors(of.2.clone());
             on.put("lines", &all);
         });
-        let d = &self.dots;
-        send(*d != shown.dots, d.0.is_empty(), "dots", &|| {
-            let all = rerun::Points3D::new(d.0.clone())
-                .with_radii(d.1.clone())
-                .with_colors(d.2.clone());
+        let of = &self.dots;
+        send(*of != shown.dots, of.0.is_empty(), "dots", &|| {
+            let all = rerun::Points3D::new(of.0.clone())
+                .with_radii(of.1.clone())
+                .with_colors(of.2.clone());
             on.put("dots", &all);
         });
-        let w = &self.words;
-        send(*w != shown.words, w.0.is_empty(), "words", &|| {
-            let all = rerun::Points3D::new(w.0.clone())
+        let of = &self.words;
+        send(*of != shown.words, of.0.is_empty(), "words", &|| {
+            let all = rerun::Points3D::new(of.0.clone())
                 .with_radii([0.01])
-                .with_labels(w.1.iter().map(String::as_str))
+                .with_labels(of.1.iter().map(String::as_str))
                 .with_show_labels(true)
-                .with_colors(w.2.clone());
+                .with_colors(of.2.clone());
             on.put("words", &all);
         });
-        let f = &self.faces;
-        send(*f != shown.faces, f.0.is_empty(), "faces", &|| {
-            let all = rerun::Mesh3D::new(f.0.clone()).with_vertex_colors(f.1.clone());
+        let of = &self.faces;
+        send(*of != shown.faces, of.0.is_empty(), "faces", &|| {
+            let all = rerun::Mesh3D::new(of.0.clone()).with_vertex_colors(of.1.clone());
             on.put("faces", &all);
         });
         let mut missing = None;
-        for (n, (mesh, at, scale, tint)) in self.meshes.iter().enumerate() {
+        for (n, new) in self.meshes.iter().enumerate() {
             let child = format!("meshes/{n}");
-            let before = shown.meshes.get(n);
-            if before.is_none_or(|b| b.0 != *mesh || b.3 != *tint) {
-                match files.read(mesh) {
+            let old = shown.meshes.get(n);
+            if old.is_none_or(|old| old.mesh != new.mesh || old.tint != new.tint) {
+                match files.read(&new.mesh) {
                     Some(asset) => {
-                        let own = matches!(mesh, Mesh::File(_, true) | Mesh::Sent(_, _, true));
+                        let own = matches!(new.mesh, Mesh::File(_, true) | Mesh::Sent(_, _, true));
                         let asset = if own {
                             asset
                         } else {
-                            asset.with_albedo_factor(tint.0)
+                            asset.with_albedo_factor(new.tint.0)
                         };
                         on.put(&child, &asset);
                     }
-                    None => missing = missing.or_else(|| Some(mesh.name())),
+                    None => missing = missing.or_else(|| Some(new.mesh.name())),
                 }
             }
-            if before.is_none_or(|b| b.1 != *at || b.2 != *scale) {
-                on.put(&child, &transform(at).with_scale(*scale));
+            if old != Some(new) {
+                on.put(&child, &transform(&new.at).with_scale(new.scale));
             }
         }
         for n in self.meshes.len()..shown.meshes.len() {
@@ -369,10 +393,15 @@ pub(crate) fn on_disk(name: &str) -> Option<std::path::PathBuf> {
             .map(|v| std::env::split_paths(&v).collect())
             .unwrap_or_default()
     };
-    let sources = folders("ROS_PACKAGE_PATH").into_iter().map(|p| p.join(package));
+    let sources = folders("ROS_PACKAGE_PATH")
+        .into_iter()
+        .map(|p| p.join(package));
     let shares = folders("AMENT_PREFIX_PATH");
     let shares = shares.into_iter().map(|p| p.join("share").join(package));
-    sources.chain(shares).map(|p| p.join(rest)).find(|p| p.is_file())
+    sources
+        .chain(shares)
+        .map(|p| p.join(rest))
+        .find(|p| p.is_file())
 }
 
 /// A marker that is there now.
@@ -511,6 +540,7 @@ struct Interactive {
     files: Files,
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "as every drawer is made")]
 pub(crate) fn interactive(look: Look) -> Box<dyn Draw> {
     let server = look.topic.trim_end_matches("/update").to_owned();
     Box::new(Interactive {
@@ -658,7 +688,7 @@ impl Scene {
             }
             MOVE => {
                 if let Some(known) = self.objects.get_mut(id) {
-                    known.frame = frame_of(o).to_owned();
+                    frame_of(o).clone_into(&mut known.frame);
                     known.pose = pose(&o["pose"]);
                 }
             }
@@ -734,10 +764,6 @@ impl Scene {
         self.shown = batch;
         blank
     }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.objects.is_empty()
-    }
 }
 
 /// An object's boxes, spheres, cylinders, cones and meshes, each as a marker's shape at its pose.
@@ -754,9 +780,7 @@ fn solids(o: &Val) -> Vec<(Shape, Transform)> {
         let (kind, scale) = match p["type"].as_i64() {
             Some(kind::CUBE) => (kind::CUBE, size),
             Some(kind::SPHERE) => (kind::SPHERE, [2.0 * size[0]; 3]),
-            Some(kind::CYLINDER | 4) => {
-                (kind::CYLINDER, [2.0 * size[1], 2.0 * size[1], size[0]])
-            }
+            Some(kind::CYLINDER | 4) => (kind::CYLINDER, [2.0 * size[1], 2.0 * size[1], size[0]]),
             _ => continue,
         };
         let shape = Shape {
@@ -820,7 +844,9 @@ mod tests {
     use super::*;
 
     fn stream() -> rerun::RecordingStream {
-        rerun::RecordingStreamBuilder::new("test").buffered().unwrap()
+        rerun::RecordingStreamBuilder::new("test")
+            .buffered()
+            .unwrap()
     }
 
     fn canvas<'a>(
@@ -867,7 +893,10 @@ mod tests {
             marker("room_areas", 1, kind::CUBE_LIST), marker("names", 2, kind::TEXT_VIEW_FACING)]});
         assert_eq!(m.draw(&on, Val::from(&msg)), Ok(()));
         assert_eq!((m.shown.rods.0.len(), m.shown.words.0.len()), (1, 1));
-        assert!(m.shown.boxes.0.is_empty(), "a namespace that was not asked for");
+        assert!(
+            m.shown.boxes.0.is_empty(),
+            "a namespace that was not asked for"
+        );
         let again = json!({"markers": [{"action": 3}, marker("viewpoint", 5, kind::SPHERE)]});
         assert_eq!(m.draw(&on, Val::from(&again)), Ok(()));
         assert!(m.shown.rods.0.is_empty() && m.shown.balls.0.len() == 1);
@@ -881,10 +910,17 @@ mod tests {
         let mut m = all(&[]);
         let msg = json!({"markers": [marker("a", 1, kind::CUBE)]});
         let on = canvas(&rec, &place);
-        assert!(matches!(m.draw(&on, Val::from(&msg)), Err(Blank::NoTransform(_))));
+        assert!(matches!(
+            m.draw(&on, Val::from(&msg)),
+            Err(Blank::NoTransform(_))
+        ));
         known.set(true);
         m.tick(&on);
-        assert_eq!(m.shown.boxes.0, [[1.0, 2.0, 0.0]], "drawn once its frame is known");
+        assert_eq!(
+            m.shown.boxes.0,
+            [[1.0, 2.0, 0.0]],
+            "drawn once its frame is known"
+        );
         known.set(false);
         m.tick(&on);
         assert_eq!(m.shown.boxes.0.len(), 1);
@@ -899,7 +935,11 @@ mod tests {
         let mut short = marker("", 2, kind::SPHERE);
         short["lifetime"] = json!({"sec": 0, "nanosec": 1_000_000});
         for one in [marker("", 1, kind::SPHERE), short] {
-            assert_eq!(m.draw(&on, Val::from(&one)), Ok(()), "a topic of single markers");
+            assert_eq!(
+                m.draw(&on, Val::from(&one)),
+                Ok(()),
+                "a topic of single markers"
+            );
         }
         assert_eq!(m.live.len(), 2);
         std::thread::sleep(Duration::from_millis(3));
@@ -948,7 +988,8 @@ mod tests {
                 "primitives": [cube], "primitive_poses": [{"position": {"x": 0.0, "y": 0.0, "z": 0.8}}]})
         };
         let mut scene = Scene::new();
-        let whole = json!({"is_diff": false, "world": {"collision_objects": [object("Box 1", 1.0, 0)]}});
+        let whole =
+            json!({"is_diff": false, "world": {"collision_objects": [object("Box 1", 1.0, 0)]}});
         assert_eq!(scene.draw(&on, Val::from(&whole)), Ok(()));
         assert_eq!(scene.shown.boxes.0, [[1.0, 0.0, 0.8]]);
         assert_eq!(scene.shown.boxes.1, [[0.15, 0.1, 0.05]]);
@@ -956,8 +997,12 @@ mod tests {
             "robot_state": {"attached_collision_objects": [{"object": object("Mug", 0.0, 0)}]}});
         assert_eq!(scene.draw(&on, Val::from(&moved)), Ok(()));
         assert_eq!(scene.shown.boxes.0.len(), 2);
-        assert_ne!(scene.shown.boxes.3[0], scene.shown.boxes.3[1], "what is held stands out");
-        let gone = json!({"is_diff": true, "world": {"collision_objects": [object("Box 1", 0.0, 1)]}});
+        assert_ne!(
+            scene.shown.boxes.3[0], scene.shown.boxes.3[1],
+            "what is held stands out"
+        );
+        let gone =
+            json!({"is_diff": true, "world": {"collision_objects": [object("Box 1", 0.0, 1)]}});
         assert_eq!(scene.draw(&on, Val::from(&gone)), Ok(()));
         assert_eq!(scene.shown.boxes.0.len(), 1);
     }
@@ -973,11 +1018,15 @@ mod tests {
             shown: Batch::default(),
             files: Files::default(),
         };
-        let control = |mode: u64| json!({"orientation": {"w": 1.0}, "interaction_mode": mode, "markers": []});
+        let control =
+            |mode: u64| json!({"orientation": {"w": 1.0}, "interaction_mode": mode, "markers": []});
         let msg = json!({"markers": [{"header": {"frame_id": "map"}, "name": "a", "scale": 1.0,
             "pose": {}, "controls": [control(3), control(5), control(2)]}]});
         assert_eq!(drawer.draw(&on, Val::from(&msg)), Ok(()));
-        assert_eq!((drawer.shown.arrows.0.len(), drawer.shown.lines.0.len()), (2, 1));
+        assert_eq!(
+            (drawer.shown.arrows.0.len(), drawer.shown.lines.0.len()),
+            (2, 1)
+        );
         let erased = json!({"erases": ["a"]});
         assert_eq!(drawer.draw(&on, Val::from(&erased)), Ok(()));
         assert!(drawer.shown.arrows.0.is_empty());

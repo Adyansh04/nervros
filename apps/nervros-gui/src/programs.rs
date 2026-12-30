@@ -35,7 +35,8 @@ pub fn show(
         .filter(|j| j.kind == JobKind::Program && j.state == JobState::Running)
         .collect();
     let kept = store.list();
-    let group = Group::new(&icons::PROGRAM, Tone::Mind, "Programs").count(running.len() + kept.len());
+    let group =
+        Group::new(&icons::PROGRAM, Tone::Mind, "Programs").count(running.len() + kept.len());
     group.show(ui, |ui| {
         if kept.is_empty() && running.is_empty() {
             kit::empty(
@@ -77,7 +78,10 @@ pub fn show(
                 facts: tried.map(|w| ("Tried", w.said)).into_iter().collect(),
                 code: &program.source,
                 actions: vec![
-                    ("Run", "You approve it, with what it may run, before it starts"),
+                    (
+                        "Run",
+                        "You approve it, with what it may run, before it starts",
+                    ),
                     ("Forget", "Ask to forget it"),
                 ],
                 ..Tile::default()
@@ -144,11 +148,11 @@ mod tests {
             .unwrap();
         let trials = Trials::new(nervros_core::memory::Store::in_memory().unwrap()).unwrap();
         let mut harness = crate::testkit::harness(egui::vec2(380.0, 300.0), move |ui| {
-                egui::Frame::new()
-                    .fill(theme::pan())
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| show(ui, &store, &trials, &jobs, &mut Vec::new()));
-            });
+            egui::Frame::new()
+                .fill(theme::pan())
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| show(ui, &store, &trials, &jobs, &mut Vec::new()));
+        });
         harness.run_steps(2);
         harness.fit_contents();
         crate::testkit::compare(

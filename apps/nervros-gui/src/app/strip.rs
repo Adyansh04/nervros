@@ -6,8 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nervros_viz::signals::{Group as Of, Series};
 use rerun::external::egui::{
-    self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, Sense,
-    Stroke, StrokeKind, WidgetInfo, WidgetType, pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, WidgetInfo, WidgetType, pos2, vec2,
 };
 
 use super::Gui;
@@ -26,7 +26,6 @@ const SHOWN_S: f64 = 3600.0;
 const PLOT_S: f64 = 120.0;
 /// Points of a curve at most: about one for each two pixels.
 const CURVE: usize = 240;
-const LINE: f32 = 25.0;
 
 /// What the strip shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,12 +76,28 @@ fn curve_colour(n: usize) -> Color32 {
 /// A value as people read it, with as many digits as say something.
 fn value(v: f32) -> String {
     let size = v.abs();
+    // What rounds to nothing has no sign.
+    let v = if size < 0.005 { 0.0 } else { v };
     if size >= 100.0 || (v.fract().abs() < 1e-4 && size >= 10.0) {
         format!("{v:.0}")
     } else if size >= 10.0 {
         format!("{v:.1}")
     } else {
         format!("{v:.2}")
+    }
+}
+
+/// What the operator looks for among the topics.
+#[derive(Debug, Default)]
+pub(super) struct TopicSearch {
+    words: String,
+    /// The field gets the keyboard once it shows.
+    starts: bool,
+}
+
+impl TopicSearch {
+    pub(super) fn start(&mut self) {
+        self.starts = true;
     }
 }
 
@@ -120,10 +135,9 @@ impl Gui {
         kit::divider(ui, theme::line());
         // Only while it shows are the robot's topics read.
         self.bridge.topics.open(self.strip == Tab::Topics);
-        let margin = Margin::symmetric(11, 9);
-        Frame::new().inner_margin(margin).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_height(ui.available_height());
+        kit::within(ui, |ui| {
+            let inside = ui.max_rect().shrink2(vec2(11.0, 9.0));
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(inside));
             match self.strip {
                 Tab::Mission => self.steps_in_time(ui),
                 Tab::Agent => self.timeline.slim(ui),
@@ -142,37 +156,61 @@ impl Gui {
             .layout(Layout::left_to_right(Align::Center));
         let mut ui = ui.new_child(place);
         ui.spacing_mut().item_spacing.x = 0.0;
-        for (tab, name) in Tab::ALL {
+        // What only an operator reads stays away from an audience.
+        let hidden = |tab: Tab| theme::presenting() && matches!(tab, Tab::Agent | Tab::Topics);
+        let tabs: Vec<_> = Tab::ALL
+            .into_iter()
+            .filter(|(tab, _)| !hidden(*tab))
+            .collect();
+        let names: Vec<_> = tabs
+            .iter()
+            .map(|(tab, name)| {
+                let on = self.strip == *tab;
+                let font = if on {
+                    theme::bold(13.0)
+                } else {
+                    theme::body(13.0)
+                };
+                ui.painter()
+                    .layout_no_wrap((*name).to_owned(), font, theme::text())
+            })
+            .collect();
+        // Closer together in a narrow window, so that the last one is still whole.
+        let taken: f32 = names.iter().map(|n| n.size().x).sum();
+        #[expect(clippy::cast_precision_loss, reason = "six tabs")]
+        let spare = (ui.available_width() - 34.0 - taken) / tabs.len().max(1) as f32;
+        let apart = spare.clamp(6.0, 20.0);
+        for ((tab, name), text) in tabs.into_iter().zip(names) {
             let on = self.strip == tab;
-            let font = if on { theme::bold(13.0) } else { theme::body(13.0) };
-            let text = ui
-                .painter()
-                .layout_no_wrap(name.to_owned(), font, theme::text());
-            let size = vec2(text.size().x + 20.0, HEAD);
+            let size = vec2(text.size().x + apart, HEAD);
             let (at, response) = ui.allocate_exact_size(size, Sense::click());
-            response.widget_info(|| {
-                WidgetInfo::selected(WidgetType::Button, true, on, name)
-            });
+            response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, on, name));
             let ink = if on || response.hovered() {
                 theme::text()
             } else {
                 theme::dim()
             };
             let left = at.center() - text.size() / 2.0;
-            ui.painter().galley_with_override_text_color(left, text, ink);
+            ui.painter()
+                .galley_with_override_text_color(left, text, ink);
             if on {
                 let line = Rect::from_min_max(
-                    pos2(at.left() + 8.0, at.bottom() - 2.0),
-                    pos2(at.right() - 8.0, at.bottom()),
+                    pos2(at.left() + apart * 0.4, at.bottom() - 2.0),
+                    pos2(at.right() - apart * 0.4, at.bottom()),
                 );
                 ui.painter().rect_filled(line, 1, theme::accent());
             }
             if response.clicked() {
                 self.strip = tab;
+                if tab == Tab::Topics {
+                    self.topic_search.start();
+                }
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if kit::icon_button(ui, &icons::DOWN, "Hide the strip").clicked() {
+            let hide = kit::icon_button(ui, &icons::DOWN, "Hide the strip");
+            super::keys::mark(ui.ctx(), hide.rect, "Ctrl+Shift+J");
+            if hide.clicked() {
                 self.strip_open = false;
             }
         });
@@ -205,7 +243,10 @@ impl Gui {
         };
         painter.rect_filled(button, 6, fill);
         painter.circle_filled(pos2(button.left() + 10.0, button.center().y), 3.5, dot);
-        let at = pos2(button.left() + 18.0, button.center().y - text.size().y / 2.0);
+        let at = pos2(
+            button.left() + 18.0,
+            button.center().y - text.size().y / 2.0,
+        );
         painter.galley(at, text, ink);
         let track = Rect::from_min_max(
             pos2(button.right() + 14.0, rect.top()),
@@ -232,7 +273,13 @@ impl Gui {
         painter.circle_filled(pos2(x(shown), y), 5.5, theme::text());
         let label = clock::second(time(shown));
         let right = pos2(rect.right() - 10.0, y);
-        painter.text(right, Align2::RIGHT_CENTER, label, theme::body(12.0), theme::dim());
+        painter.text(
+            right,
+            Align2::RIGHT_CENTER,
+            label,
+            theme::body(12.0),
+            theme::dim(),
+        );
         let drag = ui.interact(track, ui.id().with("time"), Sense::click_and_drag());
         drag.widget_info(|| WidgetInfo::slider(true, shown, "Time"));
         let hovered = drag.hover_pos().or_else(|| drag.interact_pointer_pos());
@@ -264,7 +311,10 @@ impl Gui {
     /// Each step of the newest plan as a bar where it ran, or where it would.
     fn steps_in_time(&mut self, ui: &mut egui::Ui) {
         let Some(p) = self.chat.latest_plan() else {
-            kit::empty(ui, "A mission's steps show here in time, from when it is planned.");
+            kit::empty(
+                ui,
+                "A mission's steps show here in time, from when it is planned.",
+            );
             return;
         };
         let rows = p.lanes();
@@ -308,7 +358,11 @@ impl Gui {
                     painter.galley(at, text, theme::text());
                 }
                 if n + 1 < rows.len() {
-                    painter.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::line()));
+                    painter.hline(
+                        rect.x_range(),
+                        rect.bottom(),
+                        Stroke::new(1.0, theme::line()),
+                    );
                 }
                 response.on_hover_text(&row.about);
             }
@@ -332,7 +386,10 @@ impl Gui {
                         return;
                     }
                     any = true;
-                    plot_grid(ui, all, (from, to), cursor);
+                    // What the robot does before how its cameras send.
+                    let mut all = all.to_vec();
+                    all.sort_by_key(|s| s.unit == "Hz");
+                    plot_grid(ui, &all, (from, to), cursor);
                 });
             }
         });
@@ -359,13 +416,17 @@ impl Gui {
             let width = 260.0_f32.min(ui.available_width() * 0.5);
             ui.allocate_ui(vec2(width, 26.0), |ui| {
                 let id = egui::Id::new("nervros_topic_search");
-                kit::field(ui, id, "Find a topic or a type", &mut self.topic_words);
+                let search = &mut self.topic_search;
+                let field = kit::field(ui, id, "Find a topic or a type", &mut search.words);
+                if std::mem::take(&mut search.starts) {
+                    field.request_focus();
+                }
             });
             let count = format!("{} topics", all.len());
             ui.label(RichText::new(count).size(12.5).color(theme::dim()));
         });
         ui.add_space(6.0);
-        let words = self.topic_words.to_lowercase();
+        let words = self.topic_search.words.to_lowercase();
         let found: Vec<_> = all
             .iter()
             .filter(|t| {
@@ -442,7 +503,14 @@ fn plot_grid(ui: &mut egui::Ui, all: &[&Series], (from, to): (f64, f64), cursor:
             let at = Rect::from_min_size(pos2(x, rect.top()), vec2(each, height));
             x += each + GAP;
             if ui.is_rect_visible(at) {
-                plot_box(ui, at, series, curve_colour(r * across + c), (from, to), cursor);
+                plot_box(
+                    ui,
+                    at,
+                    series,
+                    curve_colour(r * across + c),
+                    (from, to),
+                    cursor,
+                );
             }
         }
         ui.add_space(GAP);
@@ -462,7 +530,9 @@ fn plot_box(
     let corners = CornerRadius::same(theme::RADIUS - 1);
     painter.rect(rect, corners, theme::card(), line, StrokeKind::Inside);
     let curve = series.between(from, to, CURVE);
-    let (low, high) = curve.iter().fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p.1), h.max(p.1)));
+    let (low, high) = curve
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p.1), h.max(p.1)));
     let shown = cursor.map_or_else(|| series.last(), |at| series.at(at));
     let top = rect.top() + 16.0;
     let dot = Rect::from_center_size(pos2(rect.left() + 14.0, top), vec2(9.0, 9.0));
@@ -474,7 +544,10 @@ fn plot_box(
         (&series.unit, theme::body(12.0), theme::dim()),
     ]);
     let unit = kit::cut(ui, unit, rect.width() * 0.6, 1);
-    let at = pos2(rect.right() - 10.0 - unit.size().x, top - unit.size().y / 2.0);
+    let at = pos2(
+        rect.right() - 10.0 - unit.size().x,
+        top - unit.size().y / 2.0,
+    );
     let room = at.x - rect.left() - 32.0;
     painter.galley(at, unit, theme::text());
     let name = kit::job(&[(&series.name, theme::body(12.5), theme::dim())]);
@@ -488,23 +561,37 @@ fn plot_box(
     if low <= high {
         let range = format!("{} to {}", value(low), value(high));
         let left = pos2(rect.left() + 10.0, y);
-        painter.text(left, Align2::LEFT_CENTER, range, small.clone(), theme::dim());
+        painter.text(
+            left,
+            Align2::LEFT_CENTER,
+            range,
+            small.clone(),
+            theme::dim(),
+        );
     }
     let right = pos2(rect.right() - 10.0, y);
     painter.text(right, Align2::RIGHT_CENTER, "2 min", small, theme::dim());
-    let area = Rect::from_min_max(
+    let inside = Rect::from_min_max(
         pos2(rect.left() + 1.0, rect.top() + 33.0),
         pos2(rect.right() - 1.0, foot - 1.0),
     );
-    // A flat line in the middle would read as a value of its own: some room about it.
-    let spare = ((high - low) * 0.08).max(high.abs() * 0.02).max(1e-3);
-    kit::points_at(ui, area, &curve, [low - spare, high + spare], colour);
+    let margin = room_about(low, high);
+    kit::points_at(ui, inside, &curve, [low - margin, high + margin], colour);
     if let Some(cursor) = cursor {
         #[expect(clippy::cast_possible_truncation, reason = "a share of 1")]
         let share = ((cursor - from) / (to - from)).clamp(0.0, 1.0) as f32;
-        let x = area.left() + share * area.width();
-        painter.vline(x, area.y_range(), Stroke::new(1.5, theme::text()));
+        let x = inside.left() + share * inside.width();
+        painter.vline(x, inside.y_range(), Stroke::new(1.5, theme::text()));
     }
+}
+
+/// How much room a curve from `low` to `high` has under and over it. One that hardly moves, as the
+/// noise of a robot that stands, stays a nearly flat line rather than fill its box.
+fn room_about(low: f32, high: f32) -> f32 {
+    /// The least a box spans: some twenty times the last digit it is told with.
+    const SPAN: f32 = 0.2;
+    let span = SPAN.max(high.abs().max(low.abs()) * 0.04);
+    ((high - low) * 0.08).max((span - (high - low)) / 2.0)
 }
 
 /// One topic in a line: its name and type, how often it comes and how much, and whether it is
@@ -536,10 +623,22 @@ fn topic_row(
     };
     let width = rect.width();
     let names = width * 0.36;
-    left(rect.left() + 8.0, &topic.name, theme::body(13.0), theme::text(), names - 16.0);
+    left(
+        rect.left() + 8.0,
+        &topic.name,
+        theme::body(13.0),
+        theme::text(),
+        names - 16.0,
+    );
     let types = (width - names - 300.0).max(60.0);
     let short = topic.msg_type.replace("/msg/", "/");
-    left(rect.left() + names, &short, theme::mono(11.5), theme::dim(), types - 10.0);
+    left(
+        rect.left() + names,
+        &short,
+        theme::mono(11.5),
+        theme::dim(),
+        types - 10.0,
+    );
     let mut x = rect.left() + names + types;
     if let Some(rate) = rate {
         let hz = if rate.hz() > 0.0 {

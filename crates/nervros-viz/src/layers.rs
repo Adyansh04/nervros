@@ -2,6 +2,7 @@
 //! comes in, and why one is not on the map.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,9 @@ struct Entry {
 /// A layer as the window lists it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LayerState {
+    /// What the list calls it.
     pub name: String,
+    /// Whether it is on.
     pub shown: bool,
     /// The topic it draws, for a layer that draws one topic.
     pub topic: Option<String>,
@@ -43,9 +46,20 @@ pub struct Layers {
     list: Mutex<Vec<Entry>>,
     /// Counts the switches made, so that a layer's task starts and stops at once.
     switched: watch::Sender<u64>,
+    /// The labels leave the world model's ids out, as before an audience.
+    plain: AtomicBool,
 }
 
 impl Layers {
+    /// Leaves the ids out of the labels on the map, or puts them back, from the next message on.
+    pub fn plain(&self, on: bool) {
+        self.plain.store(on, Ordering::Relaxed);
+    }
+
+    pub(super) fn without_ids(&self) -> bool {
+        self.plain.load(Ordering::Relaxed)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Vec<Entry>> {
         lock(&self.list)
     }
@@ -87,7 +101,11 @@ impl Layers {
         let now = Instant::now();
         let list = self.lock();
         let state = |e: &Entry| {
-            let counted = e.came.iter().filter(|at| now.duration_since(**at) < COUNTED).count();
+            let counted = e
+                .came
+                .iter()
+                .filter(|at| now.duration_since(**at) < COUNTED)
+                .count();
             #[expect(clippy::cast_precision_loss, reason = "messages in a few seconds")]
             let hz = counted as f32 / COUNTED.as_secs_f32();
             LayerState {
@@ -255,7 +273,10 @@ mod tests {
         layers.add_topic("Plan", (Some("/plan"), Some("Navigation")), true);
         let mut switched = layers.switched();
         layers.came("Plan");
-        layers.tell("Plan", Some("TF does not place `odom` on the map".to_owned()));
+        layers.tell(
+            "Plan",
+            Some("TF does not place `odom` on the map".to_owned()),
+        );
         let state = &layers.states()[0];
         assert!(state.hz.is_some_and(|hz| hz > 0.0) && state.note.is_some());
         assert_eq!(state.group.as_deref(), Some("Navigation"));
@@ -264,6 +285,9 @@ mod tests {
         assert!(switched.has_changed().unwrap());
         switched.mark_unchanged();
         let state = &layers.states()[0];
-        assert_eq!((state.shown, state.hz, state.note.clone()), (false, None, None));
+        assert_eq!(
+            (state.shown, state.hz, state.note.clone()),
+            (false, None, None)
+        );
     }
 }

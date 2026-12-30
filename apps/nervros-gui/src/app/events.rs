@@ -86,10 +86,16 @@ impl Events {
     /// colour.
     pub fn marks(&self) -> impl Iterator<Item = (f64, Color32)> + '_ {
         let marked = |l: &&Logged| l.problem || MARKED.contains(&l.kind.as_str());
-        self.lines
-            .iter()
-            .filter(marked)
-            .map(|l| (l.at_s, if l.kind == "user" { theme::accent() } else { l.colour() }))
+        self.lines.iter().filter(marked).map(|l| {
+            (
+                l.at_s,
+                if l.kind == "user" {
+                    theme::accent()
+                } else {
+                    l.colour()
+                },
+            )
+        })
     }
 
     /// What happened nearest to `at_s`, no more than `within` seconds away.
@@ -106,7 +112,10 @@ impl Events {
     /// Every event in one line, for the strip: only those on screen are laid out.
     pub fn slim(&self, ui: &mut egui::Ui) {
         if self.lines.is_empty() {
-            kit::empty(ui, "What the agent calls and what comes of it shows here, newest first.");
+            kit::empty(
+                ui,
+                "What the agent calls and what comes of it shows here, newest first.",
+            );
             return;
         }
         let height = 24.0;
@@ -458,12 +467,18 @@ fn minute_box(ui: &mut egui::Ui, events: &[&Logged], n: usize) {
         .count(events.len())
         .dots(events.iter().map(|e| e.colour()).take(DOTS).collect());
     // The latest few open, the rest a click away.
-    kit::list_box(ui, ("minute", first.minute(), events.len() == 1), head, n < OPEN, |ui| {
-        for event in events {
-            kit::divider(ui, theme::line());
-            line(ui, event);
-        }
-    });
+    kit::list_box(
+        ui,
+        ("minute", first.minute(), events.len() == 1),
+        head,
+        n < OPEN,
+        |ui| {
+            for event in events {
+                kit::divider(ui, theme::line());
+                line(ui, event);
+            }
+        },
+    );
 }
 
 /// One event in one row: when, what kind, what it says, the rest on hover.
@@ -496,12 +511,9 @@ fn line(ui: &mut egui::Ui, event: &Logged) {
     let width = ui.available_width();
     let colour = event.colour();
     let kinds = KINDS.min(width * 0.36);
-    let kind = ui.painter().layout(
-        event.kind.clone(),
-        theme::bold(12.5),
-        colour,
-        kinds - 22.0,
-    );
+    let kind = ui
+        .painter()
+        .layout(event.kind.clone(), theme::bold(12.5), colour, kinds - 22.0);
     let said = short(&event.summary, 280);
     let ink = theme::text();
     let said = ui
@@ -513,9 +525,7 @@ fn line(ui: &mut egui::Ui, event: &Logged) {
         return;
     }
     let label = format!("{} {} {}", event.at, event.kind, event.summary);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
     let painter = ui.painter();
     if response.hovered() {
         painter.rect_filled(rect, 0, theme::mix(theme::text(), theme::card(), 0.04));
@@ -617,11 +627,11 @@ mod tests {
             line.at = "09:41:07".to_owned();
         }
         let mut harness = crate::testkit::harness(egui::vec2(340.0, 520.0), move |ui| {
-                Frame::new()
-                    .fill(theme::pan())
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| events.show(ui));
-            });
+            Frame::new()
+                .fill(theme::pan())
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| events.show(ui));
+        });
         harness.run_steps(2);
         harness.fit_contents();
         crate::testkit::compare(

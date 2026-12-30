@@ -6,6 +6,7 @@
 //! a dropped link stops the robot too.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,18 +30,18 @@ pub type Pose = (f64, f64, f64);
 #[derive(Debug, Default, Clone)]
 pub struct Status {
     /// The executor's `RobotState`.
-    pub state: Option<Value>,
+    pub state: Option<Arc<Value>>,
     /// The hands it speaks of.
     pub hands: Hands,
     pub pose: Option<Pose>,
     /// The world model's rooms message.
-    pub rooms: Option<Value>,
+    pub rooms: Option<Arc<Value>>,
     /// Each object's name by id.
-    pub names: std::collections::HashMap<String, String>,
+    pub names: Arc<HashMap<String, String>>,
     /// `sensor_msgs/msg/BatteryState`.
-    pub battery: Option<Value>,
+    pub battery: Option<Arc<Value>>,
     /// `diagnostic_msgs/msg/DiagnosticArray` with motor temperatures.
-    pub motors: Option<Value>,
+    pub motors: Option<Arc<Value>>,
     /// Whether the robot is armed: driving by hand is motion, which Observe only keeps off.
     pub armed: bool,
     /// What NervROS last saw of each of the robot's stacks (Nav2, MoveIt): a headline such as
@@ -320,10 +321,10 @@ fn facts(status: &Status, state: &Value) -> Vec<(Cow<'static, str>, String)> {
     if let Some(step) = state["mission_step"].as_str().filter(|s| !s.is_empty()) {
         facts.push(("Mission".into(), format!("running, at {step}")));
     }
-    if let Some((motor, celsius)) = status.motors.as_ref().and_then(hottest) {
+    if let Some((motor, celsius)) = status.motors.as_deref().and_then(hottest) {
         facts.push(("Motors".into(), format!("hottest {motor}, {celsius:.0} °C")));
     }
-    if let Some(battery) = status.battery.as_ref().and_then(battery_words) {
+    if let Some(battery) = status.battery.as_deref().and_then(battery_words) {
         facts.push(("Battery".into(), battery));
     }
     facts
@@ -388,7 +389,7 @@ fn stack_box(ui: &mut egui::Ui, parts: &[String]) {
 }
 
 fn drive_pad(ui: &mut egui::Ui, status: &Status, drive: &mut Drive) {
-    drive.follow(status.state.as_ref());
+    drive.follow(status.state.as_deref());
     let (on, busy, note) = {
         let l = drive.link();
         (l.on, l.busy, l.note.clone())
@@ -408,8 +409,16 @@ fn drive_pad(ui: &mut egui::Ui, status: &Status, drive: &mut Drive) {
         let gap = 6.0;
         let each = (ui.available_width() - 2.0 * gap) / 3.0;
         for row in [
-            [("Q", "left", 1, 1.0), ("W", "forward", 0, 1.0), ("E", "right", 1, -1.0)],
-            [("A", "turn left", 2, 1.0), ("S", "back", 0, -1.0), ("D", "turn right", 2, -1.0)],
+            [
+                ("Q", "left", 1, 1.0),
+                ("W", "forward", 0, 1.0),
+                ("E", "right", 1, -1.0),
+            ],
+            [
+                ("A", "turn left", 2, 1.0),
+                ("S", "back", 0, -1.0),
+                ("D", "turn right", 2, -1.0),
+            ],
         ] {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -483,17 +492,17 @@ mod tests {
         let rooms = json!({"rooms": [{"id": "R1", "type": "kitchen", "outline": {"points": [
             {"x": 0.0, "y": 0.0}, {"x": 4.0, "y": 0.0}, {"x": 4.0, "y": 3.0}, {"x": 0.0, "y": 3.0}]}}]});
         Status {
-            state: Some(
+            state: Some(Arc::new(
                 json!({"can_move": true, "tilt_deg": 2.4, "holding_left": "",
                 "holding_right": "O17", "message": "", "mission_step": "", "teleop": true}),
-            ),
+            )),
             hands: Hands::default(),
             pose: Some((1.2, 2.5, std::f64::consts::FRAC_PI_2)),
-            rooms: Some(rooms),
-            names: [("O17".to_owned(), "red mug".to_owned())].into(),
-            battery: Some(json!({"percentage": 0.87, "voltage": 52.1})),
-            motors: Some(json!({"status": [{"name": "left_knee",
-                "values": [{"key": "winding_temperature_C", "value": "48"}]}]})),
+            rooms: Some(Arc::new(rooms)),
+            names: Arc::new([("O17".to_owned(), "red mug".to_owned())].into()),
+            battery: Some(Arc::new(json!({"percentage": 0.87, "voltage": 52.1}))),
+            motors: Some(Arc::new(json!({"status": [{"name": "left_knee",
+                "values": [{"key": "winding_temperature_C", "value": "48"}]}]}))),
             armed: true,
             stacks: vec![
                 vec![
@@ -526,11 +535,11 @@ mod tests {
         };
         drive.link().on = on;
         let mut harness = crate::testkit::harness(egui::vec2(360.0, 600.0), move |ui| {
-                egui::Frame::new()
-                    .fill(theme::pan())
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| tab(ui, &status, Some(&mut drive)));
-            });
+            egui::Frame::new()
+                .fill(theme::pan())
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| tab(ui, &status, Some(&mut drive)));
+        });
         harness.run_steps(3);
         harness.fit_contents();
         crate::testkit::compare(&mut harness, name, &egui_kittest::SnapshotOptions::new());
@@ -544,10 +553,10 @@ mod tests {
     #[test]
     fn snapshot_robot_tab_fallen() {
         let mut fallen = status();
-        fallen.state = Some(json!({"can_move": false,
+        fallen.state = Some(Arc::new(json!({"can_move": false,
             "cannot_move_reason": "fallen: tilted 104 degrees", "tilt_deg": 104.0,
             "holding_left": "", "holding_right": "", "message": "left hand unknown",
-            "mission_step": "", "teleop": false}));
+            "mission_step": "", "teleop": false})));
         fallen.battery = None;
         fallen.motors = None;
         fallen.stacks = vec![vec!["Nav2: not heard from".to_owned()]];

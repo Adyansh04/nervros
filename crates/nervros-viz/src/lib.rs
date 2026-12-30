@@ -22,10 +22,11 @@ use tokio::task::JoinSet;
 
 mod agent;
 mod blueprint;
-pub mod cdr;
+mod cdr;
 mod draw;
 mod focus;
 mod follow;
+mod ghost;
 mod grid;
 mod layers;
 mod models;
@@ -38,6 +39,7 @@ mod tasks;
 pub mod topics;
 mod zones;
 
+pub use blueprint::is_picture;
 pub use focus::Focus;
 pub use layers::{LayerState, Layers};
 
@@ -87,6 +89,7 @@ const REMOVED: u64 = 2;
 const STALE: u64 = 1;
 
 /// canopy's coverage grid values: seen, still to see, written off (no pose can see it).
+#[cfg(test)]
 const SEEN: i8 = 0;
 const TO_SEE: i8 = 90;
 const WRITTEN_OFF: i8 = 99;
@@ -131,12 +134,22 @@ pub struct Bridge {
     layout: Arc<Layout>,
     rec: RecordingStream,
     map: String,
+    /// What is written beside the robot.
+    words: tokio::sync::watch::Sender<String>,
     interfaces: Arc<Registry>,
     /// Which types without a drawing of their own can be drawn, as asked so far.
     drawable: Mutex<HashMap<String, bool>>,
     /// Its tasks, and what starts another for a topic to draw.
     spawner: Mutex<Spawner>,
 }
+
+/// The layer of the ghost that plays a plan before it is approved.
+pub const GHOST_LAYER: &str = "Ghost of a plan";
+/// The layer of the words beside the robot.
+pub const BESIDE_LAYER: &str = "Values beside the robot";
+
+/// What a layer says until its topic's first message: a wait, not a fault.
+pub const NO_MESSAGE: &str = "no message yet";
 
 /// The heading of the layers made from the list of topics.
 pub const YOURS: &str = "Your topics";
@@ -177,6 +190,17 @@ impl Bridge {
         };
         lock(&self.spawner).topic_layer(&config, &self.map);
         true
+    }
+
+    /// Writes `words` beside the robot on the map; none for an empty text.
+    pub fn beside(&self, words: &str) {
+        self.words.send_if_modified(|said| {
+            let new = said != words;
+            if new {
+                words.clone_into(said);
+            }
+            new
+        });
     }
 
     /// Puts the viewer's panes back as NervROS lays them out, the 3D view on the latest map.
@@ -225,7 +249,7 @@ impl Bridge {
         focus::draw(&self.rec, object);
         let (centre, reach, floor) = object.extent();
         self.layout.focus(Some(blueprint::FocusView {
-            name: format!("{} on its model", object.id),
+            name: format!("{}{}", object.id, blueprint::ALONE),
             origin: object.origin(),
             centre,
             reach,
@@ -270,10 +294,15 @@ pub fn spawn(
     bridge.tasks.spawn(pose(
         rec.clone(),
         Arc::clone(robot),
-        (profile.ros.map_frame.clone(), profile.ros.base_frame.clone()),
+        (
+            profile.ros.map_frame.clone(),
+            profile.ros.base_frame.clone(),
+        ),
         Arc::clone(&signals),
     ));
     bridge.robot_model(profile);
+    let (words, heard) = tokio::sync::watch::channel(String::new());
+    let rehearsal = bridge.company(profile, heard);
     layout.cameras(bridge.cameras(profile));
     bridge.world(profile);
     bridge.zones(zones);
@@ -284,6 +313,7 @@ pub fn spawn(
         rec.clone(),
         (Arc::clone(robot), profile.ros.map_frame.clone()),
         Arc::clone(&signals),
+        rehearsal,
         events,
     ));
     Bridge {
@@ -293,6 +323,7 @@ pub fn spawn(
         layout,
         rec: rec.clone(),
         map: profile.ros.map_frame.clone(),
+        words,
         interfaces: Arc::clone(interfaces),
         drawable: Mutex::default(),
         spawner: Mutex::new(bridge),
@@ -420,7 +451,7 @@ mod tests {
 
     #[test]
     fn coverage_is_coloured_by_what_the_camera_saw() {
-        assert_eq!(coverage_colour(SEEN)[1], 180);
+        assert_eq!(coverage_colour(SEEN)[3], 0, "seen, the map is all there is");
         assert_eq!(coverage_colour(TO_SEE)[0], 240);
         assert_eq!(coverage_colour(-1)[3], 0, "outside the rooms stays clear");
     }

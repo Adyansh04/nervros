@@ -38,7 +38,8 @@ impl Draw for Occupancy {
             let taken = |v: i8| if v >= 50 { [r, g, b, 190] } else { [0; 4] };
             Raster::of(whole, taken)
         };
-        let raster = raster.ok_or_else(|| Blank::Nothing("a grid with cells missing".to_owned()))?;
+        let raster =
+            raster.ok_or_else(|| Blank::Nothing("a grid with cells missing".to_owned()))?;
         on.place(whole)?;
         on.put("cells", &put_grid(raster, lift));
         Ok(())
@@ -90,7 +91,12 @@ fn cost(v: i8) -> [u8; 4] {
     match v {
         100 => [235, 85, 95, 190],
         99 => [150, 95, 235, 120],
-        1..=98 => [shade(60, 130), shade(140, 90), shade(250, 235), shade(10, 90)],
+        1..=98 => [
+            shade(60, 130),
+            shade(140, 90),
+            shade(250, 235),
+            shade(10, 90),
+        ],
         _ => [0; 4],
     }
 }
@@ -145,7 +151,11 @@ pub(crate) fn cells(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
 /// its first.
 pub(crate) fn heights(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
     let info = &msg["info"];
-    let names: Vec<&str> = msg["layers"].list().iter().filter_map(Val::as_str).collect();
+    let names: Vec<&str> = msg["layers"]
+        .list()
+        .iter()
+        .filter_map(Val::as_str)
+        .collect();
     let place = |n: &str| names.iter().position(|l| *l == n);
     let chosen = if look.style().is_empty() {
         place("elevation").or(Some(0))
@@ -183,10 +193,7 @@ pub(crate) fn heights(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
     for r in 0..rows {
         for c in 0..columns {
             #[expect(clippy::cast_precision_loss, reason = "a cell's place in the grid")]
-            let (x, y) = (
-                long - (r as f64 + 0.5) * res,
-                wide - (c as f64 + 0.5) * res,
-            );
+            let (x, y) = (long - (r as f64 + 0.5) * res, wide - (c as f64 + 0.5) * res);
             let [x, y] = f32s([x, y]);
             at.push([x, y, height(r, c)]);
         }
@@ -199,7 +206,12 @@ pub(crate) fn heights(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
     let mut faces = Vec::with_capacity(2 * rows * columns);
     for r in 0..rows - 1 {
         for c in 0..columns - 1 {
-            let corners = [index(r, c), index(r, c + 1), index(r + 1, c), index(r + 1, c + 1)];
+            let corners = [
+                index(r, c),
+                index(r, c + 1),
+                index(r + 1, c),
+                index(r + 1, c + 1),
+            ];
             let seen = |i: u32| at[usize::try_from(i).unwrap_or(0)][2].is_finite();
             if corners.into_iter().all(seen) {
                 let [a, b, d, e] = corners;

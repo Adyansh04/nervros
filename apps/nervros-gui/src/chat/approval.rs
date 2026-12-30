@@ -8,7 +8,7 @@ use nervros_core::session::{Command, NotApproved, Unanswered};
 use rerun::external::egui::{self, CornerRadius, Frame, Margin, RichText};
 
 use super::ask::words_field;
-use super::view::{code, pretty, spinner};
+use super::view::{arguments, code, spinner};
 use super::{Action, Approval, PlanCard};
 use crate::kit::{self, Boxed, Tone};
 use crate::plan_edit::{self, EditStep};
@@ -35,7 +35,7 @@ pub(super) fn approval_card(
                 // A program reads as written, not as an escaped string.
                 match a.args["source"].as_str() {
                     Some(source) => code(ui, source),
-                    None => code(ui, &pretty(&a.args)),
+                    None => arguments(ui, &a.args),
                 }
                 problem(ui, a);
             });
@@ -202,7 +202,7 @@ pub(super) fn unanswered_card(
             ui.add(egui::Label::new(&u.reason).wrap());
             // A plan's reason names it already; anything else shows what it would send.
             if u.args.get("steps").is_none() {
-                code(ui, &pretty(&u.args));
+                arguments(ui, &u.args);
             }
         });
         b.foot(|ui| {

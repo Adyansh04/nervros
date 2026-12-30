@@ -55,16 +55,44 @@ impl Missions {
             .map_err(|e| e.to_string())
             .and_then(|r| preview::parse(&r))
         {
-            Ok(steps) => self.emit(Event::MissionPreview {
-                hash: compiled.sha256,
-                steps,
-            }),
+            Ok(mut steps) => {
+                self.pose_arms(&compiled, &mut steps).await;
+                self.emit(Event::MissionPreview {
+                    hash: compiled.sha256,
+                    steps,
+                });
+            }
             // The card shows no route either way: the operator is told why.
             Err(why) => {
                 tracing::info!(%why, "no preview of the plan");
                 self.emit(Event::Notice {
                     text: format!("No route picture for \"{}\": {why}", compiled.plan.intent),
                 });
+            }
+        }
+    }
+
+    /// Adds the joints of the arm to each step that leaves one at a named pose, as its catalog
+    /// entry says (`arm_at(arm, pose)`), whoever runs the step.
+    pub(super) async fn pose_arms(&self, compiled: &Compiled, steps: &mut [preview::PreviewStep]) {
+        let (Some(arms), Some(catalog)) = (self.arms.get(), self.cached_catalog()) else {
+            return;
+        };
+        for step in &compiled.steps {
+            let poses = catalog.skill(&step.skill).is_some_and(|k| {
+                k.effects
+                    .iter()
+                    .any(|e| e.replace(' ', "") == "arm_at(arm,pose)")
+            });
+            let arg = |name: &str| step.args.iter().find(|a| a.name == name);
+            let (Some(arm), Some(pose)) = (arg("arm"), arg("pose")) else {
+                continue;
+            };
+            let seen = steps.iter_mut().find(|s| s.id == step.id);
+            if let Some(seen) = seen.filter(|_| poses)
+                && let Some(joints) = arms.pose_joints(&arm.value, &pose.value).await
+            {
+                seen.joints = joints;
             }
         }
     }

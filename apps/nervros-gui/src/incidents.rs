@@ -62,8 +62,12 @@ fn row(
         Some(c) => (Tone::Warn, c.title.clone()),
         None => (Tone::Plain, "No known cause matched".to_owned()),
     };
-    let mut incident_box = Boxed::new(("incident", &incident.id), tone, &icons::WARN, &cause)
-        .head(|h| h.about(&incident.trigger).right(ago).chip(&incident.id, tone));
+    let mut incident_box =
+        Boxed::new(("incident", &incident.id), tone, &icons::WARN, &cause).head(|h| {
+            h.about(&incident.trigger)
+                .right(ago)
+                .chip(&incident.id, tone)
+        });
     // The newest opens by itself, as what the operator came to read; a toggle of theirs stays.
     if !newest {
         incident_box = incident_box.folded();
@@ -71,7 +75,10 @@ fn row(
     incident_box.show(ui, |b| {
         b.body(|ui| {
             for c in &incident.causes {
-                let mut facts = vec![("Likely cause", c.title.clone()), ("Seen", c.verdict.clone())];
+                let mut facts = vec![
+                    ("Likely cause", c.title.clone()),
+                    ("Seen", c.verdict.clone()),
+                ];
                 facts.extend(c.evidence.iter().map(|e| ("", e.clone())));
                 facts.push(("Fix", c.fix.clone()));
                 kit::well(ui, |ui| kit::facts(ui, &facts));
@@ -171,13 +178,13 @@ mod tests {
             },
         ];
         let mut harness = crate::testkit::harness(egui::vec2(420.0, 600.0), move |ui| {
-                egui::Frame::new()
-                    .fill(theme::pan())
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        show(ui, &incidents, 1000.0, false, &mut Vec::new())
-                    });
-            });
+            egui::Frame::new()
+                .fill(theme::pan())
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    show(ui, &incidents, 1000.0, false, &mut Vec::new())
+                });
+        });
         harness.run_steps(3);
         harness.fit_contents();
         crate::testkit::compare(

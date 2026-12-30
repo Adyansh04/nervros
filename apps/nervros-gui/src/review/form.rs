@@ -304,7 +304,7 @@ pub(super) fn show(
         return;
     };
     ui.horizontal(|ui| {
-        theme::section(ui, "Inspection form");
+        ui.label(theme::title("Inspection form", 15.0));
         for (name, l) in [("Deutsch", Lang::De), ("English", Lang::En)] {
             if ui.selectable_label(*lang == l, name).clicked() {
                 *lang = l;

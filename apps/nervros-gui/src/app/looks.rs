@@ -4,8 +4,7 @@
 use std::time::SystemTime;
 
 use rerun::external::egui::{
-    self, CursorIcon, Rect, RichText, Sense, Stroke, StrokeKind, WidgetInfo, WidgetType, pos2,
-    vec2,
+    self, CursorIcon, Rect, RichText, Sense, Stroke, StrokeKind, WidgetInfo, WidgetType, pos2, vec2,
 };
 
 use crate::chat::{Action, Chat, Look};
@@ -86,12 +85,6 @@ impl Looks {
                     look.marks.join(", ")
                 };
                 ui.add(egui::Label::new(theme::title(title, 14.0)).wrap());
-                if let Some(said) = look.said {
-                    let text = RichText::new(said).size(13.0);
-                    ui.add(egui::Label::new(text).wrap());
-                }
-                let when = format!("{}, {}", look.id, clock::second(look.at));
-                ui.label(RichText::new(when).size(12.0).color(theme::dim()));
                 ui.horizontal_wrapped(|ui| {
                     if ui.add(kit::primary("Ask about it")).clicked() {
                         actions.push(Action::Prefill(format!("In snapshot {}, ", look.id)));
@@ -113,16 +106,33 @@ impl Looks {
                         }
                     }
                 });
-                egui::ScrollArea::horizontal().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for l in looks.iter().rev() {
-                            if thumb(ui, l, l.id == look.id) {
-                                choose = Some(l.id.to_owned());
-                            }
-                        }
-                    });
+                // The words take what the row of pictures at the foot leaves.
+                let room = ui.available_height() - THUMB.y - 18.0;
+                let words = egui::ScrollArea::vertical().max_height(room.max(40.0));
+                words.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let mut when = clock::second(look.at);
+                    if !crate::audience::hides(look.id) {
+                        when = format!("{}, {when}", look.id);
+                    }
+                    ui.label(RichText::new(when).size(12.0).color(theme::dim()));
+                    if let Some(said) = look.said {
+                        let text = RichText::new(crate::audience::words(said)).size(13.0);
+                        ui.add(egui::Label::new(text).wrap());
+                    }
                 });
+                egui::ScrollArea::horizontal()
+                    .id_salt("pictures")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for l in looks.iter().rev() {
+                                if thumb(ui, l, l.id == look.id) {
+                                    choose = Some(l.id.to_owned());
+                                }
+                            }
+                        });
+                    });
             });
         });
         if let Some(over) = lay {
@@ -158,8 +168,16 @@ fn compare(
     painter.vline(x, rect.y_range(), Stroke::new(2.0, egui::Color32::WHITE));
     painter.circle_filled(pos2(x, rect.center().y), 7.0, egui::Color32::WHITE);
     for (at, align, look) in [
-        (rect.left_bottom() + vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, before),
-        (rect.right_bottom() + vec2(-8.0, -8.0), egui::Align2::RIGHT_BOTTOM, after),
+        (
+            rect.left_bottom() + vec2(8.0, -8.0),
+            egui::Align2::LEFT_BOTTOM,
+            before,
+        ),
+        (
+            rect.right_bottom() + vec2(-8.0, -8.0),
+            egui::Align2::RIGHT_BOTTOM,
+            after,
+        ),
     ] {
         let text = painter.layout_no_wrap(minute(look.at), theme::bold(12.0), theme::text());
         let size = text.size() + vec2(12.0, 6.0);

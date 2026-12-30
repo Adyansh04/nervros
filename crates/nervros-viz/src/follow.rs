@@ -55,7 +55,7 @@ pub(super) async fn follow(topic: Topic) {
             }
             continue;
         }
-        topic.layer.tell(Some("waits for its first message".to_owned()));
+        topic.layer.tell(Some(crate::NO_MESSAGE.to_owned()));
         let kind = kind(&topic.config.msg_type).unwrap_or(&OWN);
         let ended = run(&topic, kind).await;
         clear(&topic, kind.keeps);
@@ -152,6 +152,10 @@ impl Desk {
 }
 
 /// Draws until the layer is hidden.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one layer from its first message to its last"
+)]
 async fn run(topic: &Topic, kind: &'static Kind) -> Result<(), String> {
     let config = &topic.config;
     let drawer: Box<dyn Draw> = if std::ptr::eq(kind, &raw const OWN) {
@@ -162,7 +166,12 @@ async fn run(topic: &Topic, kind: &'static Kind) -> Result<(), String> {
         kind.drawer(topic.look.clone())
     };
     let mut sources = vec![(config.topic.clone(), config.msg_type.clone())];
-    sources.extend(drawer.beside().into_iter().map(|(t, ty)| (t, ty.to_owned())));
+    sources.extend(
+        drawer
+            .beside()
+            .into_iter()
+            .map(|(t, ty)| (t, ty.to_owned())),
+    );
     let (mut readers, mut bytes) = (Vec::new(), Bytes::new());
     for (i, (name, ty)) in sources.iter().enumerate() {
         let reader = lock(&topic.types).reader(ty);

@@ -118,9 +118,12 @@ impl Gui {
                 let on = list.iter().filter(|(_, on)| *on).count();
                 format!("{on} of {} on", list.len())
             }
-            Tab::Agent => self.chat.context.map_or_else(String::new, |(used, window)| {
-                format!("{} % full", used * 100 / window.max(1))
-            }),
+            Tab::Agent => self
+                .chat
+                .context
+                .map_or_else(String::new, |(used, window)| {
+                    format!("{} % full", used * 100 / window.max(1))
+                }),
             Tab::Doctor => self.live().checks.as_ref().map_or_else(
                 || "checking".to_owned(),
                 |c| match c.iter().filter(|c| !c.ok).count() {
@@ -155,11 +158,23 @@ impl Gui {
             let badge = self.badge(*tab);
             let short = if *tab == Tab::Editor { "Editor" } else { name };
             let on = self.tab == *tab && self.dock_open;
+            if n < 10 {
+                super::keys::mark(ui.ctx(), at(n), format!("Ctrl+{}", (n + 1) % 10));
+            }
             if cell(ui, at(n), short, icon, tone, on, badge) {
                 chosen = Some(*tab);
             }
         }
-        if cell(ui, at(tabs.len()), "Find", &icons::SEARCH, Tone::Plain, false, None) {
+        super::keys::mark(ui.ctx(), at(tabs.len()), "Ctrl+K");
+        if cell(
+            ui,
+            at(tabs.len()),
+            "Find",
+            &icons::SEARCH,
+            Tone::Plain,
+            false,
+            None,
+        ) {
             self.palette.toggle();
         }
         if let Some(tab) = chosen {
@@ -396,7 +411,11 @@ impl Gui {
         }
     }
 
-    fn show_draft(&self, ui: &mut egui::Ui, draft: Option<Result<(std::path::PathBuf, String), String>>) {
+    fn show_draft(
+        &self,
+        ui: &mut egui::Ui,
+        draft: Option<Result<(std::path::PathBuf, String), String>>,
+    ) {
         match draft {
             Some(Ok((path, text))) => {
                 if std::mem::take(&mut self.live().draft_fresh) {
@@ -475,7 +494,10 @@ fn cell(
     } else {
         (theme::card(), theme::line(), theme::dim())
     };
-    let ink = badge.as_ref().filter(|_| !on).map_or(ink, |(t, _)| t.colour());
+    let ink = badge
+        .as_ref()
+        .filter(|_| !on)
+        .map_or(ink, |(t, _)| t.colour());
     let painter = ui.painter();
     painter.rect(
         rect,
@@ -486,7 +508,11 @@ fn cell(
     );
     let square = Rect::from_center_size(pos2(rect.center().x, rect.top() + 17.0), vec2(22.0, 22.0));
     kit::tile_at(ui, square, icon, colour);
-    let font = if on { theme::bold(11.0) } else { theme::body(11.0) };
+    let font = if on {
+        theme::bold(11.0)
+    } else {
+        theme::body(11.0)
+    };
     painter.text(
         pos2(rect.center().x, rect.bottom() - 10.0),
         egui::Align2::CENTER_CENTER,
@@ -517,9 +543,15 @@ fn checks_box(ui: &mut egui::Ui, checks: Option<&[Check]>) -> bool {
     };
     let bad = checks.iter().filter(|c| !c.ok).count();
     let (tone, title) = if bad == 0 {
-        (Tone::Good, "Everything the profile names is there".to_owned())
+        (
+            Tone::Good,
+            "Everything the profile names is there".to_owned(),
+        )
     } else {
-        (Tone::Warn, format!("{bad} of {} checks failed", checks.len()))
+        (
+            Tone::Warn,
+            format!("{bad} of {} checks failed", checks.len()),
+        )
     };
     let mut again = false;
     Boxed::new("checks", tone, &icons::DOCTOR, &title).show(ui, |b| {

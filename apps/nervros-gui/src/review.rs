@@ -25,7 +25,8 @@ use rerun::external::egui::{Color32, CornerRadius, RichText, Stroke};
 use serde_json::Value;
 
 use crate::chat::Action;
-use crate::{kit, theme};
+use crate::kit::{Boxed, Group, Tile, Tone};
+use crate::{icons, kit, theme};
 
 /// How often the open run's files are read again, so a review run elsewhere shows up.
 const REREAD: Duration = Duration::from_secs(2);
@@ -575,6 +576,7 @@ impl ReviewView {
     }
 
     /// The Review tab.
+    #[expect(clippy::too_many_lines, reason = "the tab's groups in their order")]
     pub fn tab(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         self.refresh(false);
         let noun = self.config.noun.clone();
@@ -591,76 +593,97 @@ impl ReviewView {
             );
             return;
         };
-        theme::section(ui, "Run");
         let name = |p: &Path| {
             p.file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into())
         };
         let mut picked = self.picked.clone();
-        egui::ComboBox::from_id_salt("review_run")
-            .selected_text(match &picked {
-                Some(p) => format!("{} (recorded)", name(p)),
-                None => format!("{} (newest)", name(run)),
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut picked, None, "The newest run");
-                for r in &self.runs {
-                    ui.selectable_value(&mut picked, Some(r.clone()), name(r));
-                }
-            });
+        let (chosen, report) = (&mut picked, &mut self.report);
+        let (runs, site, found, objects) = (&self.runs, &self.site, &self.found, &self.objects);
+        Group::new(&icons::EVENTS, Tone::Info, "Run").show(ui, |ui| {
+            egui::ComboBox::from_id_salt("review_run")
+                .width(ui.available_width() - 8.0)
+                .selected_text(match &chosen {
+                    Some(p) => format!("{} (recorded)", name(p)),
+                    None => format!("{} (newest)", name(run)),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(chosen, None, "The newest run");
+                    for r in runs {
+                        ui.selectable_value(chosen, Some(r.clone()), name(r));
+                    }
+                });
+            progress(ui, site, *nervros_ros::lock(found), objects.len());
+            if ui.add(kit::primary("Open the site report")).clicked() {
+                *report = true;
+            }
+        });
         if picked != self.picked {
             self.picked = picked;
             self.page = None;
             self.refresh(true);
         }
-        ui.add_space(8.0);
-        self.progress(ui);
-        ui.add_space(10.0);
-        if ui.add(kit::quiet("Open the site report")).clicked() {
-            self.report = true;
-        }
-        ui.add_space(8.0);
         let mut open = self.waiting(ui);
-        theme::section(ui, &format!("{noun}s"));
-        ui.add_space(2.0);
-        let reviewed: BTreeMap<&str, usize> = self
+        let reviewed: std::collections::BTreeSet<&str> = self
             .site
             .objects
             .iter()
-            .enumerate()
-            .map(|(k, o)| (o.object.as_str(), k))
+            .map(|o| o.object.as_str())
             .collect();
         let pending: Vec<&String> = self
             .objects
             .iter()
-            .filter(|id| !reviewed.contains_key(id.as_str()))
+            .filter(|id| !reviewed.contains(id.as_str()))
             .collect();
-        for o in &self.site.objects {
-            let response = theme::plain_card()
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&o.object).strong().size(14.0));
-                        verdict_chip(ui, o.final_verdict, o.decided_by.as_deref());
-                    });
-                    if let Some(why) = o.reasons.first().or_else(|| o.unmet.first()) {
-                        ui.add(
-                            egui::Label::new(RichText::new(why).size(12.5).color(theme::dim()))
-                                .truncate(),
-                        );
+        let title = format!("{}s", crate::chat::capitalise(&noun));
+        let count = self.site.objects.len() + pending.len();
+        Group::new(&icons::MARK, Tone::Warn, &title)
+            .count(count)
+            .show(ui, |ui| {
+                let mut tiles: Vec<Tile<'_>> = self
+                    .site
+                    .objects
+                    .iter()
+                    .map(|o| {
+                        let mut facts = Vec::new();
+                        if let Some(by) = &o.decided_by {
+                            facts.push(("Decided by", by.clone()));
+                        }
+                        let mut why: Vec<String> =
+                            o.reasons.iter().chain(&o.unmet).cloned().collect();
+                        let about = why.first().cloned().unwrap_or_default();
+                        if why.len() > 1 {
+                            facts.push(("Also", why.split_off(1).join("; ")));
+                        }
+                        Tile {
+                            name: &o.object,
+                            about,
+                            colour: Some(colour(o.final_verdict)),
+                            kind: word(o.final_verdict),
+                            facts,
+                            actions: vec![("Open", "Its page")],
+                            ..Tile::default()
+                        }
+                    })
+                    .collect();
+                tiles.extend(pending.iter().map(|id| Tile {
+                    name: id,
+                    about: "not reviewed yet".to_owned(),
+                    actions: vec![("Review now", "Ask the agent to review it")],
+                    ..Tile::default()
+                }));
+                if tiles.is_empty() {
+                    kit::empty(ui, "None inspected yet in this run.");
+                }
+                if let Some((n, _)) = kit::tiles(ui, "review_objects", &tiles) {
+                    if let Some(o) = self.site.objects.get(n) {
+                        open = Some(o.object.clone());
+                    } else if let Some(id) = pending.get(n - self.site.objects.len()) {
+                        let run = self.run.as_deref().unwrap_or(Path::new(""));
+                        actions.push(Action::Begin(review_request(&noun, id, run, false)));
                     }
-                })
-                .response
-                .interact(egui::Sense::click())
-                .on_hover_text("Open its page");
-            if response.clicked() {
-                open = Some(o.object.clone());
-            }
-            ui.add_space(4.0);
-        }
-        for id in pending {
-            pending_row(ui, &noun, id, self.run.as_deref(), actions);
-        }
+                }
+            });
         self.protocol(ui);
         if let Some(id) = open {
             self.open(&id);
@@ -681,38 +704,34 @@ impl ReviewView {
             return None;
         }
         let questions: usize = waiting.iter().map(|o| o.unmet.len()).sum();
-        theme::section(ui, &format!("Needs your eyes: {questions} questions"));
-        ui.add_space(2.0);
         let mut open = None;
-        for o in waiting {
-            theme::row(
-                ui,
-                |ui| {
-                    if ui.add(kit::quiet("Answer")).clicked() {
-                        open = Some(o.object.clone());
-                    }
-                },
-                |ui| {
-                    ui.label(RichText::new(format!("{} · {}", o.object, o.unmet.len())).strong());
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(o.unmet.first().map_or("", String::as_str))
-                                .size(12.5)
-                                .color(theme::dim()),
-                        )
-                        .truncate(),
-                    );
-                },
-            );
-        }
-        ui.add_space(10.0);
+        let group = Group::new(&icons::QUESTION, Tone::Warn, "Needs your eyes").count(questions);
+        group.show(ui, |ui| {
+            for o in waiting {
+                theme::row(
+                    ui,
+                    |ui| {
+                        if ui.add(kit::primary("Answer")).clicked() {
+                            open = Some(o.object.clone());
+                        }
+                    },
+                    |ui| {
+                        ui.label(theme::title(
+                            format!("{}: {}", o.object, o.unmet.len()),
+                            13.5,
+                        ));
+                        let first = o.unmet.first().map_or("", String::as_str);
+                        let first = RichText::new(first).size(12.5).color(theme::dim());
+                        ui.add(egui::Label::new(first).truncate());
+                    },
+                );
+            }
+        });
         open
     }
 
     /// Writes the run's protocol in German or English, and says where it went.
     fn protocol(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(10.0);
-        theme::section(ui, "Protocol");
         if self
             .exporting
             .as_ref()
@@ -726,39 +745,35 @@ impl ReviewView {
         }
         let busy = self.exporting.is_some();
         let mut export = None;
-        ui.horizontal(|ui| {
-            for (label, lang) in [("Export, Deutsch", Lang::De), ("Export, English", Lang::En)] {
-                if ui
-                    .add_enabled(!busy, kit::quiet(label))
-                    .clicked()
+        let (note, run) = (&self.exported, &self.run);
+        Group::new(&icons::PROGRAM, Tone::Mind, "Protocol").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (label, lang) in [("Export, Deutsch", Lang::De), ("Export, English", Lang::En)]
                 {
-                    export = Some(lang);
+                    if ui.add_enabled(!busy, kit::quiet(label)).clicked() {
+                        export = Some(lang);
+                    }
                 }
-            }
-        });
-        if busy {
-            ui.ctx().request_repaint_after(Duration::from_millis(200));
-            ui.label(
-                RichText::new("Writing the protocol…")
-                    .size(12.0)
-                    .color(theme::dim()),
-            );
-        } else if let Some(note) = &self.exported {
-            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme::dim())).wrap());
-        }
-        if let Some(run) = &self.run {
-            ui.horizontal(|ui| {
                 for (label, code) in [("Open PDF, Deutsch", "de"), ("Open PDF, English", "en")] {
-                    let pdf = run
-                        .join("review")
-                        .join(format!("protocol-{code}"))
-                        .join(format!("protocol-{code}.pdf"));
-                    if pdf.exists() && ui.add(kit::quiet(label)).clicked() {
+                    let pdf = run.as_ref().map(|run| {
+                        run.join("review")
+                            .join(format!("protocol-{code}"))
+                            .join(format!("protocol-{code}.pdf"))
+                    });
+                    if let Some(pdf) = pdf.filter(|p| p.exists())
+                        && ui.add(kit::quiet(label)).clicked()
+                    {
                         open_with_viewer(&pdf);
                     }
                 }
             });
-        }
+            if busy {
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+                kit::empty(ui, "Writing the protocol");
+            } else if let Some(note) = note {
+                kit::empty(ui, note);
+            }
+        });
         let Some(lang) = export else {
             return;
         };
@@ -784,39 +799,6 @@ impl ReviewView {
             (Err(e), _) => self.exported = Some(format!("Not written: {e}")),
             (Ok(_), None) => self.exported = Some("No run to export".to_owned()),
         }
-    }
-
-    /// The counts by verdict and the cost so far.
-    fn progress(&self, ui: &mut egui::Ui) {
-        let count = |v: Verdict| {
-            self.site
-                .objects
-                .iter()
-                .filter(|o| o.final_verdict == v)
-                .count()
-        };
-        let found = *nervros_ros::lock(&self.found);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(tally(
-                    found,
-                    self.objects.len(),
-                    self.site.objects.iter().filter(|o| !o.unreviewed).count(),
-                ))
-                .color(theme::dim()),
-            );
-            for v in [Verdict::Fail, Verdict::NeedsReview, Verdict::Pass] {
-                chip(ui, &format!("{} {}", count(v), word(v)), colour(v), true);
-            }
-        });
-        ui.label(
-            RichText::new(format!(
-                "{} model calls, ${:.2}",
-                self.site.calls, self.site.usd
-            ))
-            .size(12.0)
-            .color(theme::faint()),
-        );
     }
 
     /// The object's page; false once it is closed.
@@ -956,10 +938,7 @@ impl ReviewView {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if ui
-                                .add(kit::quiet("Back to the 3D view"))
-                                .clicked()
-                            {
+                            if ui.add(kit::quiet("Back to the 3D view")).clicked() {
                                 close = true;
                             }
                         });
@@ -967,12 +946,10 @@ impl ReviewView {
                         let name = run
                             .file_name()
                             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                        ui.label(
-                            RichText::new(format!("Site report · {name}"))
-                                .size(24.0)
-                                .strong(),
-                        );
-                        self.progress(ui);
+                        ui.label(theme::title(format!("Site report, {name}"), 23.0));
+                        let found = *nervros_ros::lock(&self.found);
+                        progress(ui, &self.site, found, self.objects.len());
+                        ui.add_space(8.0);
                         self.protocol(ui);
                         ui.add_space(14.0);
                         for (title, v) in [
@@ -985,16 +962,23 @@ impl ReviewView {
                             if group.is_empty() {
                                 continue;
                             }
-                            theme::section(ui, &format!("{title}: {}", group.len()));
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                                for c in group {
-                                    if report_card(ui, &noun, c, &mut self.thumbs, &item_name) {
-                                        open = Some(c.site.object.clone());
+                            let icon = match v {
+                                Verdict::Fail => &icons::BAD,
+                                Verdict::NeedsReview => &icons::QUESTION,
+                                Verdict::Pass => &icons::OK,
+                            };
+                            let shown = Group::new(icon, tone(v), title).count(group.len());
+                            shown.show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                                    for c in group {
+                                        if report_card(ui, &noun, c, &mut self.thumbs, &item_name) {
+                                            open = Some(c.site.object.clone());
+                                        }
                                     }
-                                }
+                                });
                             });
-                            ui.add_space(14.0);
+                            ui.add_space(12.0);
                         }
                         if cards.is_empty() {
                             ui.label(
@@ -1063,40 +1047,48 @@ fn queue(
         return None;
     }
     let mut decide = None;
-    theme::status_card(ui, theme::warn(), |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("Needs your eyes").strong().size(15.0));
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Your name").color(theme::dim()));
-            ui.add(egui::TextEdit::singleline(operator).desired_width(160.0));
-        });
-        let named = !operator.trim().is_empty();
-        for u in decidable {
-            ui.add_space(6.0);
-            let question = questions.get(&u.key).unwrap_or(&u.sentence);
-            ui.add(egui::Label::new(RichText::new(question).size(14.0)).wrap());
-            ui.add(
-                egui::Label::new(RichText::new(&u.sentence).size(12.0).color(theme::dim())).wrap(),
-            );
+    Boxed::new(
+        "review_queue",
+        Tone::Warn,
+        &icons::QUESTION,
+        "Needs your eyes",
+    )
+    .show(ui, |b| {
+        b.body(|ui| {
+            ui.spacing_mut().item_spacing.y = 7.0;
             ui.horizontal(|ui| {
-                for (label, kind) in [("OK", DecisionKind::Ok), ("Defect", DecisionKind::Defect)] {
-                    let button = ui.add_enabled(named, kit::quiet(label));
-                    if button.clicked() {
-                        decide = Some(Decide {
-                            key: u.key.clone(),
-                            kind,
-                        });
-                    }
-                }
-                if !named {
-                    ui.label(
-                        RichText::new("give your name first")
-                            .size(12.0)
-                            .color(theme::faint()),
-                    );
-                }
+                ui.label(RichText::new("Your name").color(theme::dim()));
+                let id = egui::Id::new("review_operator");
+                ui.allocate_ui(egui::vec2(180.0, 26.0), |ui| {
+                    kit::field(ui, id, "who decides", operator);
+                });
             });
-        }
+            let named = !operator.trim().is_empty();
+            for u in decidable {
+                kit::divider(ui, theme::line());
+                let question = questions.get(&u.key).unwrap_or(&u.sentence);
+                ui.add(egui::Label::new(theme::title(question, 14.0)).wrap());
+                if question != &u.sentence {
+                    let why = RichText::new(&u.sentence).size(12.5).color(theme::dim());
+                    ui.add(egui::Label::new(why).wrap());
+                }
+                ui.horizontal(|ui| {
+                    for (label, kind) in
+                        [("OK", DecisionKind::Ok), ("Defect", DecisionKind::Defect)]
+                    {
+                        if ui.add_enabled(named, kit::quiet(label)).clicked() {
+                            decide = Some(Decide {
+                                key: u.key.clone(),
+                                kind,
+                            });
+                        }
+                    }
+                    if !named {
+                        kit::empty(ui, "give your name first");
+                    }
+                });
+            }
+        });
     });
     decide
 }
@@ -1115,29 +1107,6 @@ fn not_reviewed(ui: &mut egui::Ui, noun: &str, run: &Path, page: &Page, actions:
             false,
         )));
     }
-}
-
-/// An inspected object with no verdict yet, and a button to ask for one in `run`.
-fn pending_row(
-    ui: &mut egui::Ui,
-    noun: &str,
-    id: &str,
-    run: Option<&Path>,
-    actions: &mut Vec<Action>,
-) {
-    theme::row(
-        ui,
-        |ui| {
-            if ui.add(kit::quiet("Review now")).clicked() {
-                let run = run.unwrap_or(Path::new(""));
-                actions.push(Action::Begin(review_request(noun, id, run, false)));
-            }
-        },
-        |ui| {
-            ui.label(RichText::new(id).strong());
-            ui.label(RichText::new("not reviewed yet").color(theme::faint()));
-        },
-    );
 }
 
 /// Why the last decision was not kept, above the object's card.
@@ -1438,11 +1407,7 @@ fn header(ui: &mut egui::Ui, noun: &str, object: &str, verdict: Option<&VerdictF
         if let Some(first) = title.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        ui.label(
-            RichText::new(format!("{title} {object}"))
-                .size(24.0)
-                .strong(),
-        );
+        ui.label(theme::title(format!("{title} {object}"), 23.0));
         if let Some(v) = verdict {
             ui.add_space(6.0);
             verdict_chip(ui, v.outcome.final_verdict, v.outcome.decided_by.as_deref());
@@ -1467,7 +1432,7 @@ fn header(ui: &mut egui::Ui, noun: &str, object: &str, verdict: Option<&VerdictF
         .unwrap_or("type not agreed");
     ui.label(
         RichText::new(format!(
-            "{kind} · {} model calls · ${:.3} · {:.0} s · reviewed {} · {}",
+            "{kind}, {} model calls, ${:.3}, {:.0} s, reviewed {}, {}",
             v.calls,
             v.usd,
             v.seconds,
@@ -1485,21 +1450,20 @@ fn why_not(ui: &mut egui::Ui, v: &VerdictFile) {
     if o.final_verdict == Verdict::Pass {
         return;
     }
-    theme::status_card(ui, colour(o.final_verdict), |ui| {
-        ui.set_width(ui.available_width());
-        let title = if o.final_verdict == Verdict::Fail {
-            "Why it fails"
-        } else {
-            "Why not PASS?"
-        };
-        ui.label(RichText::new(title).strong().size(15.0));
-        ui.add_space(4.0);
-        for reason in &o.reasons {
-            bullet(ui, theme::bad(), reason);
-        }
-        for u in &o.unmet {
-            bullet(ui, theme::warn(), &u.sentence);
-        }
+    let (title, icon) = if o.final_verdict == Verdict::Fail {
+        ("Why it fails", &icons::BAD)
+    } else {
+        ("Why not PASS?", &icons::WARN)
+    };
+    Boxed::new("review_why", tone(o.final_verdict), icon, title).show(ui, |b| {
+        b.body(|ui| {
+            for reason in &o.reasons {
+                bullet(ui, theme::bad(), reason);
+            }
+            for u in &o.unmet {
+                bullet(ui, theme::warn(), &u.sentence);
+            }
+        });
     });
 }
 
@@ -1521,8 +1485,6 @@ fn checklist(
     thumbs: &mut Thumbs,
     enlarged: &mut Option<(PathBuf, String)>,
 ) {
-    theme::section(ui, "Checklist");
-    ui.add_space(4.0);
     let rank = |c: &Criterion| match c.state {
         State::Defect => 0,
         State::Uncertain => 1,
@@ -1532,38 +1494,43 @@ fn checklist(
     rows.sort_by_key(|c| rank(c));
     rows.push(&v.outcome.label_present);
     rows.push(&v.outcome.label_in_date);
-    egui::Grid::new("review-checklist")
-        .num_columns(4)
-        .spacing(egui::vec2(14.0, 8.0))
-        .striped(true)
-        .show(ui, |ui| {
-            for c in rows {
-                ui.label(RichText::new(c.item.replace('_', " ")).strong());
-                state_chip(ui, c.state);
-                #[expect(clippy::cast_possible_truncation, reason = "a share from 0 to 1")]
-                let share = c.confidence as f32;
-                ui.add(
-                    egui::ProgressBar::new(share)
-                        .desired_width(70.0)
-                        .fill(theme::accent()),
-                );
-                ui.vertical(|ui| {
+    let group = Group::new(&icons::OK, Tone::Good, "Checklist").count(rows.len());
+    group.show(ui, |ui| {
+        egui::Grid::new("review-checklist")
+            .num_columns(4)
+            .spacing(egui::vec2(14.0, 8.0))
+            .striped(true)
+            .show(ui, |ui| {
+                for c in rows {
+                    ui.label(RichText::new(c.item.replace('_', " ")).strong());
+                    state_chip(ui, c.state);
+                    #[expect(clippy::cast_possible_truncation, reason = "a share from 0 to 1")]
+                    let share = c.confidence as f32;
                     ui.add(
-                        egui::Label::new(RichText::new(&c.reason).size(12.5).color(theme::dim()))
-                            .wrap(),
+                        egui::ProgressBar::new(share)
+                            .desired_width(70.0)
+                            .fill(theme::accent()),
                     );
-                    ui.horizontal(|ui| {
-                        for id in c.evidence.iter().take(4) {
-                            let frame = index.and_then(|i| i.frame(id));
-                            if let Some(f) = frame {
-                                thumb(ui, f, folder, thumbs, 48.0, enlarged);
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&c.reason).size(12.5).color(theme::dim()),
+                            )
+                            .wrap(),
+                        );
+                        ui.horizontal(|ui| {
+                            for id in c.evidence.iter().take(4) {
+                                let frame = index.and_then(|i| i.frame(id));
+                                if let Some(f) = frame {
+                                    thumb(ui, f, folder, thumbs, 48.0, enlarged);
+                                }
                             }
-                        }
+                        });
                     });
-                });
-                ui.end_row();
-            }
-        });
+                    ui.end_row();
+                }
+            });
+    });
 }
 
 /// A frame's thumbnail; a click shows it large.
@@ -1577,7 +1544,7 @@ fn thumb(
 ) {
     let path = folder.join(&frame.file);
     let caption = format!(
-        "{} · {} side · {} · {} · station {}",
+        "{}, {} side, {}, {}, station {}",
         frame.id,
         frame.side.name(),
         frame.posture,
@@ -1613,70 +1580,69 @@ fn gallery(
     enlarged: &mut Option<(PathBuf, String)>,
 ) {
     use nervros_core::review::index::Side;
-    theme::section(ui, "Evidence");
-    ui.add_space(4.0);
     let sides = [Side::Front, Side::Left, Side::Back, Side::Right];
     let mut postures: Vec<&str> = index.frames.iter().map(|f| f.posture.as_str()).collect();
     postures.sort_unstable();
     postures.dedup();
-    egui::Grid::new("review-gallery")
-        .num_columns(5)
-        .spacing(egui::vec2(10.0, 8.0))
-        .show(ui, |ui| {
-            ui.label("");
-            for side in sides {
-                ui.label(RichText::new(side.name()).strong());
-            }
-            ui.end_row();
-            for posture in postures {
-                ui.label(RichText::new(posture.replace('_', " ")).color(theme::dim()));
+    let group = Group::new(&icons::CAMERA, Tone::Info, "Evidence").count(index.frames.len());
+    group.show(ui, |ui| {
+        egui::Grid::new("review-gallery")
+            .num_columns(5)
+            .spacing(egui::vec2(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.label("");
                 for side in sides {
-                    let frames: Vec<&Frame> = index
-                        .frames
-                        .iter()
-                        .filter(|f| f.side == side && f.posture == posture)
-                        .collect();
-                    ui.horizontal(|ui| {
-                        if frames.is_empty() {
-                            let why = index
-                                .gaps
-                                .iter()
-                                .find(|g| !g.top_in_view && g.side == side)
-                                .map_or("not reached", |g| g.reason.as_str());
-                            ui.label(RichText::new(why).size(11.5).color(theme::faint()));
-                        }
-                        for f in frames.iter().take(3) {
-                            thumb(ui, f, folder, thumbs, 64.0, enlarged);
-                        }
-                    });
+                    ui.label(RichText::new(side.name()).strong());
                 }
                 ui.end_row();
+                for posture in postures {
+                    ui.label(RichText::new(posture.replace('_', " ")).color(theme::dim()));
+                    for side in sides {
+                        let frames: Vec<&Frame> = index
+                            .frames
+                            .iter()
+                            .filter(|f| f.side == side && f.posture == posture)
+                            .collect();
+                        ui.horizontal(|ui| {
+                            if frames.is_empty() {
+                                let why = index
+                                    .gaps
+                                    .iter()
+                                    .find(|g| !g.top_in_view && g.side == side)
+                                    .map_or("not reached", |g| g.reason.as_str());
+                                ui.label(RichText::new(why).size(11.5).color(theme::faint()));
+                            }
+                            for f in frames.iter().take(3) {
+                                thumb(ui, f, folder, thumbs, 64.0, enlarged);
+                            }
+                        });
+                    }
+                    ui.end_row();
+                }
+            });
+        if !index.codes.is_empty() {
+            ui.add_space(6.0);
+            for code in &index.codes {
+                let read = if code.readable {
+                    "readable"
+                } else {
+                    "not readable"
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Label: {} {} in {} ({read})",
+                        code.kind, code.id, code.frame
+                    ))
+                    .size(12.5)
+                    .color(theme::robot()),
+                );
             }
-        });
-    if !index.codes.is_empty() {
-        ui.add_space(6.0);
-        for code in &index.codes {
-            let read = if code.readable {
-                "readable"
-            } else {
-                "not readable"
-            };
-            ui.label(
-                RichText::new(format!(
-                    "Label: {} {} in {} ({read})",
-                    code.kind, code.id, code.frame
-                ))
-                .size(12.5)
-                .color(theme::robot()),
-            );
         }
-    }
+    });
 }
 
 /// The model calls, one line each, with what the model saw.
 fn timeline(ui: &mut egui::Ui, events: &[ReviewEvent]) {
-    theme::section(ui, "Model calls");
-    ui.add_space(4.0);
     // The last word on each call: a call's answer replaces its start.
     let mut steps: BTreeMap<usize, &ReviewEvent> = BTreeMap::new();
     for e in events {
@@ -1684,35 +1650,54 @@ fn timeline(ui: &mut egui::Ui, events: &[ReviewEvent]) {
             steps.insert(*n, e);
         }
     }
-    for e in steps.values() {
-        if let ReviewEvent::Step {
-            n,
-            state,
-            lines,
-            model,
-            ..
-        } = e
-        {
-            let colour = match state {
-                StepState::Running => theme::info(),
-                StepState::Done => theme::good(),
-                StepState::Failed => theme::bad(),
-            };
-            let id = ui.id().with(("review-step", n));
-            let label = RichText::new(format!(
-                "#{n} {} · {}",
-                crate::chat::review::step_words(e),
-                model.as_deref().unwrap_or("no model")
-            ))
-            .color(colour);
-            theme::disclosure(ui, id, label, |ui| {
-                for line in lines {
-                    ui.add(
-                        egui::Label::new(RichText::new(line).size(12.0).color(theme::dim())).wrap(),
-                    );
+    Group::new(&icons::AGENT, Tone::Mind, "Model calls")
+        .count(steps.len())
+        .show(ui, |ui| {
+            for e in steps.values() {
+                if let ReviewEvent::Step {
+                    n,
+                    state,
+                    lines,
+                    model,
+                    ..
+                } = e
+                {
+                    let (tone, icon) = match state {
+                        StepState::Running => (Tone::Info, &icons::PLAY),
+                        StepState::Done => (Tone::Good, &icons::OK),
+                        StepState::Failed => (Tone::Bad, &icons::BAD),
+                    };
+                    let title = format!("{n}. {}", crate::chat::review::step_words(e));
+                    let model = model.as_deref().unwrap_or("no model").to_owned();
+                    Boxed::new(("review-step", n), tone, icon, &title)
+                        .head(|h| h.right(model).one_row())
+                        .folded()
+                        .show(ui, |b| {
+                            b.body(|ui| {
+                                for line in lines {
+                                    let line = RichText::new(line).size(12.5).color(theme::dim());
+                                    ui.add(egui::Label::new(line).wrap());
+                                }
+                            });
+                        });
                 }
-            });
+            }
+        });
+}
+
+/// The counts by verdict and the cost so far.
+fn progress(ui: &mut egui::Ui, site: &Site, found: Option<usize>, inspected: usize) {
+    let count = |v: Verdict| site.objects.iter().filter(|o| o.final_verdict == v).count();
+    let reviewed = site.objects.iter().filter(|o| !o.unreviewed).count();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(tally(found, inspected, reviewed)).color(theme::dim()));
+        for v in [Verdict::Fail, Verdict::NeedsReview, Verdict::Pass] {
+            kit::chip(ui, &format!("{} {}", count(v), word(v)), tone(v));
         }
+    });
+    let cost = format!("{} model calls, ${:.2}", site.calls, site.usd);
+    if !theme::presenting() {
+        ui.label(RichText::new(cost).size(12.0).color(theme::faint()));
     }
 }
 
@@ -1768,11 +1753,11 @@ mod tests {
         let view = std::rc::Rc::new(std::cell::RefCell::new(view));
         let shown = std::rc::Rc::clone(&view);
         let mut tab = crate::testkit::harness(egui::vec2(380.0, 1100.0), move |ui| {
-                egui::Frame::new()
-                    .fill(theme::pan())
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| shown.borrow_mut().tab(ui, &mut Vec::new()));
-            });
+            egui::Frame::new()
+                .fill(theme::pan())
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| shown.borrow_mut().tab(ui, &mut Vec::new()));
+        });
         tab.run();
         tab.render()
             .unwrap()
@@ -1781,8 +1766,8 @@ mod tests {
         view.borrow_mut().open(&object);
         let shown = std::rc::Rc::clone(&view);
         let mut page = crate::testkit::harness(egui::vec2(1280.0, 2400.0), move |ui| {
-                shown.borrow_mut().page(ui, &mut Vec::new());
-            });
+            shown.borrow_mut().page(ui, &mut Vec::new());
+        });
         // Thumbnails decode on the first frames.
         page.run_steps(4);
         page.render()
@@ -1796,8 +1781,8 @@ mod tests {
         view.borrow_mut().open_report();
         let shown = std::rc::Rc::clone(&view);
         let mut report = crate::testkit::harness(egui::vec2(1400.0, 1600.0), move |ui| {
-                shown.borrow_mut().page(ui, &mut Vec::new());
-            });
+            shown.borrow_mut().page(ui, &mut Vec::new());
+        });
         report.run_steps(4);
         report
             .render()

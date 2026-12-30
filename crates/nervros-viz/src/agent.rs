@@ -1,4 +1,4 @@
-//! The agent's events in the viewer: its snapshots, its plan, and what the robot's stacks draw.
+//! The agent's events in the viewer: its plan, its plots, and what the robot's stacks draw.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use rerun::RecordingStream;
 use tokio::sync::broadcast;
 use tokio::task::{AbortHandle, JoinSet};
 
+use crate::ghost::Rehearsal;
 use crate::plan::draw_preview;
 use crate::signals::Signals;
 use crate::tasks::plot;
@@ -37,13 +38,15 @@ impl Route {
 
 /// Follows the operator's plan and the running mission on the map: its route and its end. True
 /// when `event` was theirs.
-fn follow_plan(rec: &RecordingStream, route: &mut Route, event: &Event) -> bool {
+fn follow_plan(rec: &RecordingStream, route: &mut Route, ghost: &Rehearsal, event: &Event) -> bool {
     match event {
         Event::MissionStarted { hash, .. } => {
             // The stacks' drawings from before it, as an arm preview, would read as part of it.
             put_static(rec, "world/drawn", &rerun::Clear::recursive());
+            // The robot itself plays it now.
+            ghost.send_replace(None);
             if route.pending.as_ref() != Some(hash) {
-                clear_plan(rec);
+                clear_plan(rec, ghost);
             }
             route.running = Some(hash.clone());
             route.pending = None;
@@ -53,6 +56,9 @@ fn follow_plan(rec: &RecordingStream, route: &mut Route, event: &Event) -> bool 
         Event::MissionPreview { hash, steps } => {
             if route.shows(hash) {
                 draw_preview(rec, steps);
+                if route.pending.as_ref() == Some(hash) {
+                    ghost.send_replace(Some(Arc::new(steps.clone())));
+                }
             }
             true
         }
@@ -64,7 +70,7 @@ fn follow_plan(rec: &RecordingStream, route: &mut Route, event: &Event) -> bool 
         } => {
             route.pending = Some(hash.clone());
             if route.running.is_none() {
-                clear_plan(rec);
+                clear_plan(rec, ghost);
             }
             true
         }
@@ -79,13 +85,13 @@ fn follow_plan(rec: &RecordingStream, route: &mut Route, event: &Event) -> bool 
         } if route.asked == Some(*id) => {
             route.pending = None;
             if route.running.is_none() {
-                clear_plan(rec);
+                clear_plan(rec, ghost);
             }
             true
         }
         Event::MissionFinished { .. } => {
             route.running = None;
-            clear_plan(rec);
+            clear_plan(rec, ghost);
             true
         }
         _ => false,
@@ -96,6 +102,7 @@ pub(super) async fn agent(
     rec: RecordingStream,
     (robot, map_frame): (Arc<dyn RobotPort>, String),
     signals: Arc<Signals>,
+    ghost: Rehearsal,
     mut events: broadcast::Receiver<Event>,
 ) {
     // Plots end with the bridge, like every other task it draws with.
@@ -113,12 +120,12 @@ pub(super) async fn agent(
             // none until the next event says what is current.
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 route = Route::default();
-                clear_plan(&rec);
+                clear_plan(&rec, &ghost);
                 continue;
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
-        if follow_plan(&rec, &mut route, &event) {
+        if follow_plan(&rec, &mut route, &ghost, &event) {
             continue;
         }
         match &event {
@@ -150,10 +157,6 @@ pub(super) async fn agent(
                     (frame, points),
                     label,
                 );
-            }
-            Event::Snapshot { jpeg, .. } => {
-                let image = rerun::EncodedImage::from_file_contents(jpeg.to_vec());
-                put(&rec, "agent/look", &image);
             }
             _ => {}
         }
@@ -202,11 +205,10 @@ fn draw_line(
     }
 }
 
-/// Takes the preview and the navigation stack's last path off the map. The path is drawn as
-/// static data, which a clear on the timeline leaves standing: a denied plan's path stayed drawn.
-fn clear_plan(rec: &RecordingStream) {
+/// Takes the preview, its ghost and the navigation stack's last path off the map.
+fn clear_plan(rec: &RecordingStream, ghost: &Rehearsal) {
     for path in [PLAN_PATH, PREVIEW_PATH] {
-        put_static(rec, path, &rerun::Clear::recursive());
         put(rec, path, &rerun::Clear::recursive());
     }
+    ghost.send_replace(None);
 }

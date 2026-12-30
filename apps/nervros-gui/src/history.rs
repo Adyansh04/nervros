@@ -153,7 +153,10 @@ fn missions(ui: &mut egui::Ui, list: &[MissionRecord], actions: &mut Vec<Action>
                     } else {
                         format!(": {}", s.reason)
                     };
-                    (s.id.as_str(), format!("{} {}{time}{why}", s.skill, s.outcome))
+                    (
+                        s.id.as_str(),
+                        format!("{} {}{time}{why}", s.skill, s.outcome),
+                    )
                 }));
                 // Cut short when an earlier NervROS stopped, its end was never kept.
                 let took = if m.ended > m.started {
@@ -341,13 +344,13 @@ mod tests {
             .unwrap();
         let mut history = History::default();
         let mut harness = crate::testkit::harness(egui::vec2(380.0, 600.0), move |ui| {
-                egui::Frame::new()
-                    .fill(theme::pan())
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        show(ui, &mut history, Some(&ledger), &mut Vec::new());
-                    });
-            });
+            egui::Frame::new()
+                .fill(theme::pan())
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    show(ui, &mut history, Some(&ledger), &mut Vec::new());
+                });
+        });
         harness.run_steps(2);
         harness.fit_contents();
         crate::testkit::compare(

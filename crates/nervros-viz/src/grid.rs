@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::blueprint::WORLD_BACKGROUND;
 use crate::cdr::Val;
 use crate::draw::{num, pose};
-use crate::{SEEN, TO_SEE, WRITTEN_OFF, f32s, put, put_static};
+use crate::{TO_SEE, WRITTEN_OFF, f32s, put, put_static};
 
 /// A grid as an image, top row first as images are: only the part that holds something, since a
 /// map's unknown margin can be many times the building.
@@ -130,11 +130,10 @@ pub(super) fn map_colour(v: i8) -> [u8; 4] {
 }
 
 /// canopy's coverage values as colours over the map: still to see a strong amber, as it is what
-/// the operator looks for; seen a faint green and written off a faint grey, so a well-seen
-/// building stays a plan and does not turn into a green field; the rest clear.
+/// the operator looks for, and written off a faint grey; what was seen is the map as it is, so a
+/// well-seen building stays a plan and does not turn into a green field.
 pub(super) fn coverage_colour(v: i8) -> [u8; 4] {
     match v {
-        SEEN => [70, 180, 90, 38],
         TO_SEE => [240, 160, 40, 150],
         WRITTEN_OFF => [130, 130, 130, 50],
         _ => [0, 0, 0, 0],
@@ -245,18 +244,30 @@ mod tests {
 
     #[test]
     fn an_unturned_extent_is_the_known_cells() {
-        assert_eq!(known_extent(&turned_grid(0.0, 1.0)), Some([1.0, 0.0, 3.0, 1.0]));
+        assert_eq!(
+            known_extent(&turned_grid(0.0, 1.0)),
+            Some([1.0, 0.0, 3.0, 1.0])
+        );
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "halves are exact")]
     fn a_raster_holds_only_the_part_with_something_in_it() {
         // 4 x 3 cells, known in the middle two columns of the upper two rows.
         let cells = [-1, -1, -1, -1, -1, 0, 100, -1, -1, 0, -1, -1];
         let grid = Raster::new(&cells, (4, 3), 0.5, &Transform::IDENTITY, map_colour).unwrap();
         assert_eq!(grid.size, [2, 2]);
-        assert_eq!(grid.corner.translation, [0.5, 0.5, 0.0], "moved to the first known cell");
+        assert_eq!(
+            grid.corner.translation,
+            [0.5, 0.5, 0.0],
+            "moved to the first known cell"
+        );
         let [floor, clear, wall] = [0, -1, 100].map(map_colour);
-        assert_eq!(grid.bytes, [floor, clear, floor, wall].concat(), "the top row first");
+        assert_eq!(
+            grid.bytes,
+            [floor, clear, floor, wall].concat(),
+            "the top row first"
+        );
         let none = Raster::new(&[-1; 12], (4, 3), 0.5, &Transform::IDENTITY, map_colour).unwrap();
         assert_eq!((none.size, none.bytes.as_slice()), ([1, 1], &[0u8; 4][..]));
         assert!(Raster::new(&[0; 5], (4, 3), 0.5, &Transform::IDENTITY, map_colour).is_none());

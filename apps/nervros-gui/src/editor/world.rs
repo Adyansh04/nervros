@@ -68,6 +68,13 @@ pub(super) struct Room {
     pub(super) y: f64,
 }
 
+impl Room {
+    /// What the window calls it everywhere: its given name, or its type while it has none.
+    pub(super) fn called(&self) -> &str {
+        nervros_core::places::room_called(&self.name, &self.kind)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 #[expect(clippy::struct_excessive_bools, reason = "the editor's own fields")]

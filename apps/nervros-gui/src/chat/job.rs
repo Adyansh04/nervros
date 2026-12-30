@@ -78,6 +78,7 @@ pub(super) fn job_card(ui: &mut egui::Ui, card: &JobCard, actions: &mut Vec<Acti
                         kit::well(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             for line in &card.lines {
+                                let line = crate::audience::words(line);
                                 let text = RichText::new(line).monospace().color(theme::dim());
                                 ui.add(egui::Label::new(text).wrap());
                             }
@@ -85,7 +86,8 @@ pub(super) fn job_card(ui: &mut egui::Ui, card: &JobCard, actions: &mut Vec<Acti
                     }
                     if !job.summary.is_empty() {
                         // The result is what the box is for.
-                        let result = theme::title(readable(&job.summary), 13.5);
+                        let result = readable(&job.summary);
+                        let result = theme::title(crate::audience::words(&result), 13.5);
                         ui.add(egui::Label::new(result).wrap());
                     }
                 });

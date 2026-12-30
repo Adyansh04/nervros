@@ -28,7 +28,7 @@ impl WorldEditor {
 
     /// Shows the whole map, from then on wherever it is dragged and zoomed to.
     fn fit(&mut self, world: &World, rect: Rect) {
-        self.view = View::on(&world.map, rect);
+        self.view = View::over(world.map.corners(), rect);
         self.fitted.clone_from(&world.directory);
     }
 
@@ -120,16 +120,6 @@ impl WorldEditor {
         self.drawn = None;
         self.merge_with = None;
         self.form.of = None;
-    }
-
-    fn centre_on(&mut self, p: [f64; 2]) {
-        let screen = self.to_screen(p);
-        let centre = self.canvas.center();
-        if let Some(v) = &mut self.view
-            && self.canvas.is_positive()
-        {
-            v.offset += centre - screen;
-        }
     }
 
     /// The map, drawn, with every gesture on it.
@@ -406,13 +396,19 @@ impl WorldEditor {
 
     pub(super) fn go_to(&mut self, world: &World, item: &Suggestion) {
         let Some(picked) = item.picked() else { return };
-        let target = match &picked {
-            Picked::Object(id) => world.objects.iter().find(|o| o.id == *id).map(|o| o.centre),
-            Picked::Room(id) => world.rooms.iter().find(|r| r.id == *id).map(room_centre),
+        let points = match &picked {
+            Picked::Object(id) => {
+                let object = world.objects.iter().find(|o| o.id == *id);
+                object.map_or_else(Vec::new, |o| Shape2::of(o).corners().to_vec())
+            }
+            Picked::Room(id) => {
+                let room = world.rooms.iter().find(|r| r.id == *id);
+                room.map_or_else(Vec::new, |r| r.outline.clone())
+            }
         };
         self.selected = Some(picked);
-        if let Some(p) = target {
-            self.centre_on(p);
+        if let Some(view) = View::around(&points, self.canvas) {
+            self.view = Some(view);
         }
     }
 
@@ -462,18 +458,13 @@ impl WorldEditor {
             let stroke = Stroke::new(width, colour.gamma_multiply(alpha));
             painter.add(Shape::closed_line(points, stroke));
         }
-        let kind = if room.kind.is_empty() {
-            &room.name
-        } else {
-            &room.kind
-        };
         let doubt = if Self::suspicion(world, &picked).is_some() {
             " ?"
         } else {
             ""
         };
         let at = self.to_screen(room_centre(room));
-        let text = format!("{} {kind}{doubt}", room.id);
+        let text = crate::audience::tagged(&room.id, &format!("{}{doubt}", room.called()));
         let galley = painter.layout_no_wrap(text, FontId::proportional(14.0), colour);
         Label {
             first: u8::from(!chosen),
@@ -591,6 +582,10 @@ impl WorldEditor {
             FontId::proportional(11.0),
             theme::dim(),
         );
-        painter.galley(Pos2::new(x, y - dashed.size().y / 2.0), dashed, theme::dim());
+        painter.galley(
+            Pos2::new(x, y - dashed.size().y / 2.0),
+            dashed,
+            theme::dim(),
+        );
     }
 }

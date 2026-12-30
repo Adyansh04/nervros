@@ -1,8 +1,8 @@
 //! The window's colours, letters and spacing. Every panel applies this over the viewer's base style,
 //! so chat, viewer and dock read as one app; [`crate::kit`] draws the parts with it.
 
+use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use rerun::external::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText,
@@ -43,56 +43,58 @@ struct Palette {
     kept: Color32,
 }
 
-const fn rgb(hex: u32) -> Color32 {
-    let [_, r, g, b] = hex.to_be_bytes();
-    Color32::from_rgb(r, g, b)
+const fn rgb(red: u8, green: u8, blue: u8) -> Color32 {
+    Color32::from_rgb(red, green, blue)
 }
 
 const GRAPHITE: Palette = Palette {
-    gap: rgb(0x08_09_0a),
-    pan: rgb(0x13_15_18),
-    card: rgb(0x1b_1e_22),
-    head: rgb(0x26_2a_30),
-    inset: rgb(0x11_13_16),
-    button: rgb(0x2a_2e_35),
-    line: rgb(0x32_37_3f),
-    text: rgb(0xf1_f2_f4),
-    dim: rgb(0xa9_af_b8),
-    faint: rgb(0x82_8a_95),
-    accent: rgb(0x3f_7f_f0),
-    good: rgb(0x42_c5_85),
-    warn: rgb(0xf2_ab_3c),
-    bad: rgb(0xf3_64_5f),
-    info: rgb(0x6b_b0_ff),
-    robot: rgb(0x45_c9_c0),
-    mind: rgb(0xab_92_ff),
-    kept: rgb(0xff_83_b9),
+    gap: rgb(0x08, 0x09, 0x0a),
+    pan: rgb(0x13, 0x15, 0x18),
+    card: rgb(0x1b, 0x1e, 0x22),
+    head: rgb(0x26, 0x2a, 0x30),
+    inset: rgb(0x11, 0x13, 0x16),
+    button: rgb(0x2a, 0x2e, 0x35),
+    line: rgb(0x32, 0x37, 0x3f),
+    text: rgb(0xf1, 0xf2, 0xf4),
+    dim: rgb(0xa9, 0xaf, 0xb8),
+    faint: rgb(0x82, 0x8a, 0x95),
+    accent: rgb(0x3f, 0x7f, 0xf0),
+    good: rgb(0x42, 0xc5, 0x85),
+    warn: rgb(0xf2, 0xab, 0x3c),
+    bad: rgb(0xf3, 0x64, 0x5f),
+    info: rgb(0x6b, 0xb0, 0xff),
+    robot: rgb(0x45, 0xc9, 0xc0),
+    mind: rgb(0xab, 0x92, 0xff),
+    kept: rgb(0xff, 0x83, 0xb9),
 };
 
 /// Black panels, light edges and text: for a sunlit screen or tired eyes.
 const HIGH_CONTRAST: Palette = Palette {
-    gap: rgb(0x00_00_00),
-    pan: rgb(0x00_00_00),
-    card: rgb(0x0d_0e_10),
-    head: rgb(0x24_27_2c),
-    inset: rgb(0x00_00_00),
-    button: rgb(0x2f_33_3a),
-    line: rgb(0x7c_85_92),
-    text: rgb(0xff_ff_ff),
-    dim: rgb(0xdd_e1_e7),
-    faint: rgb(0xb9_c0_ca),
-    accent: rgb(0x3f_7f_f0),
-    good: rgb(0x5f_e8_a5),
-    warn: rgb(0xff_c4_58),
-    bad: rgb(0xff_8a_85),
-    info: rgb(0x92_c7_ff),
-    robot: rgb(0x6c_e8_df),
-    mind: rgb(0xc9_b8_ff),
-    kept: rgb(0xff_a9_cf),
+    gap: rgb(0x00, 0x00, 0x00),
+    pan: rgb(0x00, 0x00, 0x00),
+    card: rgb(0x0d, 0x0e, 0x10),
+    head: rgb(0x24, 0x27, 0x2c),
+    inset: rgb(0x00, 0x00, 0x00),
+    button: rgb(0x2f, 0x33, 0x3a),
+    line: rgb(0x7c, 0x85, 0x92),
+    text: rgb(0xff, 0xff, 0xff),
+    dim: rgb(0xdd, 0xe1, 0xe7),
+    faint: rgb(0xb9, 0xc0, 0xca),
+    accent: rgb(0x3f, 0x7f, 0xf0),
+    good: rgb(0x5f, 0xe8, 0xa5),
+    warn: rgb(0xff, 0xc4, 0x58),
+    bad: rgb(0xff, 0x8a, 0x85),
+    info: rgb(0x92, 0xc7, 0xff),
+    robot: rgb(0x6c, 0xe8, 0xdf),
+    mind: rgb(0xc9, 0xb8, 0xff),
+    kept: rgb(0xff, 0xa9, 0xcf),
 };
 
-/// Which palette is in use: 1 for high contrast.
-static CONTRAST: AtomicU8 = AtomicU8::new(0);
+// The window's own thread draws everything; tests draw theirs on threads of their own.
+thread_local! {
+    static CONTRAST: Cell<bool> = const { Cell::new(false) };
+    static PRESENTING: Cell<bool> = const { Cell::new(false) };
+}
 
 fn now() -> &'static Palette {
     if high_contrast() {
@@ -104,12 +106,21 @@ fn now() -> &'static Palette {
 
 /// Whether the high-contrast colours are in use.
 pub fn high_contrast() -> bool {
-    CONTRAST.load(Ordering::Relaxed) == 1
+    CONTRAST.get()
 }
 
 /// Takes the high-contrast colours, or goes back to the normal ones.
 pub fn set_high_contrast(on: bool) {
-    CONTRAST.store(u8::from(on), Ordering::Relaxed);
+    CONTRAST.set(on);
+}
+
+/// Whether an audience watches: ids, costs and what only an operator reads stay away.
+pub fn presenting() -> bool {
+    PRESENTING.get()
+}
+
+pub fn set_presenting(on: bool) {
+    PRESENTING.set(on);
 }
 
 macro_rules! colours {
@@ -152,7 +163,7 @@ colours! {
 }
 
 /// The stop button, the one red that is always there.
-pub const STOP: Color32 = rgb(0xd2_3b_3b);
+pub const STOP: Color32 = rgb(0xd2, 0x3b, 0x3b);
 /// The corner radius of boxes and panels; what sits inside a box takes two points less.
 pub const RADIUS: u8 = 9;
 /// The gap between the window's panels.
@@ -303,19 +314,4 @@ pub fn row(
             });
         });
     });
-}
-
-// STAND-INS until every tab is drawn with `kit`: remove.
-pub fn status_card<R>(ui: &mut egui::Ui, colour: Color32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    plain_card().stroke(Stroke::new(1.0, mix(colour, line(), 0.5))).show(ui, add).inner
-}
-pub fn section(ui: &mut egui::Ui, text: &str) {
-    ui.label(title(text, 13.0));
-}
-pub fn chevron(ui: &mut egui::Ui, open: bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-    crate::kit::arrow(ui, rect.center(), open, faint());
-}
-pub fn disclosure(ui: &mut egui::Ui, id: egui::Id, label: impl Into<egui::WidgetText>, body: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    egui::CollapsingHeader::new(label).id_salt(id).show(ui, body).header_response
 }

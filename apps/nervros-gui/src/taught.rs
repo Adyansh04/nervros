@@ -117,11 +117,11 @@ mod tests {
             trials.keep(&worth).unwrap();
         }
         let mut harness = crate::testkit::harness(egui::vec2(380.0, 300.0), move |ui| {
-                egui::Frame::new()
-                    .fill(theme::pan())
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| show(ui, &catalog, &trials, &mut Vec::new()));
-            });
+            egui::Frame::new()
+                .fill(theme::pan())
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| show(ui, &catalog, &trials, &mut Vec::new()));
+        });
         harness.run_steps(2);
         harness.fit_contents();
         crate::testkit::compare(

@@ -85,7 +85,9 @@ impl Fields {
                 });
             }
         }
-        each.is_none().then(|| Self::entry(registry, name)).flatten()
+        each.is_none()
+            .then(|| Self::entry(registry, name))
+            .flatten()
     }
 
     /// What makes one entry of type `name`.
@@ -102,17 +104,40 @@ impl Fields {
             };
             names.iter().find_map(of).map(|f| f.name.clone())
         };
-        let vector = |t: &FieldType| matches!(t, FieldType::Nested(n) if n.package == "geometry_msgs");
+        let vector =
+            |t: &FieldType| matches!(t, FieldType::Nested(n) if n.package == "geometry_msgs");
         let number = |t: &FieldType| matches!(t, FieldType::F32 | FieldType::F64);
         let word = |t: &FieldType| matches!(t, FieldType::String(_));
         let whole = |t: &FieldType| t.integer_range().is_some();
         Some(Self {
             each: None,
             pose,
-            size: named(&["size", "dimensions", "dims", "extent", "extents", "scale", "shape"], &vector)
-                .or_else(|| named(&["size", "radius", "diameter"], &number)),
-            label: named(&["label", "name", "class_name", "class_id", "category", "text", "id"], &word)
-                .or_else(|| named(&["id", "track_id", "uid"], &whole)),
+            size: named(
+                &[
+                    "size",
+                    "dimensions",
+                    "dims",
+                    "extent",
+                    "extents",
+                    "scale",
+                    "shape",
+                ],
+                &vector,
+            )
+            .or_else(|| named(&["size", "radius", "diameter"], &number)),
+            label: named(
+                &[
+                    "label",
+                    "name",
+                    "class_name",
+                    "class_id",
+                    "category",
+                    "text",
+                    "id",
+                ],
+                &word,
+            )
+            .or_else(|| named(&["id", "track_id", "uid"], &whole)),
             shape: None,
         })
     }
@@ -128,7 +153,12 @@ fn message_of(name: &TypeName) -> TypeName {
 /// The path of the first pose, position or list of points in a type; empty for the type itself.
 fn place_in(registry: &Registry, name: &TypeName, deep: usize) -> Option<String> {
     let geometry = name.package == "geometry_msgs";
-    if geometry && matches!(name.name.as_str(), "Pose" | "Point" | "Point32" | "Transform" | "Pose2D") {
+    if geometry
+        && matches!(
+            name.name.as_str(),
+            "Pose" | "Point" | "Point32" | "Transform" | "Pose2D"
+        )
+    {
         return Some(String::new());
     }
     let Some(Interface::Message(message)) = registry.get(name) else {
@@ -137,7 +167,9 @@ fn place_in(registry: &Registry, name: &TypeName, deep: usize) -> Option<String>
     // A place told by its coordinates.
     let float = |n: &str| {
         message.fields.iter().any(|f| {
-            f.name == n && f.array == Array::Scalar && matches!(f.ty, FieldType::F32 | FieldType::F64)
+            f.name == n
+                && f.array == Array::Scalar
+                && matches!(f.ty, FieldType::F32 | FieldType::F64)
         })
     };
     if float("x") && float("y") && !geometry {
@@ -147,7 +179,15 @@ fn place_in(registry: &Registry, name: &TypeName, deep: usize) -> Option<String>
         return None;
     }
     // What a field is named may say more than its type: a velocity is a vector too.
-    let vectors = ["position", "center", "centre", "centroid", "location", "translation", "origin"];
+    let vectors = [
+        "position",
+        "center",
+        "centre",
+        "centroid",
+        "location",
+        "translation",
+        "origin",
+    ];
     message.fields.iter().find_map(|field| {
         let FieldType::Nested(inner) = &field.ty else {
             return None;
@@ -183,7 +223,9 @@ fn place(v: &Val) -> Option<Transform> {
         return Some(tf(v));
     }
     v["x"].as_f64()?;
-    let heading = ["theta", "yaw", "heading"].iter().find_map(|n| v[n].as_f64());
+    let heading = ["theta", "yaw", "heading"]
+        .iter()
+        .find_map(|n| v[n].as_f64());
     let at = xyz(v);
     at.iter().all(|x| x.is_finite()).then(|| {
         heading.map_or(
@@ -198,7 +240,9 @@ fn place(v: &Val) -> Option<Transform> {
 
 /// Whether a value says which way it faces.
 fn faces(v: &Val) -> bool {
-    ["orientation", "rotation", "theta", "yaw", "heading"].iter().any(|n| v[n] != Val::Null)
+    ["orientation", "rotation", "theta", "yaw", "heading"]
+        .iter()
+        .any(|n| v[n] != Val::Null)
 }
 
 pub(crate) struct Own {
@@ -240,9 +284,11 @@ impl Own {
         });
         let line: Vec<[f32; 3]> = match at {
             Val::Rows(..) => points(at),
-            Val::List(all) => {
-                all.iter().filter_map(place).map(|t| f32s(t.translation)).collect()
-            }
+            Val::List(all) => all
+                .iter()
+                .filter_map(place)
+                .map(|t| f32s(t.translation))
+                .collect(),
             _ => Vec::new(),
         };
         let first = line.first().map(|p| Transform {
@@ -278,7 +324,11 @@ impl Draw for Own {
     fn draw(&mut self, on: &Canvas<'_>, msg: Val) -> Done {
         let list = self.fields.each.as_ref().map(|e| msg.at(e));
         let entries: Vec<Entry> = match list {
-            Some(list) => list.entries().iter().filter_map(|v| self.entry(v)).collect(),
+            Some(list) => list
+                .entries()
+                .iter()
+                .filter_map(|v| self.entry(v))
+                .collect(),
             None => self.entry(&msg).into_iter().collect(),
         };
         // A list's entries may carry the header the message has not.
@@ -364,17 +414,6 @@ impl Draw for Own {
     }
 }
 
-/// A number at a path of a message, for the plots.
-pub(crate) fn number(msg: &Val, path: &str) -> Option<f64> {
-    let at = msg.at(path);
-    at.as_f64().or_else(|| {
-        // An element of an array of numbers.
-        let (list, n) = path.rsplit_once('.')?;
-        let n = n.parse::<usize>().ok()?;
-        msg.at(list).floats().get(n).copied()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -383,9 +422,18 @@ mod tests {
 
     const GEOMETRY: [(&str, &str); 5] = [
         ("geometry_msgs/msg/Point", "float64 x\nfloat64 y\nfloat64 z"),
-        ("geometry_msgs/msg/Quaternion", "float64 x\nfloat64 y\nfloat64 z\nfloat64 w"),
-        ("geometry_msgs/msg/Pose", "Point position\nQuaternion orientation"),
-        ("geometry_msgs/msg/Vector3", "float64 x\nfloat64 y\nfloat64 z"),
+        (
+            "geometry_msgs/msg/Quaternion",
+            "float64 x\nfloat64 y\nfloat64 z\nfloat64 w",
+        ),
+        (
+            "geometry_msgs/msg/Pose",
+            "Point position\nQuaternion orientation",
+        ),
+        (
+            "geometry_msgs/msg/Vector3",
+            "float64 x\nfloat64 y\nfloat64 z",
+        ),
         ("std_msgs/msg/Header", "string frame_id"),
     ];
 
@@ -407,13 +455,25 @@ mod tests {
     #[test]
     fn a_tracker_of_another_project_is_read_by_its_definition() {
         let r = registry(&[
-            ("my_msgs/msg/State", "geometry_msgs/Vector3 velocity\ngeometry_msgs/Pose pose"),
-            ("my_msgs/msg/Track", "uint32 id\nstring class_name\nmy_msgs/State state\ngeometry_msgs/Vector3 size"),
-            ("my_msgs/msg/Tracks", "std_msgs/Header header\nmy_msgs/Track[] tracks"),
+            (
+                "my_msgs/msg/State",
+                "geometry_msgs/Vector3 velocity\ngeometry_msgs/Pose pose",
+            ),
+            (
+                "my_msgs/msg/Track",
+                "uint32 id\nstring class_name\nmy_msgs/State state\ngeometry_msgs/Vector3 size",
+            ),
+            (
+                "my_msgs/msg/Tracks",
+                "std_msgs/Header header\nmy_msgs/Track[] tracks",
+            ),
         ]);
         let found = fields(&r, &typed("my_msgs/msg/Tracks")).unwrap();
         assert_eq!(found.each.as_deref(), Some("tracks"));
-        assert_eq!(found.pose, "state.pose", "the velocity before it is no place");
+        assert_eq!(
+            found.pose, "state.pose",
+            "the velocity before it is no place"
+        );
         assert_eq!(found.size.as_deref(), Some("size"));
         assert_eq!(found.label.as_deref(), Some("class_name"));
         assert!(Fields::any(&r, "my_msgs/msg/Tracks"));
@@ -421,23 +481,36 @@ mod tests {
 
     #[test]
     fn the_profile_overrides_what_was_found() {
-        let r = registry(&[("my_msgs/msg/Goal", "std_msgs/Header header\ngeometry_msgs/Pose pose\nstring note\nfloat32 radius")]);
+        let r = registry(&[(
+            "my_msgs/msg/Goal",
+            "std_msgs/Header header\ngeometry_msgs/Pose pose\nstring note\nfloat32 radius",
+        )]);
         let mut config = typed("my_msgs/msg/Goal");
         config.label = Some("note".to_owned());
         config.draw = Some(LayerShape::Spheres);
         let found = fields(&r, &config).unwrap();
         assert_eq!((found.each, found.pose.as_str()), (None, "pose"));
-        assert_eq!((found.label.as_deref(), found.size.as_deref()), (Some("note"), Some("radius")));
+        assert_eq!(
+            (found.label.as_deref(), found.size.as_deref()),
+            (Some("note"), Some("radius"))
+        );
         assert_eq!(found.shape, Some(LayerShape::Spheres));
     }
 
     #[test]
     fn a_type_without_a_place_says_so() {
         let r = registry(&[
-            ("my_msgs/msg/Level", "float32 percent\ngeometry_msgs/Vector3 current"),
+            (
+                "my_msgs/msg/Level",
+                "float32 percent\ngeometry_msgs/Vector3 current",
+            ),
             ("my_msgs/msg/Flat", "float32 x\nfloat32 y\nfloat32 theta"),
         ]);
-        assert!(fields(&r, &typed("my_msgs/msg/Level")).unwrap_err().contains("no pose"));
+        assert!(
+            fields(&r, &typed("my_msgs/msg/Level"))
+                .unwrap_err()
+                .contains("no pose")
+        );
         assert!(!Fields::any(&r, "my_msgs/msg/Gone"));
         let flat = fields(&r, &typed("my_msgs/msg/Flat")).unwrap();
         assert_eq!(flat.pose, "", "coordinates of its own");
@@ -456,20 +529,16 @@ mod tests {
                 ..Fields::default()
             },
         );
-        let v = json!({"id": 7, "radius": 0.2, "pose": {"position": {"x": 1.5, "y": 0.5, "z": 0.5}}});
+        let v =
+            json!({"id": 7, "radius": 0.2, "pose": {"position": {"x": 1.5, "y": 0.5, "z": 0.5}}});
         let entry = own.entry(&Val::from(&v)).unwrap();
-        assert_eq!((entry.size, entry.label.as_deref()), (Some([0.4; 3]), Some("7")));
+        assert_eq!(
+            (entry.size, entry.label.as_deref()),
+            (Some([0.4; 3]), Some("7"))
+        );
         assert_eq!(own.shape(&[entry]), LayerShape::Boxes);
         let way = json!({"pose": [{"x": 1.5, "y": 0.5, "z": 0.5}, {"x": 2.5, "y": 0.5, "z": 0.5}]});
         let entry = own.entry(&Val::from(&way)).unwrap();
         assert_eq!(own.shape(&[entry]), LayerShape::Lines);
-    }
-
-    #[test]
-    fn a_number_is_found_in_a_message_or_an_array_of_them() {
-        let msg = Val::from(&json!({"position": [0.5, 1.5], "header": {"stamp": {"sec": 4}}}));
-        assert_eq!(number(&msg, "position.1"), Some(1.5));
-        assert_eq!(number(&msg, "header.stamp.sec"), Some(4.0));
-        assert_eq!(number(&msg, "position.7"), None);
     }
 }

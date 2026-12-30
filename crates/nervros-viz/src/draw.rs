@@ -264,12 +264,18 @@ pub(crate) static KINDS: [Kind; 33] = [
     Kind::plain(&["nav_msgs/msg/GridCells"], grids::cells),
     Kind::plain(&["nav2_msgs/msg/VoxelGrid"], voxels::voxel_grid).newest(200),
     Kind::plain(
-        &["octomap_msgs/msg/Octomap", "octomap_msgs/msg/OctomapWithPose"],
+        &[
+            "octomap_msgs/msg/Octomap",
+            "octomap_msgs/msg/OctomapWithPose",
+        ],
         voxels::octomap,
     )
     .newest(500),
     Kind::keeping(
-        &["visualization_msgs/msg/MarkerArray", "visualization_msgs/msg/Marker"],
+        &[
+            "visualization_msgs/msg/MarkerArray",
+            "visualization_msgs/msg/Marker",
+        ],
         markers::markers,
     )
     .every(),
@@ -282,12 +288,19 @@ pub(crate) static KINDS: [Kind; 33] = [
     )
     .every(),
     Kind::plain(
-        &["sensor_msgs/msg/LaserScan", "sensor_msgs/msg/MultiEchoLaserScan"],
+        &[
+            "sensor_msgs/msg/LaserScan",
+            "sensor_msgs/msg/MultiEchoLaserScan",
+        ],
         clouds::scan,
     )
     .sensed(),
-    Kind::plain(&["sensor_msgs/msg/PointCloud2"], clouds::cloud).newest(100).sensed(),
-    Kind::plain(&["sensor_msgs/msg/PointCloud"], clouds::old_cloud).newest(100).sensed(),
+    Kind::plain(&["sensor_msgs/msg/PointCloud2"], clouds::cloud)
+        .newest(100)
+        .sensed(),
+    Kind::plain(&["sensor_msgs/msg/PointCloud"], clouds::old_cloud)
+        .newest(100)
+        .sensed(),
     Kind::plain(&["sensor_msgs/msg/Range"], poses::range).sensed(),
     Kind::keeping(
         &["sensor_msgs/msg/Image", "sensor_msgs/msg/CompressedImage"],
@@ -297,13 +310,19 @@ pub(crate) static KINDS: [Kind; 33] = [
     .sensed(),
     Kind::plain(&["sensor_msgs/msg/CameraInfo"], pictures::lens).newest(1000),
     Kind::plain(
-        &["geometry_msgs/msg/PolygonStamped", "geometry_msgs/msg/PolygonInstanceStamped"],
+        &[
+            "geometry_msgs/msg/PolygonStamped",
+            "geometry_msgs/msg/PolygonInstanceStamped",
+        ],
         poses::polygon,
     ),
     Kind::plain(&["nav_msgs/msg/Path"], poses::path),
     Kind::keeping(&["nav_msgs/msg/Odometry"], poses::odometry).sensed(),
     Kind::plain(
-        &["geometry_msgs/msg/PoseStamped", "geometry_msgs/msg/PoseWithCovarianceStamped"],
+        &[
+            "geometry_msgs/msg/PoseStamped",
+            "geometry_msgs/msg/PoseWithCovarianceStamped",
+        ],
         poses::pose_stamped,
     ),
     Kind::plain(
@@ -315,7 +334,10 @@ pub(crate) static KINDS: [Kind; 33] = [
         poses::many,
     ),
     Kind::plain(&["geometry_msgs/msg/PointStamped"], poses::point),
-    Kind::plain(&["geometry_msgs/msg/TransformStamped"], poses::transform_stamped),
+    Kind::plain(
+        &["geometry_msgs/msg/TransformStamped"],
+        poses::transform_stamped,
+    ),
     Kind::plain(
         &[
             "geometry_msgs/msg/WrenchStamped",
@@ -327,7 +349,10 @@ pub(crate) static KINDS: [Kind; 33] = [
         poses::pushes_and_turns,
     ),
     Kind::plain(
-        &["geometry_msgs/msg/Vector3Stamped", "sensor_msgs/msg/MagneticField"],
+        &[
+            "geometry_msgs/msg/Vector3Stamped",
+            "sensor_msgs/msg/MagneticField",
+        ],
         poses::vector,
     ),
     Kind::plain(&["sensor_msgs/msg/Imu"], poses::imu),
@@ -350,7 +375,10 @@ pub(crate) static KINDS: [Kind; 33] = [
         boxes::boxes,
     ),
     Kind::keeping(
-        &["moveit_msgs/msg/PlanningScene", "moveit_msgs/msg/CollisionObject"],
+        &[
+            "moveit_msgs/msg/PlanningScene",
+            "moveit_msgs/msg/CollisionObject",
+        ],
         markers::scene,
     )
     .every(),
@@ -359,7 +387,10 @@ pub(crate) static KINDS: [Kind; 33] = [
     Kind::keeping(&["sensor_msgs/msg/JointState"], robots::effort),
     Kind::keeping(&["std_msgs/msg/String"], robots::description),
     Kind::keeping(&["tf2_msgs/msg/TFMessage"], robots::frames).every(),
-    Kind::plain(&["trajectory_msgs/msg/MultiDOFJointTrajectory"], poses::flight),
+    Kind::plain(
+        &["trajectory_msgs/msg/MultiDOFJointTrajectory"],
+        poses::flight,
+    ),
 ];
 
 /// The type's own drawing.
@@ -437,7 +468,11 @@ pub(crate) fn colour(rgba: [f64; 4]) -> rerun::Color {
 /// Blue through green and yellow to red for 0 to 1, as RViz colours by a value (Google's turbo,
 /// by its polynomial: <https://gist.github.com/mikhailov-work/0d177465a8151eb6ede1768d51d476c7>).
 pub(crate) fn rainbow(share: f32) -> rerun::Color {
-    let x = if share.is_finite() { share.clamp(0.0, 1.0) } else { 0.0 };
+    let x = if share.is_finite() {
+        share.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let fit = |c: [f32; 6]| {
         let v = c.iter().rev().fold(0.0, |sum, c| sum * x + c);
         #[expect(
@@ -449,9 +484,20 @@ pub(crate) fn rainbow(share: f32) -> rerun::Color {
         byte
     };
     rerun::Color::from_rgb(
-        fit([0.135_721, 4.615_392, -42.660_32, 132.131_08, -152.942_4, 59.286_38]),
-        fit([0.091_402, 2.194_188, 4.842_966, -14.185_033, 4.277_298, 2.829_566]),
-        fit([0.106_673, 12.641_946, -60.582_05, 110.362_77, -89.903_1, 27.348_25]),
+        fit([
+            0.135_721, 4.615_392, -42.660_32, 132.131_08, -152.942_4, 59.286_38,
+        ]),
+        fit([
+            0.091_402,
+            2.194_188,
+            4.842_966,
+            -14.185_033,
+            4.277_298,
+            2.829_566,
+        ]),
+        fit([
+            0.106_673, 12.641_946, -60.582_05, 110.362_77, -89.903_1, 27.348_25,
+        ]),
     )
 }
 
@@ -490,9 +536,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "the values are set, not computed")]
     fn an_orientation_is_none_or_a_unit() {
         let of = |v| turn(&Val::from(&v));
-        assert_eq!(of(json!({"x": 0.0, "y": 0.0, "z": 0.0, "w": 0.0})), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            of(json!({"x": 0.0, "y": 0.0, "z": 0.0, "w": 0.0})),
+            [0.0, 0.0, 0.0, 1.0]
+        );
         assert_eq!(of(json!({"z": 2.0, "w": 0.0})), [0.0, 0.0, 1.0, 0.0]);
         assert_eq!(of(json!({})), [0.0, 0.0, 0.0, 1.0]);
     }
@@ -513,7 +563,9 @@ pub(crate) mod tests {
         let prefixes: Vec<_> = std::env::split_paths(&ros)
             .map(rosidl_schema::SearchPath::Prefix)
             .collect();
-        rosidl_schema::Registry::load(&prefixes, &[]).ok().map(std::sync::Arc::new)
+        rosidl_schema::Registry::load(&prefixes, &[])
+            .ok()
+            .map(std::sync::Arc::new)
     }
 
     #[test]
@@ -521,7 +573,9 @@ pub(crate) mod tests {
         let Some(registry) = installed() else {
             return;
         };
-        let rec = rerun::RecordingStreamBuilder::new("test").buffered().unwrap();
+        let rec = rerun::RecordingStreamBuilder::new("test")
+            .buffered()
+            .unwrap();
         let mut types = crate::cdr::Types::new(registry);
         let mut drawn = 0;
         for kind in &KINDS {
@@ -536,9 +590,12 @@ pub(crate) mod tests {
                         topic: "/a/topic".to_owned(),
                         ..Look::default()
                     });
-                    for (length, number) in [(0, 0.0), (1, 1.0), (3, 2.0), (2, f64::NAN), (5, -1.0)] {
+                    for (length, number) in [(0, 0.0), (1, 1.0), (3, 2.0), (2, f64::NAN), (5, -1.0)]
+                    {
                         let bytes = reader.sample(length, number);
-                        let msg = reader.read(&bytes).unwrap_or_else(|e| panic!("{msg_type}: {e}"));
+                        let msg = reader
+                            .read(&bytes)
+                            .unwrap_or_else(|e| panic!("{msg_type}: {e}"));
                         let on = Canvas {
                             rec: &rec,
                             path: "world/layers/x",

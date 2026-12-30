@@ -149,35 +149,43 @@ pub(super) fn review_card(ui: &mut egui::Ui, card: &ReviewCard, actions: &mut Ve
         None => format!("{} so far", calls_text(card.steps.len())),
     };
     let decided = card.outcome.as_ref().and_then(|o| o.decided_by.clone());
-    let word = verdict.map_or_else(|| "at work".to_owned(), |v| crate::review::word(v).to_owned());
-    Boxed::new(("review", &card.object, &card.folder), tone, &icons::REVIEW, &title)
-        .head(|h| {
-            h.about(about)
-                .right(decided.map_or_else(String::new, |by| format!("by {by}")))
-                .chip(word, tone)
-        })
-        .show(ui, |b| {
-            b.body(|ui| {
-                let open_from = card.steps.len().saturating_sub(OPEN);
-                for (k, step) in card.steps.iter().enumerate() {
-                    step_row(ui, card, step, k >= open_from && !card.done());
-                }
-                if let Some(o) = &card.outcome {
-                    reasons(ui, o);
-                }
-            });
-            if card.outcome.is_some() {
-                b.foot(|ui| {
-                    if ui.add(kit::quiet("Open its page")).clicked() {
-                        let run = card.folder.parent().and_then(std::path::Path::parent);
-                        actions.push(Action::OpenReview(
-                            run.map(PathBuf::from).unwrap_or_default(),
-                            card.object.clone(),
-                        ));
-                    }
-                });
+    let word = verdict.map_or_else(
+        || "at work".to_owned(),
+        |v| crate::review::word(v).to_owned(),
+    );
+    Boxed::new(
+        ("review", &card.object, &card.folder),
+        tone,
+        &icons::REVIEW,
+        &title,
+    )
+    .head(|h| {
+        h.about(about)
+            .right(decided.map_or_else(String::new, |by| format!("by {by}")))
+            .chip(word, tone)
+    })
+    .show(ui, |b| {
+        b.body(|ui| {
+            let open_from = card.steps.len().saturating_sub(OPEN);
+            for (k, step) in card.steps.iter().enumerate() {
+                step_row(ui, card, step, k >= open_from && !card.done());
+            }
+            if let Some(o) = &card.outcome {
+                reasons(ui, o);
             }
         });
+        if card.outcome.is_some() {
+            b.foot(|ui| {
+                if ui.add(kit::quiet("Open its page")).clicked() {
+                    let run = card.folder.parent().and_then(std::path::Path::parent);
+                    actions.push(Action::OpenReview(
+                        run.map(PathBuf::from).unwrap_or_default(),
+                        card.object.clone(),
+                    ));
+                }
+            });
+        }
+    });
     if !card.done() {
         // Only while it runs, so an idle window does not redraw.
         ui.ctx()

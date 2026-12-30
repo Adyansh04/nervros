@@ -105,8 +105,8 @@ impl Val {
             Self::Rows(names, values) => values
                 .chunks_exact(names.len().max(1))
                 .map(|row| {
-                    let named = names.iter().cloned().zip(row.iter().map(|v| Self::Float(*v)));
-                    Self::Obj(named.collect())
+                    let values = row.iter().map(|v| Self::Float(*v));
+                    Self::Obj(names.iter().cloned().zip(values).collect())
                 })
                 .collect(),
             _ => Cow::Borrowed(&[]),
@@ -170,7 +170,10 @@ impl Val {
     /// A field of a message, to change.
     pub fn field_mut(&mut self, name: &str) -> Option<&mut Self> {
         match self {
-            Self::Obj(fields) => fields.iter_mut().find(|(n, _)| &**n == name).map(|(_, v)| v),
+            Self::Obj(fields) => fields
+                .iter_mut()
+                .find(|(n, _)| &**n == name)
+                .map(|(_, v)| v),
             _ => None,
         }
     }
@@ -183,15 +186,6 @@ impl Val {
         } else if let Self::Obj(fields) = self {
             fields.push((Arc::from(name), value));
         }
-    }
-
-    /// The names of a message's fields.
-    pub fn fields(&self) -> impl Iterator<Item = (&str, &Self)> {
-        let fields = match self {
-            Self::Obj(f) => f.as_slice(),
-            _ => &[],
-        };
-        fields.iter().map(|(n, v)| (&**n, v))
     }
 
     /// The value at a path such as `pose.position` or `tracks.0.name`.
@@ -229,7 +223,9 @@ impl From<&serde_json::Value> for Val {
             }
             Value::Array(a) => Self::List(a.iter().map(Self::from).collect()),
             Value::Object(o) => {
-                let fields = o.iter().map(|(n, v)| (Arc::from(n.as_str()), Self::from(v)));
+                let fields = o
+                    .iter()
+                    .map(|(n, v)| (Arc::from(n.as_str()), Self::from(v)));
                 Self::Obj(fields.collect())
             }
         }
@@ -502,12 +498,14 @@ impl<'a> Cursor<'a> {
         let little = self.little;
         // One loop for each size and order: the compiler turns each into vector instructions.
         Ok(match (raw.as_chunks::<4>(), raw.as_chunks::<8>()) {
-            ((fours, _), _) if size == 4 && little => {
-                fours.iter().map(|b| f32::from_le_bytes(*b).into()).collect()
-            }
-            ((fours, _), _) if size == 4 => {
-                fours.iter().map(|b| f32::from_be_bytes(*b).into()).collect()
-            }
+            ((fours, _), _) if size == 4 && little => fours
+                .iter()
+                .map(|b| f32::from_le_bytes(*b).into())
+                .collect(),
+            ((fours, _), _) if size == 4 => fours
+                .iter()
+                .map(|b| f32::from_be_bytes(*b).into())
+                .collect(),
             (_, (eights, _)) if little => eights.iter().map(|b| f64::from_le_bytes(*b)).collect(),
             (_, (eights, _)) => eights.iter().map(|b| f64::from_be_bytes(*b)).collect(),
         })
@@ -653,7 +651,10 @@ pub(crate) mod tests {
         bytes.extend(5.0f64.to_le_bytes());
         bytes.extend(6.0f64.to_le_bytes());
         let m = of.read(&bytes).unwrap();
-        assert_eq!(m["points"].rows(["y", "z", "x"]), [[2.0, 0.0, 1.0], [4.0, 0.0, 3.0]]);
+        assert_eq!(
+            m["points"].rows(["y", "z", "x"]),
+            [[2.0, 0.0, 1.0], [4.0, 0.0, 3.0]]
+        );
         assert_eq!(m["points"].entries()[1]["y"].as_f64(), Some(4.0));
         assert_eq!(m["cells"], Val::Cells(vec![-1, 0, 100]));
         assert_eq!(&*m["fixed"].floats(), &[5.0, 6.0]);

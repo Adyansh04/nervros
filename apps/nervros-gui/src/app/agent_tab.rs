@@ -19,6 +19,7 @@ use nervros_core::tools::Status;
 
 use super::Gui;
 use super::bars::quota;
+use crate::chat::in_words;
 use crate::kit::{self, Boxed, Group, Head, Lead, Row, Tile, Tone};
 use crate::toasts::Kind;
 use crate::{icons, theme};
@@ -138,12 +139,13 @@ impl Gui {
     /// Earlier sessions to carry on or keep as tests, then what the agent keeps (memory, rules,
     /// goals, proposed fixes), then the models and quotas.
     pub(super) fn agent_tab(&mut self, ui: &mut egui::Ui) {
-        self.sessions_list(ui);
-        self.models_list(ui);
+        // What waits for the operator, then what they told it, then how it works.
+        self.inbox_list(ui);
         self.rules_list(ui);
         self.memory_list(ui);
         self.goals_list(ui);
-        self.inbox_list(ui);
+        self.sessions_list(ui);
+        self.models_list(ui);
     }
 
     fn sessions_list(&mut self, ui: &mut egui::Ui) {
@@ -178,7 +180,14 @@ impl Gui {
                     .iter()
                     .map(|s| Tile {
                         name: &s.first,
-                        colour: Some(if s.resumable { Tone::Accent } else { Tone::Plain }.colour()),
+                        colour: Some(
+                            if s.resumable {
+                                Tone::Accent
+                            } else {
+                                Tone::Plain
+                            }
+                            .colour(),
+                        ),
                         about: if s.resumable {
                             format!("{}, {} messages", s.when, s.messages)
                         } else {
@@ -195,7 +204,10 @@ impl Gui {
                         actions: if s.resumable {
                             vec![
                                 ("Resume", "Carry on this conversation"),
-                                ("Save as test", "Keep it as an eval case, expecting what happened"),
+                                (
+                                    "Save as test",
+                                    "Keep it as an eval case, expecting what happened",
+                                ),
                             ]
                         } else {
                             vec![("Save as test", OLD_VERSION)]
@@ -203,8 +215,9 @@ impl Gui {
                         ..Tile::default()
                     })
                     .collect();
-                pressed = kit::tiles(ui, "sessions", &tiles)
-                    .map(|(n, button)| (listed[n].path.clone(), listed[n].resumable && button == 0));
+                pressed = kit::tiles(ui, "sessions", &tiles).map(|(n, button)| {
+                    (listed[n].path.clone(), listed[n].resumable && button == 0)
+                });
             });
         if keep {
             let log = self.log_path.clone();
@@ -302,9 +315,12 @@ impl Gui {
                     .show(ui, |b| {
                         b.body(|ui| {
                             let mut facts = vec![
-                                ("Failed", format!("{} on {}: {}", p.skill, p.target, p.failure)),
+                                (
+                                    "Failed",
+                                    format!("{} on {}: {}", p.skill, p.target, p.failure),
+                                ),
                                 ("Why this", p.why.clone()),
-                                ("Runs", format!("{} {}", p.tool, p.args)),
+                                ("Runs", format!("{}, {}", p.tool, in_words(&p.args))),
                             ];
                             if p.state == State::Accepted {
                                 let since = self.fixes.since.get(&p.id).and_then(Option::as_ref);
@@ -412,7 +428,10 @@ impl Gui {
         let group = Group::new(&icons::LIBRARY, Tone::Kept, "Memory").count(notes.len());
         group.show(ui, |ui| {
             if notes.is_empty() {
-                kit::empty(ui, "Nothing yet: say \"remember that\" and the rest in the chat.");
+                kit::empty(
+                    ui,
+                    "Nothing yet: say \"remember that\" and the rest in the chat.",
+                );
                 return;
             }
             let said: Vec<String> = notes.iter().map(|n| n.said(now_s)).collect();
@@ -488,11 +507,16 @@ impl Gui {
                         .enumerate()
                         .map(|(n, m)| {
                             let order = if n == 0 { "Uses" } else { "Then" };
-                            (order.to_owned(), format!("{}, {}", m.id, quota(router, m, now)))
+                            (
+                                order.to_owned(),
+                                format!("{}, {}", m.id, quota(router, m, now)),
+                            )
                         })
                         .collect();
                     let skips = skipped.iter();
-                    facts.extend(skips.map(|(id, why)| ("Skipped".to_owned(), format!("{id}: {why:?}"))));
+                    facts.extend(
+                        skips.map(|(id, why)| ("Skipped".to_owned(), format!("{id}: {why:?}"))),
+                    );
                     if facts.is_empty() {
                         kit::empty(ui, "Off: models.toml lists no model for it.");
                     }
@@ -538,10 +562,7 @@ fn rules_view(ui: &mut egui::Ui, rules: &[Rule]) -> Option<u32> {
                 name: &rule.said,
                 colour: Some(Tone::Warn.colour()),
                 about: format!("checked: {}", rule.checked()),
-                facts: vec![
-                    ("You said", rule.said.clone()),
-                    ("Checked", rule.checked()),
-                ],
+                facts: vec![("You said", rule.said.clone()), ("Checked", rule.checked())],
                 actions: vec![("Remove", "Plans need not keep to it any more")],
                 ..Tile::default()
             })
@@ -581,14 +602,14 @@ mod tests {
         })
         .collect();
         let mut harness = crate::testkit::harness(egui::vec2(360.0, 200.0), move |ui| {
-                theme::apply(ui);
-                egui::Frame::new()
-                    .fill(theme::pan())
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        let _ = rules_view(ui, &rules);
-                    });
-            });
+            theme::apply(ui);
+            egui::Frame::new()
+                .fill(theme::pan())
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    let _ = rules_view(ui, &rules);
+                });
+        });
         harness.run();
         harness.fit_contents();
         let options = egui_kittest::SnapshotOptions::new();

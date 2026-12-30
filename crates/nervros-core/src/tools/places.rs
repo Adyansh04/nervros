@@ -131,18 +131,25 @@ impl Places {
     }
 }
 
-/// What to call a room from the world model: its name, or what it is (its `type`) while the name
-/// is only canopy's placeholder, such as "room C" or, past the alphabet, "room 354".
+/// What to call a room from the world model, by its `name` and `type`.
 #[must_use]
 pub fn room_label(room: &serde_json::Value) -> Option<&str> {
-    let name = room["name"].as_str().filter(|n| !n.is_empty());
-    let placeholder = name.is_none_or(|n| {
-        n.strip_prefix("room ").is_some_and(|rest| {
-            rest.chars().all(|c| c.is_ascii_uppercase()) || rest.chars().all(|c| c.is_ascii_digit())
-        })
+    let text = |key: &str| room[key].as_str().unwrap_or_default();
+    Some(room_called(text("name"), text("type"))).filter(|called| !called.is_empty())
+}
+
+/// What to call a room with that name and of that type: its name, or its type while the name is
+/// only canopy's placeholder, such as "room C" or, past the alphabet, "room 354".
+#[must_use]
+pub fn room_called<'a>(name: &'a str, kind: &'a str) -> &'a str {
+    let placeholder = name.strip_prefix("room ").is_some_and(|rest| {
+        rest.chars().all(|c| c.is_ascii_uppercase()) || rest.chars().all(|c| c.is_ascii_digit())
     });
-    let kind = room["type"].as_str().filter(|t| !t.is_empty());
-    if placeholder { kind.or(name) } else { name }
+    if (placeholder || name.is_empty()) && !kind.is_empty() {
+        kind
+    } else {
+        name
+    }
 }
 
 /// The place among `places` called `name`, by its name or an alias, as every lookup finds one.

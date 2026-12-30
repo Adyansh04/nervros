@@ -12,8 +12,8 @@ use rerun::external::egui::{
     self, Align, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke, StrokeKind,
     WidgetInfo, WidgetType, pos2, vec2,
 };
+use rerun::external::re_memory;
 use rerun::external::re_ui::UiExt as _;
-use rerun::external::{eframe, re_memory};
 
 use super::{Gui, PAUSE_HINT, STOP_HINT, Tab};
 use crate::kit::{self, Tone};
@@ -25,10 +25,10 @@ const MODULE: f32 = 46.0;
 const DOING: f32 = 340.0;
 
 /// What the robot does now, for the top bar.
-struct Doing {
-    tone: Tone,
-    title: String,
-    about: String,
+pub(super) struct Doing {
+    pub(super) tone: Tone,
+    pub(super) title: String,
+    pub(super) about: String,
     /// The plan's steps as one bar, while there is a plan.
     bar: Vec<(f32, Tone, f32)>,
 }
@@ -83,7 +83,8 @@ impl Gui {
         let state = take(DOING.min(room));
         self.doing_module(ui, state, &doing);
         let rest = room - state.width();
-        if rest > 90.0 {
+        // Before an audience the graph, the model and what it costs are nobody's concern.
+        if rest > 90.0 && !self.presenting {
             self.facts_module(ui, take(rest));
         }
     }
@@ -95,7 +96,13 @@ impl Gui {
         let at = rect.min + vec2(12.0, 5.0);
         let painter = ui.painter().with_clip_rect(rect.shrink(4.0));
         let ink = theme::text();
-        painter.text(at, egui::Align2::LEFT_TOP, "NervROS", theme::bold(16.0), ink);
+        painter.text(
+            at,
+            egui::Align2::LEFT_TOP,
+            "NervROS",
+            theme::bold(16.0),
+            ink,
+        );
         let text = kit::job(&[(name, theme::body(12.0), theme::dim())]);
         let text = kit::cut(ui, text, rect.width() - 24.0, 1);
         painter.galley(at + vec2(0.0, 20.0), text, theme::dim());
@@ -104,14 +111,14 @@ impl Gui {
     }
 
     /// What the robot does or waits for, first what wants the operator.
-    fn doing(&self) -> Doing {
+    pub(super) fn doing(&self) -> Doing {
         let plan = self.chat.latest_plan();
         let bar = plan.map(crate::chat::plan_bar).unwrap_or_default();
         let intent = plan.map_or_else(String::new, |p| crate::chat::capitalise(p.intent()));
         let now = |tone, title: &str, about: String, bar| Doing {
             tone,
-            title: title.to_owned(),
-            about,
+            title: crate::audience::words(title).into_owned(),
+            about: crate::audience::words(&about).into_owned(),
             bar,
         };
         if self.stopping() {
@@ -130,13 +137,19 @@ impl Gui {
             return now(Tone::Info, "Waits for your answer", text, Vec::new());
         }
         if let Some(p) = plan.filter(|p| p.running()) {
-            let title = p
-                .step_now()
-                .map_or_else(|| "At work".to_owned(), |s: &PlannedStep| crate::chat::step_title(s));
+            let title = p.step_now().map_or_else(
+                || "At work".to_owned(),
+                |s: &PlannedStep| crate::chat::step_title(s),
+            );
             let (at, of) = p.place();
             let about = format!("Step {at} of {of}: {intent}");
             return if p.paused() {
-                now(Tone::Warn, "Paused", format!("{title}, step {at} of {of}"), bar)
+                now(
+                    Tone::Warn,
+                    "Paused",
+                    format!("{title}, step {at} of {of}"),
+                    bar,
+                )
             } else {
                 now(Tone::Info, &title, about, bar)
             };
@@ -145,7 +158,12 @@ impl Gui {
         let running = nervros_core::job::JobState::Running;
         if let Some(job) = jobs.iter().find(|j| j.state == running) {
             let kind = crate::chat::capitalise(job.kind.as_str());
-            return now(Tone::Info, &job.name, format!("{kind} {}", job.id), Vec::new());
+            return now(
+                Tone::Info,
+                &job.name,
+                format!("{kind} {}", job.id),
+                Vec::new(),
+            );
         }
         if self.mission_running() {
             let about = "Started outside this window".to_owned();
@@ -207,7 +225,7 @@ impl Gui {
             (
                 live.topics,
                 live.executor.is_some(),
-                live.battery.as_ref().and_then(crate::robot::charge),
+                live.battery.as_deref().and_then(crate::robot::charge),
             )
         };
         let mut cells = Vec::with_capacity(5);
@@ -279,11 +297,8 @@ impl Gui {
         let mut width = 0.0;
         let mut shown = Vec::new();
         for cell in self.facts() {
-            let name = painter.layout_no_wrap(
-                cell.name.to_owned(),
-                theme::body(11.5),
-                theme::dim(),
-            );
+            let name =
+                painter.layout_no_wrap(cell.name.to_owned(), theme::body(11.5), theme::dim());
             let value =
                 painter.layout_no_wrap(cell.value.clone(), theme::bold(13.0), theme::text());
             let wide = name.size().x.max(value.size().x + 13.0) + 26.0;
@@ -339,7 +354,9 @@ impl Gui {
             .stroke(Stroke::NONE)
             .corner_radius(corners)
             .min_size(size);
-        if ui.add(stop).on_hover_text(STOP_HINT).clicked() {
+        let stop = ui.add(stop);
+        super::keys::mark(ui.ctx(), stop.rect, "Ctrl+Shift+S");
+        if stop.on_hover_text(STOP_HINT).clicked() {
             self.send(Command::StopMission);
         }
         let can_pause = self
@@ -373,7 +390,8 @@ impl Gui {
                 }
             }
         }
-        if let Some(at) = self.viewing {
+        // The time bar has this button too, while the strip shows.
+        if let Some(at) = self.viewing.filter(|_| !self.strip_open) {
             let ago = crate::sessions::ago(nervros_core::unix_secs(at));
             if ui
                 .add(kit::primary("Back to live"))
@@ -439,7 +457,63 @@ impl Gui {
         self.model_status().0
     }
 
-    pub(super) fn status_bar(&self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+    /// The line under the panels.
+    pub(super) fn status(&self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("nervros_status")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::gap())
+                    .inner_margin(egui::Margin::symmetric(theme::GAP + 6, 5)),
+            )
+            .show(ui, |ui| {
+                theme::apply(ui);
+                self.status_bar(ui);
+            });
+    }
+
+    /// What is written beside the robot on the map: how fast it goes, its charge, what it holds,
+    /// and the values asked to be plotted.
+    pub(super) fn words_beside(&self) {
+        if !self.bridge.layers.shown(nervros_viz::BESIDE_LAYER) {
+            return;
+        }
+        let mut words = Vec::new();
+        self.bridge
+            .signals
+            .read(nervros_viz::signals::Group::Robot, |all| {
+                let speed = all
+                    .iter()
+                    .find(|s| s.name == "Speed")
+                    .and_then(|s| s.last());
+                if let Some(speed) = speed.filter(|v| *v >= 0.05) {
+                    words.push(format!("{speed:.1} m/s"));
+                }
+            });
+        let live = self.live();
+        if let Some(charge) = live.battery.as_deref().and_then(crate::robot::charge) {
+            words.push(format!("{charge:.0} %"));
+        }
+        if let Some(state) = &live.executor {
+            let hands = self.agent.profile.hands();
+            let held = hands.all(state).filter(|(_, what)| !what.is_empty());
+            words.extend(held.map(|(_, what)| format!("holds {}", live.held(&what))));
+        }
+        drop(live);
+        self.bridge
+            .signals
+            .read(nervros_viz::signals::Group::Asked, |all| {
+                let last = |s: &&nervros_viz::signals::Series| {
+                    let value = s.last()?;
+                    // One that is no longer read says nothing of now.
+                    (s.since()? < 2.0).then(|| format!("{} {value:.1} {}", s.name, s.unit))
+                };
+                words.extend(all.iter().filter_map(last).map(|w| w.trim_end().to_owned()));
+            });
+        self.bridge.beside(&words.join("  "));
+    }
+
+    pub(super) fn status_bar(&self, ui: &mut egui::Ui) {
         let item = |s: String| RichText::new(s).small().color(theme::dim());
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
@@ -449,7 +523,11 @@ impl Gui {
                     ui.label(RichText::new(text).small().color(theme::info()));
                 }
                 None if self.mission_running() => {
-                    ui.label(RichText::new("Mission running").small().color(theme::info()));
+                    ui.label(
+                        RichText::new("Mission running")
+                            .small()
+                            .color(theme::info()),
+                    );
                 }
                 None => {
                     ui.label(item("Idle".to_owned()));
@@ -492,8 +570,8 @@ impl Gui {
                 let gb = bytes as f64 / 1e9;
                 ui.label(item(format!("Memory {gb:.1} GB")));
             }
-            if let Some(cpu) = frame.info().cpu_usage {
-                ui.label(item(format!("UI {:.1} ms", cpu * 1000.0)));
+            if self.settings.now.meter {
+                self.frames.show(ui);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // The file's name tells sessions apart; the hover says where it is.
@@ -505,6 +583,80 @@ impl Gui {
                     .on_hover_text(self.log_path.display().to_string());
             });
         });
+    }
+}
+
+/// How long frames take, for the frame meter.
+#[derive(Debug, Default)]
+pub(super) struct Meter {
+    /// All of each of the last frames, ms: the window's, the viewer's and what egui makes of them.
+    all: std::collections::VecDeque<f32>,
+    began: Option<std::time::Instant>,
+    viewer: f32,
+    /// The window's own part of the last frame, ms.
+    own: f32,
+}
+
+/// How many frames the meter's curve shows.
+const FRAMES: usize = 120;
+
+fn ms(d: Duration) -> f32 {
+    d.as_secs_f32() * 1000.0
+}
+
+impl Meter {
+    /// A frame begins; `last` is how long the one before took, seconds, with what egui made of it.
+    pub(super) fn begin(&mut self, last: Option<f32>) {
+        let last = last.map_or(self.own + self.viewer, |s| s * 1000.0);
+        if last > 0.0 {
+            if self.all.len() == FRAMES {
+                self.all.pop_front();
+            }
+            self.all.push_back(last);
+        }
+        self.viewer = 0.0;
+        self.began = Some(std::time::Instant::now());
+    }
+
+    pub(super) fn viewer(&mut self, took: Duration) {
+        self.viewer = ms(took);
+    }
+
+    /// The window's own part of the last frame and the viewer's, ms.
+    #[cfg(test)]
+    pub(super) fn parts(&self) -> (f32, f32) {
+        (self.own, self.viewer)
+    }
+
+    pub(super) fn end(&mut self) {
+        if let Some(began) = self.began.take() {
+            self.own = (ms(began.elapsed()) - self.viewer).max(0.0);
+        }
+    }
+
+    fn show(&self, ui: &mut egui::Ui) {
+        let Some(last) = self.all.back() else {
+            return;
+        };
+        let (rect, _) = ui.allocate_exact_size(vec2(96.0, 16.0), Sense::hover());
+        let curve: Vec<f32> = self.all.iter().copied().collect();
+        let worst = curve.iter().copied().fold(0.0, f32::max);
+        // The top is one frame of a 30 Hz picture, or the worst when that is slower.
+        kit::curve_at(ui, rect, &curve, [0.0, worst.max(33.3)], theme::info());
+        let text = format!(
+            "Frame {last:.1} ms, window {:.1}, slowest {worst:.0}",
+            self.own
+        );
+        let ink = if worst > 33.3 {
+            theme::warn()
+        } else {
+            theme::dim()
+        };
+        ui.label(RichText::new(text).small().color(ink))
+            .on_hover_text(
+                "How long the last frame took, the part of it that is this window without the 3D \
+             views, and the slowest of the last 120",
+            );
     }
 }
 

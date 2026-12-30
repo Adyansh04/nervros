@@ -29,17 +29,15 @@ fn object_name(o: &Value) -> &str {
 }
 
 /// Every object's name above it, as one batch redrawn whole.
-pub(super) fn draw_object_names(rec: &RecordingStream, path: &str, msg: &Value) {
+pub(super) fn draw_object_names(rec: &RecordingStream, path: &str, msg: &Value, without_ids: bool) {
     let list = msg["objects"].as_array().map_or(&[][..], Vec::as_slice);
     let (mut at, mut names) = (Vec::new(), Vec::new());
     for o in list.iter().filter(|o| o["state"].as_u64() != Some(REMOVED)) {
         let [x, y, z] = xyz(&o["pose"]["position"]);
         at.push([x, y, z + xyz(&o["size"])[2] / 2.0 + 0.05]);
-        names.push(format!(
-            "{} {}",
-            o["id"].as_str().unwrap_or_default(),
-            object_name(o)
-        ));
+        let id = o["id"].as_str().filter(|_| !without_ids);
+        let name = object_name(o);
+        names.push(id.map_or_else(|| name.to_owned(), |id| format!("{id} {name}")));
     }
     put(
         rec,

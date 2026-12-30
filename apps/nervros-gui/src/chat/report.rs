@@ -22,7 +22,9 @@ pub(super) fn report(ui: &mut egui::Ui, text: &str) {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let robot = RichText::new("Robot").font(theme::bold(13.0));
                     ui.label(robot.color(theme::robot()));
-                    ui.add(egui::Label::new(RichText::new(report_text(text)).size(13.0)).wrap());
+                    let told = report_text(text);
+                    let told = RichText::new(crate::audience::report(&told)).size(13.0);
+                    ui.add(egui::Label::new(told).wrap());
                 });
             });
         });

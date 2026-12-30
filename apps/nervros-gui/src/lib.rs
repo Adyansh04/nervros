@@ -2,6 +2,8 @@
 
 mod app;
 mod attach;
+mod audience;
+mod call;
 mod chat;
 mod clock;
 mod editor;
@@ -15,6 +17,7 @@ mod programs;
 mod review;
 mod robot;
 mod sessions;
+mod settings;
 mod talk;
 mod taught;
 #[cfg(test)]

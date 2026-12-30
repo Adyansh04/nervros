@@ -53,6 +53,7 @@ impl Gui {
             .map_or(&[][..], |v| v.layers.as_slice());
         if layers_view(ui, &self.bridge.layers, config) {
             self.open_strip(super::strip::Tab::Topics);
+            self.topic_search.start();
         }
     }
 }
@@ -63,7 +64,10 @@ pub(super) fn places_group(ui: &mut egui::Ui, places: &[PlaceConfig], actions: &
     let group = Group::new(&icons::MISSION, Tone::Accent, "Places").count(places.len());
     group.show(ui, |ui| {
         if places.is_empty() {
-            kit::empty(ui, "None yet: ask the agent to remember where the robot stands.");
+            kit::empty(
+                ui,
+                "None yet: ask the agent to remember where the robot stands.",
+            );
             return;
         }
         let names: Vec<String> = places.iter().map(|p| p.name.replace('_', " ")).collect();
@@ -138,7 +142,10 @@ pub(super) fn rooms_group(
         .action("Explore", about, true)
         .show(ui, |ui| {
             if list.is_empty() {
-                kit::empty(ui, "None yet: the robot has not seen enough walls to tell rooms.");
+                kit::empty(
+                    ui,
+                    "None yet: the robot has not seen enough walls to tell rooms.",
+                );
             }
             ui.spacing_mut().item_spacing.y = 6.0;
             for room in &list {
@@ -175,7 +182,9 @@ fn room_row(ui: &mut egui::Ui, room: &Value, things: &[Thing]) -> Option<Picked>
     if let Some(floor) = floor {
         #[expect(clippy::cast_possible_truncation, reason = "a share of 1")]
         let bar = floor as f32;
-        head = head.bar(bar, tone).right(format!("{:>3.0} %", floor * 100.0));
+        head = head
+            .bar(bar, tone)
+            .right(format!("{:>3.0} %", floor * 100.0));
     }
     let mut picked = None;
     kit::fold(ui, ("room", id), head, Row::Own(None), false, |ui| {
@@ -199,7 +208,12 @@ fn room_row(ui: &mut egui::Ui, room: &Value, things: &[Thing]) -> Option<Picked>
             let seen = thing
                 .seen_s
                 .map_or_else(String::new, |at| nervros_core::ago((now - at).max(0.0)));
-            if thing_line(ui, &icons::MARK, &thing.name, &format!("{}  {seen}", thing.id)) {
+            if thing_line(
+                ui,
+                &icons::MARK,
+                &thing.name,
+                &format!("{}  {seen}", thing.id),
+            ) {
                 picked = Some(Picked::Object(thing.id.clone()));
             }
         }
@@ -305,7 +319,10 @@ pub(super) fn zones_group(
     group.show(ui, |ui| {
         zone_buttons(ui, actions);
         if zones.is_empty() {
-            kit::empty(ui, "None: the robot may go anywhere on the map, at full speed.");
+            kit::empty(
+                ui,
+                "None: the robot may go anywhere on the map, at full speed.",
+            );
             return;
         }
         let tiles: Vec<Tile<'_>> = zones.iter().map(|z| zone_tile(z, in_force)).collect();
@@ -353,7 +370,10 @@ fn zone_tile<'a>(zone: &'a Zone, in_force: &[Zone]) -> Tile<'a> {
         facts.push(("In force now", if now { "yes" } else { "no" }.to_owned()));
     }
     if matches!(zone.rule, Rule::Slow(_)) {
-        facts.push(("Kept by", "Nav2, which slows the robot to it inside".to_owned()));
+        facts.push((
+            "Kept by",
+            "Nav2, which slows the robot to it inside".to_owned(),
+        ));
     }
     Tile {
         name: &zone.name,
@@ -382,6 +402,21 @@ const GROUPS: [&str; 7] = [
     nervros_viz::YOURS,
 ];
 
+/// What the layers say of themselves, each once with those that say it.
+fn notes<'a>(rows: &[&'a nervros_viz::LayerState]) -> Vec<(&'a str, Vec<&'a str>)> {
+    let mut all: Vec<(&str, Vec<&str>)> = Vec::new();
+    for layer in rows {
+        let Some(note) = layer.note.as_deref() else {
+            continue;
+        };
+        match all.iter_mut().find(|(said, _)| *said == note) {
+            Some((_, names)) => names.push(&layer.name),
+            None => all.push((note, vec![&layer.name])),
+        }
+    }
+    all
+}
+
 /// The heading a layer goes under, and its colour when it has one of its own: the word of the
 /// profile or of whoever added it, else what its type or name says.
 fn group_of<'a>(
@@ -408,7 +443,9 @@ fn group_of<'a>(
         return (group, None);
     }
     let group = match layer.name.as_str() {
-        "Robot model" | "Trail" | "Plan" => "Robot",
+        "Robot model" | "Trail" | "Plan" | nervros_viz::GHOST_LAYER | nervros_viz::BESIDE_LAYER => {
+            "Robot"
+        }
         "Zones" => "Navigation",
         "Arm obstacles" => "Arms",
         "Map" | "Rooms" | "Objects" | "Object names" | "Camera coverage" => "World model",
@@ -465,7 +502,11 @@ pub(super) fn layers_view(
         };
         let mut head = Group::new(icon, tone, group).count(rows.len());
         if yours {
-            head = head.action("Add a topic", "Every topic of the robot, each drawn at a press", false);
+            head = head.action(
+                "Add a topic",
+                "Every topic of the robot, each drawn at a press",
+                false,
+            );
         }
         topics |= head.show(ui, |ui| {
             if rows.is_empty() {
@@ -494,11 +535,14 @@ pub(super) fn layers_view(
             if let Some((n, on)) = kit::switches(ui, &switches) {
                 layers.set(switches[n].name, on);
             }
-            for layer in &rows {
-                if let Some(note) = &layer.note {
-                    let text = format!("{}: {note}", layer.name);
-                    ui.label(RichText::new(text).size(12.0).color(theme::warn()));
-                }
+            for (note, names) in notes(&rows) {
+                let ink = if note == nervros_viz::NO_MESSAGE {
+                    theme::dim()
+                } else {
+                    theme::warn()
+                };
+                let text = format!("{}: {note}", names.join(", "));
+                ui.label(RichText::new(text).size(12.0).color(ink));
             }
         });
     }

@@ -47,7 +47,7 @@ impl Gui {
     }
 
     /// The name the world model has for what was picked, and whether it is a thing or a room.
-    fn picked_name(&self, picked: &Picked) -> (String, &'static str) {
+    pub(super) fn picked_name(&self, picked: &Picked) -> (String, &'static str) {
         let live = self.live();
         match picked {
             Picked::Object(id) => {
@@ -59,13 +59,16 @@ impl Gui {
                 let named = |k: &str| {
                     let rooms = live.rooms.as_ref()?["rooms"].as_array()?;
                     let room = rooms.iter().find(|r| r["id"] == id.as_str())?;
-                    room[k].as_str().filter(|t| !t.is_empty()).map(str::to_owned)
+                    room[k]
+                        .as_str()
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_owned)
                 };
                 let name = named("type").or_else(|| named("name"));
                 let name = name.map_or_else(|| id.clone(), |n| format!("{id} ({n})"));
                 (name, "a room")
             }
-            Picked::Point([x, y]) => (format!("x {x:.2}, y {y:.2} on the map"), "a spot"),
+            Picked::Point([x, y]) => (format!("the spot at x {x:.2}, y {y:.2}"), "on the map"),
         }
     }
 
@@ -83,8 +86,14 @@ impl Gui {
                     ("Pick it up", format!("Pick up {what}.")),
                     ("Look at it", format!("Go to {what} and look at it.")),
                     ("What is it?", format!("Tell me about {what}.")),
-                    ("Its history", format!("Where was {what} before, and what changed?")),
-                    ("Keep away", format!("Keep the robot out of the space around {what}.")),
+                    (
+                        "Its history",
+                        format!("Where was {what} before, and what changed?"),
+                    ),
+                    (
+                        "Keep away",
+                        format!("Keep the robot out of the space around {what}."),
+                    ),
                 ],
             ),
             Picked::Room(id) => (
@@ -196,7 +205,7 @@ impl Gui {
     fn named(&self) -> Vec<mention::Named> {
         let live = self.live();
         let places = self.agent.places.all();
-        mention::all(&live.things, live.rooms.as_ref(), &places)
+        mention::all(&live.things, live.rooms.as_deref(), &places)
     }
 
     fn composer(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -206,9 +215,11 @@ impl Gui {
         let naming = focused
             .then(|| mention::typing(ui.ctx(), id, &self.input))
             .flatten();
-        let found = naming.as_ref().map(|t| mention::matching(self.named(), &t.words));
+        let found = naming
+            .as_ref()
+            .map(|t| mention::matching(self.named(), &t.words));
         let mut list = found.unwrap_or_default();
-        let chosen = mention::keys(ui, &mut self.naming, list.len());
+        let chosen = kit::steer(ui, &mut self.naming, list.len());
         let mut chosen = chosen.map(|n| list.swap_remove(n));
         let enter = self.field_keys(ui, focused);
         let working = self.chat.turn.is_some();
@@ -245,6 +256,12 @@ impl Gui {
                     } else {
                         "Message the robot; @ names a thing, a room or a place"
                     };
+                    // What the microphone hears, as it is heard: it is sent at the release.
+                    let said = self.talk.as_ref().map(crate::talk::Talk::so_far);
+                    if let Some(said) = said.filter(|s| !s.is_empty()) {
+                        let text = RichText::new(said).size(14.0).color(theme::info());
+                        ui.add(egui::Label::new(text).wrap());
+                    }
                     let edit = egui::TextEdit::multiline(&mut self.input)
                         .id(id)
                         .hint_text(RichText::new(hint).color(theme::faint()))
@@ -253,6 +270,13 @@ impl Gui {
                         .frame(Frame::NONE)
                         .margin(Margin::ZERO);
                     ui.add(edit);
+                    let picked = self.picked.borrow().clone();
+                    if let Some(picked) = picked {
+                        let what = self.picked_name(&picked).0;
+                        if super::pointing::meant(&self.input, &what).is_some() {
+                            super::pointing::meant_label(ui, &what);
+                        }
+                    }
                     self.composer_row(ui, (sees, working, enter), actions);
                 });
             })
@@ -279,9 +303,7 @@ impl Gui {
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("suggestions")
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                    )
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -320,6 +342,14 @@ impl Gui {
             {
                 self.attachments.paste(ui.ctx());
             }
+            if sees {
+                let point = kit::icon_button(ui, &icons::POINT, "Point at something");
+                super::keys::mark(ui.ctx(), point.rect, "Ctrl+Shift+O");
+                let hint = "Draw around something in a camera's picture and say \"this one\"";
+                if point.on_hover_text(hint).clicked() {
+                    self.point_at();
+                }
+            }
             self.talk_button(ui, actions);
             let model = self.model_name();
             let model = kit::quiet(model).fill(egui::Color32::TRANSPARENT);
@@ -341,6 +371,7 @@ impl Gui {
                     let send = ui
                         .add_enabled(has_text, kit::primary("Send"))
                         .on_hover_text(hint);
+                    super::keys::mark(ui.ctx(), send.rect, "Enter");
                     if has_text && (enter || send.clicked()) {
                         actions.push(Action::Say(
                             std::mem::take(&mut self.input).trim().to_owned(),
@@ -349,7 +380,11 @@ impl Gui {
                 }
                 if let Some((used, window)) = self.chat.context {
                     let full = used * 100 / window.max(1);
-                    let ink = if full >= 75 { theme::warn() } else { theme::dim() };
+                    let ink = if full >= 75 {
+                        theme::warn()
+                    } else {
+                        theme::dim()
+                    };
                     let text = format!("{full} % of {}", crate::chat::thousands(window));
                     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(ink)).truncate());
                 }
@@ -371,6 +406,7 @@ impl Gui {
         let button = ui
             .add(button)
             .on_hover_text("Hold to speak to the robot and release to send; or hold Ctrl+M");
+        super::keys::mark(ui.ctx(), button.rect, "Ctrl+M");
         let held = button.is_pointer_button_down_on() || crate::talk::key_held(ui.ctx());
         match talk.follow(ui.ctx(), held) {
             Some(Ok(words)) => actions.push(Action::Say(words)),

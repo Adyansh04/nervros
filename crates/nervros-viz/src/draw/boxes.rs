@@ -23,7 +23,7 @@ pub(crate) fn boxes(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
         _ => vec![found(msg, None)],
     };
     on.place(msg)?;
-    let named = found.iter().any(|f| f.name.is_some());
+    let any_named = found.iter().any(|f| f.name.is_some());
     let colour = |f: &Found| match &f.name {
         Some(name) if !look.chosen => object_colour(name.split(' ').next().unwrap_or(name), 255),
         _ => look.rgb(),
@@ -34,7 +34,7 @@ pub(crate) fn boxes(on: &Canvas<'_>, look: &Look, msg: &Val) -> Done {
     )
     .with_quaternions(found.iter().map(|f| quaternion(&f.at)))
     .with_colors(found.iter().map(colour));
-    if named {
+    if any_named {
         let names = found.iter().map(|f| f.name.clone().unwrap_or_default());
         drawn = drawn.with_labels(names).with_show_labels(true);
     }

@@ -1213,6 +1213,10 @@ struct Parts {
 impl Parts {
     /// Builds every part the profile has, its files beside `ledger`, without the parts named in
     /// `without`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "each part built once, in the order they need each other"
+    )]
     fn assemble(
         profile: &Profile,
         (robot, guard): (&Arc<dyn RobotPort>, &Arc<Guard>),

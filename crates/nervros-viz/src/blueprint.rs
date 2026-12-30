@@ -13,7 +13,8 @@ use rerun::blueprint::components::{
 use rerun::external::re_log_types::{BlueprintActivationCommand, RecordingId};
 use rerun::external::re_sdk_types::SerializedComponentBatch;
 use rerun::external::re_sdk_types::blueprint::archetypes::{
-    Background, ContainerBlueprint, EyeControls3D, LineGrid3D, ViewBlueprint, ViewContents, ViewportBlueprint,
+    Background, ContainerBlueprint, EyeControls3D, LineGrid3D, ViewBlueprint, ViewContents,
+    ViewportBlueprint,
 };
 use rerun::{AsComponents, RecordingStream, RecordingStreamBuilder, RecordingStreamResult};
 
@@ -29,10 +30,12 @@ const CAMERA_BACKGROUND: [u8; 3] = [0x13, 0x15, 0x18];
 const PITCH_DEG: f32 = 52.0;
 /// How steeply it looks down on the robot it follows: lower, so the robot reads as a body.
 const FOLLOW_PITCH_DEG: f32 = 35.0;
+/// What the view of a followed robot takes in around it, m.
+const AROUND_ROBOT: [f32; 4] = [-1.9, -1.9, 1.9, 1.9];
 /// The 3D view's vertical field of view, which is the viewer's own.
 const FOV_Y_DEG: f32 = 55.0;
 /// The heights the panes share: the world, the cameras.
-const ROWS: [f32; 2] = [3.0, 1.0];
+const ROWS: [f32; 2] = [2.5, 1.0];
 /// The viewer's width over its height until a window says its own.
 const ASPECT: f32 = 1.0;
 
@@ -288,7 +291,8 @@ impl Layout {
     pub(super) fn map(&self, extent: [f32; 4]) {
         *lock(&self.bounds) = Some(extent);
         let framed = *lock(&self.framed);
-        if framed.is_none_or(|framed| outgrows(framed, extent)) {
+        // A followed robot is what is framed, however the map grows.
+        if !self.following() && framed.is_none_or(|framed| outgrows(framed, extent)) {
             self.send();
         }
     }
@@ -301,24 +305,32 @@ fn outgrows([x0, y0, x1, y1]: [f32; 4], [a0, b0, a1, b1]: [f32; 4]) -> bool {
     a0 < x0 - MARGIN || b0 < y0 - MARGIN || a1 > x1 + MARGIN || b1 > y1 + MARGIN
 }
 
+/// The name of the view of the world, and what the view of one object alone is called after it.
+const WORLD: &str = "World";
+pub(super) const ALONE: &str = " on its model";
+
+/// Whether the view of that name shows a camera's picture: every one but the 3D views does.
+#[must_use]
+pub fn is_picture(view: &str) -> bool {
+    view != WORLD && !view.ends_with(ALONE)
+}
+
 /// A camera's picture as a pane.
 fn camera(name: &str, path: &str) -> Pane {
     let background = Background::new(BackgroundKind::SolidColor).with_color(rgb(CAMERA_BACKGROUND));
     Pane::view("2D", name, path).with("Background", &background)
 }
 
-/// A pane for each camera, and one for the agent's last marked image.
+/// A pane for each camera. What the agent looked at stands in the chat and in the window's strip.
 fn camera_panes(cameras: &[(String, String)]) -> Vec<Pane> {
-    let mut row: Vec<Pane> = match cameras {
+    match cameras {
         [] => vec![camera("Camera", CAMERA_PATH[0])],
         [(_, path)] => vec![camera("Camera", path)],
         many => many
             .iter()
             .map(|(name, path)| camera(&capitalised(name), path))
             .collect(),
-    };
-    row.push(camera("Last look", "/agent/look"));
-    row
+    }
 }
 
 /// Every camera as large as the views allow.
@@ -326,8 +338,7 @@ fn wall(cameras: &[(String, String)]) -> Pane {
     Pane::split(ContainerKind::Grid, camera_panes(cameras), &[])
 }
 
-/// The world wide, as a building's plan is; under it the cameras and the agent's last marked
-/// image side by side. `aspect` is the world pane's width over its height.
+/// The world wide, as a building's plan is; under it the cameras side by side. `aspect` is the world pane's width over its height.
 fn panes(
     cameras: &[(String, String)],
     (bounds, aspect): (Option<[f32; 4]>, f32),
@@ -335,7 +346,7 @@ fn panes(
 ) -> Pane {
     let row = camera_panes(cameras);
     let shares = vec![1.0; row.len()];
-    let mut world = Pane::view("3D", "World", "/world")
+    let mut world = Pane::view("3D", WORLD, "/world")
         .with(
             "Background",
             &Background::new(BackgroundKind::SolidColor).with_color(rgb(WORLD_BACKGROUND)),
@@ -351,15 +362,13 @@ fn panes(
                 .with_stroke_width(1.0)
                 .with_color(rerun::Color::from_unmultiplied_rgba(255, 255, 255, 14)),
         );
-    // Following, the viewer moves the eye with the robot and keeps only its direction: the
-    // map's, or a default one before a map arrives.
+    // Following, the viewer moves the eye with the robot and keeps how it looks at it.
     match (bounds, follow) {
         (Some(bounds), false) => {
             world = world.with("EyeControls3D", &eye(bounds, PITCH_DEG, aspect));
         }
-        (bounds, true) => {
-            let bounds = bounds.unwrap_or([-1.0, -1.0, 1.0, 1.0]);
-            let eye = eye(bounds, FOLLOW_PITCH_DEG, aspect)
+        (_, true) => {
+            let eye = eye(AROUND_ROBOT, FOLLOW_PITCH_DEG, aspect)
                 .with_tracking_entity(format!("/{FOLLOW_PATH}"));
             world = world.with("EyeControls3D", &eye);
         }
@@ -605,7 +614,9 @@ mod tests {
         let Pane::Split { panes, .. } = panes(&cameras, (None, 1.7), false) else {
             panic!("the root is a split");
         };
-        assert_eq!(names(&panes[1]), ["Chest", "Head", "Last look"]);
-        assert_eq!(names(&wall(&cameras)), ["Chest", "Head", "Last look"]);
+        assert_eq!(names(&panes[1]), ["Chest", "Head"]);
+        assert_eq!(names(&wall(&cameras)), ["Chest", "Head"]);
+        assert!(names(&panes[1]).iter().all(|n| is_picture(n)));
+        assert!(!is_picture(WORLD) && !is_picture(&format!("O12{ALONE}")));
     }
 }

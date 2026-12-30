@@ -3,20 +3,16 @@
 //! is left to guess.
 
 use nervros_core::profile::PlaceConfig;
-use rerun::external::egui::{
-    self, CornerRadius, Frame, Key, Margin, Modifiers, Rect, Sense, Stroke, WidgetInfo, WidgetType,
-    pos2, vec2,
-};
+use rerun::external::egui::{self, CornerRadius, Frame, Margin, Rect, Stroke, pos2};
 use rerun::external::re_ui::Icon;
 use serde_json::Value;
 
 use super::live::Thing;
-use crate::kit::{self, Tone};
+use crate::kit::{self, Choice, Tone};
 use crate::{icons, theme};
 
 /// How many the list shows.
 const SHOWN: usize = 7;
-const ROW: f32 = 30.0;
 
 /// Something that can be named.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,39 +132,13 @@ pub(super) fn matching(all: Vec<Named>, words: &str) -> Vec<Named> {
     found.into_iter().take(SHOWN).map(|(_, n)| n).collect()
 }
 
-/// The arrows move `at` through a list of `len`, Enter or Tab takes the one it is at; the index
-/// taken.
-pub(super) fn keys(ui: &egui::Ui, at: &mut usize, len: usize) -> Option<usize> {
-    if len == 0 {
-        *at = 0;
-        return None;
-    }
-    *at = (*at).min(len - 1);
-    ui.input_mut(|i| {
-        if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
-            *at = at.checked_sub(1).unwrap_or(len - 1);
-        }
-        if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
-            *at = (*at + 1) % len;
-        }
-        let taken = i.consume_key(Modifiers::NONE, Key::Enter)
-            || i.consume_key(Modifiers::NONE, Key::Tab);
-        taken.then_some(*at)
-    })
-}
-
 /// The list over the message field at `under`; the index pressed.
-pub(super) fn list(
-    ctx: &egui::Context,
-    under: Rect,
-    found: &[Named],
-    at: usize,
-) -> Option<usize> {
+pub(super) fn list(ctx: &egui::Context, under: Rect, found: &[Named], at: usize) -> Option<usize> {
     if found.is_empty() {
         return None;
     }
     #[expect(clippy::cast_precision_loss, reason = "a handful of rows")]
-    let height = found.len() as f32 * ROW + 12.0;
+    let height = found.len() as f32 * kit::CHOICE + 12.0;
     let mut pressed = None;
     egui::Area::new(egui::Id::new("nervros_names"))
         .order(egui::Order::Foreground)
@@ -182,9 +152,9 @@ pub(super) fn list(
                 .inner_margin(Margin::same(5))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    let width = under.width() - 12.0;
+                    ui.set_width(under.width() - 12.0);
                     for (n, named) in found.iter().enumerate() {
-                        if row(ui, width, named, n == at) {
+                        if row(ui, named, n == at) {
                             pressed = Some(n);
                         }
                     }
@@ -193,30 +163,23 @@ pub(super) fn list(
     pressed
 }
 
-fn row(ui: &mut egui::Ui, width: f32, named: &Named, on: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, ROW), Sense::click());
+fn row(ui: &mut egui::Ui, named: &Named, on: bool) -> bool {
     let (icon, tone, kind) = named.kind.look();
-    let said = named.said();
-    response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, on, &said));
-    let painter = ui.painter();
-    if on || response.hovered() {
-        let fill = theme::mix(theme::accent(), theme::head(), 0.35);
-        painter.rect_filled(rect, 6, fill);
-    }
-    let y = rect.center().y;
-    let square = Rect::from_center_size(pos2(rect.left() + 17.0, y), vec2(20.0, 20.0));
-    kit::tile_at(ui, square, icon, tone.colour());
-    let left = egui::Align2::LEFT_CENTER;
-    let ink = theme::text();
-    painter.text(pos2(rect.left() + 36.0, y), left, &named.name, theme::bold(13.0), ink);
     let about = if named.id.is_empty() {
         kind.to_owned()
     } else {
         format!("{kind} {}", named.id)
     };
-    let right = egui::Align2::RIGHT_CENTER;
-    painter.text(pos2(rect.right() - 9.0, y), right, about, theme::body(12.0), theme::dim());
-    response.clicked()
+    let choice = Choice {
+        name: &named.said(),
+        icon,
+        tone,
+        text: kit::job(&[(&named.name, theme::bold(13.0), theme::text())]),
+        about: &about,
+        keys: "",
+        enabled: true,
+    };
+    kit::choice(ui, choice, on).clicked()
 }
 
 /// `text` with `named` in place of what was typed for it.
@@ -274,6 +237,9 @@ mod tests {
         let names: Vec<&str> = found.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["mug", "coffee mug", "smug cat"]);
         let typed = typed("bring @mug, please", 10).unwrap();
-        assert_eq!(put("bring @mug, please", &typed, &found[0]), "bring mug (O1), please");
+        assert_eq!(
+            put("bring @mug, please", &typed, &found[0]),
+            "bring mug (O1), please"
+        );
     }
 }

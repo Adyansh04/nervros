@@ -35,6 +35,7 @@ pub(super) fn draw_rooms(
     path: &str,
     msg: &Value,
     drawn: &mut BTreeSet<String>,
+    without_ids: bool,
 ) -> Mapped {
     let list = msg["rooms"].as_array().map_or(&[][..], Vec::as_slice);
     let mut now = BTreeSet::new();
@@ -59,13 +60,9 @@ pub(super) fn draw_rooms(
         if let Some(first) = strip.first().copied() {
             strip.push(first);
         }
-        // canopy's names are "room C" until someone names the room; its type says more.
-        let name = room["type"]
-            .as_str()
-            .filter(|t| !t.is_empty())
-            .or_else(|| room["name"].as_str())
-            .unwrap_or_default();
+        let name = nervros_core::room_label(room).unwrap_or_default();
         let label = match room_seen {
+            _ if without_ids => name.to_owned(),
             Some(f) => format!("{id} {name} {:.0}%", f * 100.0),
             None => format!("{id} {name}"),
         };

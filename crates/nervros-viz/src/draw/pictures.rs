@@ -22,6 +22,7 @@ struct Picture {
     shown: Option<String>,
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "as every drawer is made")]
 pub(crate) fn image(look: Look) -> Box<dyn Draw> {
     // The lens is sent beside the picture: `/camera/color/image_raw` and `/camera/color/camera_info`.
     let folder = look.topic.trim_end_matches("/compressed");
@@ -110,15 +111,21 @@ fn decode(msg: &Val) -> Result<Shown, Blank> {
         // `image_transport` puts 12 bytes of its own before a packed depth image.
         if format.contains("compressedDepth") {
             let packed = data.get(12..).unwrap_or_default().to_vec();
-            let meter = if format.starts_with("32FC1") { 1.0 } else { 1000.0 };
+            let meter = if format.starts_with("32FC1") {
+                1.0
+            } else {
+                1000.0
+            };
             return Ok(Shown::PackedDepth(
                 rerun::archetypes::EncodedDepthImage::from_file_contents(packed).with_meter(meter),
             ));
         }
         return Ok(Shown::Packed(rerun::EncodedImage::from_file_contents(data)));
     }
-    let side = |n: &str| msg[n].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
-    let size = [side("width"), side("height")];
+    let size = ["width", "height"].map(|n| {
+        let pixels = msg[n].as_u64().and_then(|v| u32::try_from(v).ok());
+        pixels.unwrap_or(0)
+    });
     let encoding = msg["encoding"].as_str().unwrap_or_default();
     let (model, sort) = match encoding {
         "rgb8" | "8UC3" => (RGB, U8),
@@ -159,7 +166,13 @@ fn rows(msg: &Val, [width, height]: [u32; 2], pixel: usize) -> Option<Vec<u8>> {
     if step == line {
         return Some(data[..line * height].to_vec());
     }
-    Some(data.chunks(step).take(height).flat_map(|r| &r[..line]).copied().collect())
+    Some(
+        data.chunks(step)
+            .take(height)
+            .flat_map(|r| &r[..line])
+            .copied()
+            .collect(),
+    )
 }
 
 /// A camera's lens where the camera is, as the frustum it sees.
@@ -192,9 +205,7 @@ mod tests {
 
     #[test]
     fn a_camera_info_gives_the_lens() {
-        let info = |k: f64| {
-            json!({"width": 848, "height": 480, "k": [k, 0.0, 424.0, 0.0, k, 240.0, 0.0, 0.0, 1.0]})
-        };
+        let info = |k: f64| json!({"width": 848, "height": 480, "k": [k, 0.0, 424.0, 0.0, k, 240.0, 0.0, 0.0, 1.0]});
         assert!(pinhole(&Val::from(&info(600.5))).is_some());
         assert!(pinhole(&Val::from(&info(0.0))).is_none(), "not calibrated");
     }
@@ -208,7 +219,10 @@ mod tests {
             };
             image(look).beside()[0].0.clone()
         };
-        assert_eq!(beside("/camera/color/image_raw"), "/camera/color/camera_info");
+        assert_eq!(
+            beside("/camera/color/image_raw"),
+            "/camera/color/camera_info"
+        );
         assert_eq!(beside("/cam/image_raw/compressed"), "/cam/camera_info");
         assert_eq!(beside("/image"), "/camera_info");
     }

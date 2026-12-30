@@ -20,7 +20,9 @@ const COUNTED: usize = 16;
 /// One topic of the graph.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Topic {
+    /// Its name, `/scan`.
     pub name: String,
+    /// What it carries, `sensor_msgs/msg/LaserScan`.
     pub msg_type: String,
 }
 
@@ -93,11 +95,14 @@ impl Topics {
     }
 }
 
+/// Messages and bytes since they were last read.
+type Tally = Arc<Mutex<(u32, u64)>>;
+
 /// Keeps `topics` current while its list is open, and calls `changed` when it is.
 pub(super) async fn follow(robot: Arc<dyn RobotPort>, topics: Arc<Topics>, changed: impl Fn()) {
     let mut second = tokio::time::interval(Duration::from_secs(1));
     let mut read = None::<tokio::time::Instant>;
-    let mut counting: BTreeMap<String, (AbortHandle, Arc<Mutex<(u32, u64)>>)> = BTreeMap::new();
+    let mut counting: BTreeMap<String, (AbortHandle, Tally)> = BTreeMap::new();
     let mut tasks = JoinSet::new();
     loop {
         second.tick().await;
@@ -159,7 +164,10 @@ pub(super) async fn follow(robot: Arc<dyn RobotPort>, topics: Arc<Topics>, chang
             let (messages, bytes) = std::mem::take(&mut *lock(count));
             #[expect(clippy::cast_precision_loss, reason = "messages in a second")]
             let messages = messages as f32;
-            rates.entry(name.clone()).or_default().second(messages, bytes);
+            rates
+                .entry(name.clone())
+                .or_default()
+                .second(messages, bytes);
         }
         drop(rates);
         changed();

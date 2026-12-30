@@ -33,7 +33,10 @@ pub fn thousands(n: u64) -> String {
 pub(super) fn empty_state(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     ui.add_space(ui.available_height() * 0.28);
     ui.vertical_centered(|ui| {
-        ui.label(theme::title("Ask about the robot and its surroundings", 18.0));
+        ui.label(theme::title(
+            "Ask about the robot and its surroundings",
+            18.0,
+        ));
         ui.add_space(4.0);
         ui.label(
             RichText::new("The agent can look, find objects and check the robot's state.")
@@ -67,9 +70,8 @@ pub(super) fn user_bubble(
     let pad = egui::vec2(13.0, 8.0);
     let room = ui.available_width() * 0.88 - 2.0 * pad.x;
     let ink = Color32::WHITE;
-    let words = ui
-        .painter()
-        .layout(text.to_owned(), theme::body(14.0), ink, room);
+    let shown = crate::audience::words(text).into_owned();
+    let words = ui.painter().layout(shown, theme::body(14.0), ink, room);
     let bubble = ui
         .with_layout(Layout::right_to_left(Align::Min), |ui| {
             let size = words.size() + 2.0 * pad;
@@ -80,9 +82,7 @@ pub(super) fn user_bubble(
                 sw: 14,
                 se: 14,
             };
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text)
-            });
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
             ui.painter().rect_filled(rect, corners, theme::accent());
             ui.painter().galley(rect.min + pad, words, ink);
             response
@@ -142,7 +142,7 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
     // write: shown as a link, it goes nowhere unless clicked. A model's single line breaks are
     // meant, as in any chat; CommonMark would join a list of rooms into one paragraph.
     // Until none is left: one pass turns "!![" into "![".
-    let mut text = text.to_owned();
+    let mut text = crate::audience::words(text).into_owned();
     while text.contains("![") {
         text = text.replace("![", "[");
     }
@@ -162,7 +162,9 @@ fn about_tool(name: &str) -> (&'static Icon, Tone, &'static str) {
         (&icons::WORLD, Tone::Robot, "looked it up")
     } else if has(&["memory", "rule", "recall", "remember", "history", "session"]) {
         (&icons::LIBRARY, Tone::Kept, "remembered")
-    } else if has(&["ros", "topic", "node", "bag", "log", "doctor", "diagnos", "state"]) {
+    } else if has(&[
+        "ros", "topic", "node", "bag", "log", "doctor", "diagnos", "state",
+    ]) {
         (&icons::DOCTOR, Tone::Good, "read the robot")
     } else {
         (&icons::PROGRAM, Tone::Mind, "worked")
@@ -229,7 +231,10 @@ pub(super) fn calls_box(ui: &mut egui::Ui, calls: &[&ToolCall]) {
     let lead = if busy {
         Lead::Busy
     } else {
-        Lead::Icon(&icons::SEARCH, if failed { Tone::Bad } else { Tone::Accent })
+        Lead::Icon(
+            &icons::SEARCH,
+            if failed { Tone::Bad } else { Tone::Accent },
+        )
     };
     let right = if busy { "at work".to_owned() } else { took(ms) };
     let head = Head::new(lead, &title)
@@ -249,7 +254,7 @@ pub(super) fn calls_box(ui: &mut egui::Ui, calls: &[&ToolCall]) {
 fn call_row(ui: &mut egui::Ui, call: &ToolCall, row: Row) {
     let (icon, tone, _) = about_tool(&call.tool);
     let (lead, words) = match call.status {
-        None => (Lead::Busy, "Running".to_owned()),
+        None => (Lead::Busy, super::plan::words(&call.tool)),
         Some(status) => {
             let (icon, tone) = match status {
                 Status::Succeeded | Status::Accepted => (icon, tone),
@@ -259,7 +264,7 @@ fn call_row(ui: &mut egui::Ui, call: &ToolCall, row: Row) {
             };
             let said = unfenced(call.message.lines().next().unwrap_or_default());
             let said = if said.trim().is_empty() {
-                "Done".to_owned()
+                super::capitalise(&super::plan::words(&call.tool))
             } else {
                 super::capitalise(said.trim())
             };
@@ -271,13 +276,17 @@ fn call_row(ui: &mut egui::Ui, call: &ToolCall, row: Row) {
         (&call.tool, theme::mono(11.5), theme::info()),
         (&format!("  {brief}"), theme::body(12.0), theme::dim()),
     ]);
-    let mut head = Head::new(lead, &words).size(13.5).one_row().about_job(about, 1);
+    let words = super::capitalise(&crate::audience::words(&words));
+    let mut head = Head::new(lead, &words).size(13.5).one_row();
+    if !theme::presenting() {
+        head = head.about_job(about, 1);
+    }
     if call.status.is_some() {
         head = head.right(took(call.ms));
     }
     kit::fold(ui, ("call", call.turn, call.call), head, row, false, |ui| {
         ui.label(RichText::new("Arguments").small().color(theme::faint()));
-        code(ui, &pretty(&call.args));
+        arguments(ui, &call.args);
         if !call.message.is_empty() {
             ui.label(RichText::new("Result").small().color(theme::faint()));
             egui::ScrollArea::vertical()
@@ -317,6 +326,7 @@ pub(super) fn image_card(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
                     for (i, label) in marks.iter().enumerate() {
+                        let label = crate::audience::words(label);
                         let n = i + 1;
                         if ui
                             .add(kit::quiet(format!("{n} {label}")))
@@ -367,7 +377,8 @@ pub fn spinner(ui: &mut egui::Ui) {
 pub(super) fn notice(ui: &mut egui::Ui, text: &str) {
     ui.horizontal(|ui| {
         kit::icon(ui, &icons::INFO, 15.0, theme::faint());
-        ui.add(egui::Label::new(RichText::new(text).size(13.0).color(theme::dim())).wrap());
+        let text = RichText::new(crate::audience::words(text)).size(13.0);
+        ui.add(egui::Label::new(text.color(theme::dim())).wrap());
     });
 }
 
@@ -412,8 +423,47 @@ pub(super) fn error_card(
     });
 }
 
-pub(super) fn pretty(v: &Value) -> String {
-    serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
+/// A call's arguments in a well, a row each.
+pub(super) fn arguments(ui: &mut egui::Ui, args: &Value) {
+    let rows: Vec<(String, String)> = args
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| (name.replace('_', " "), in_words(value)))
+        .collect();
+    if rows.is_empty() {
+        ui.label(RichText::new("No arguments").size(13.0).color(theme::dim()));
+    } else {
+        kit::well(ui, |ui| kit::facts(ui, &rows));
+    }
+}
+
+/// A value as words, with all it holds: a list by commas, or a line for each entry with names of
+/// its own; an object by its names and values.
+pub(crate) fn in_words(value: &Value) -> String {
+    let inner = |v: &Value| match v {
+        Value::Object(_) | Value::Array(_) => format!("({})", in_words(v)),
+        plain => in_words(plain),
+    };
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(list) if list.iter().any(Value::is_object) => {
+            let lines: Vec<String> = list.iter().map(in_words).collect();
+            lines.join("\n")
+        }
+        Value::Array(list) => {
+            let values: Vec<String> = list.iter().map(inner).collect();
+            values.join(", ")
+        }
+        Value::Object(names) => {
+            let values: Vec<String> = names
+                .iter()
+                .map(|(name, v)| format!("{}: {}", name.replace('_', " "), inner(v)))
+                .collect();
+            values.join(", ")
+        }
+        other => other.to_string(),
+    }
 }
 
 /// Code in a well a shade darker than the box it is in.

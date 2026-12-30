@@ -75,7 +75,11 @@ impl Series {
                 }
             }
             if let (Some(low), Some(high)) = (low, high) {
-                let (first, second) = if low.0 <= high.0 { (low, high) } else { (high, low) };
+                let (first, second) = if low.0 <= high.0 {
+                    (low, high)
+                } else {
+                    (high, low)
+                };
                 out.push(place(first));
                 if first.0 < second.0 {
                     out.push(place(second));

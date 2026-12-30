@@ -349,16 +349,20 @@ const DESCRIPTION: &str = "/robot_description";
 
 /// The robot's URDF and the folder its meshes are named from: the profile's file, else what the
 /// robot itself says.
-async fn description(
+pub(super) async fn description(
     robot: &dyn RobotPort,
     file: Option<&PathBuf>,
 ) -> Result<(String, Option<PathBuf>), String> {
     if let Some(file) = file {
         let text = tokio::fs::read_to_string(file).await;
         let dir = file.parent().map(Path::to_path_buf);
-        return text.map(|t| (t, dir)).map_err(|e| format!("{}: {e}", file.display()));
+        return text
+            .map(|t| (t, dir))
+            .map_err(|e| format!("{}: {e}", file.display()));
     }
-    let said = robot.latest(DESCRIPTION, "std_msgs/msg/String", TOPIC_WAIT).await;
+    let said = robot
+        .latest(DESCRIPTION, "std_msgs/msg/String", TOPIC_WAIT)
+        .await;
     match said.as_ref().ok().and_then(|m| m["data"].as_str()) {
         Some(text) => Ok((text.to_owned(), None)),
         None => Err(format!("no URDF in the profile, and none on {DESCRIPTION}")),
@@ -585,8 +589,14 @@ pub(super) async fn sample(
     let mut last: Option<Arc<Value>> = None;
     let mut heard: Option<Heard> = None;
     let place = |frame: &str| robot.transform(map.as_ref()?, frame).ok();
+    let mut plain = layer.layers.without_ids();
     loop {
         tick.tick().await;
+        // The same message, but its labels with or without their ids.
+        if layer.layers.without_ids() != plain {
+            plain = !plain;
+            last = None;
+        }
         if !layer.shown() {
             if last.take().is_some() {
                 layer.clear(&rec);

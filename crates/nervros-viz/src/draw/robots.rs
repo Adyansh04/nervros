@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use nervros_ros::Transform;
+use nervros_ros::{RobotPort, Transform};
 use rerun::RecordingStream;
 use rerun::external::re_importer::UrdfTree;
 use rerun::external::urdf_rs::{self, Geometry, Joint, JointType};
@@ -51,8 +51,12 @@ impl Body {
             .map_err(|e| e.to_string())?
             .with_static_transform_entity(format!("{path}/rest"))
             .with_frame_prefix(prefix);
-        tree.emit(&mut |chunk| rec.send_chunk(chunk), &rerun::TimePoint::default(), true)
-            .map_err(|e| e.to_string())?;
+        tree.emit(
+            &mut |chunk| rec.send_chunk(chunk),
+            &rerun::TimePoint::default(),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
         let body = Self {
             tree,
             path: path.to_owned(),
@@ -76,7 +80,10 @@ impl Body {
         let colour = rerun::Color::from_unmultiplied_rgba(r, g, b, a);
         let links = std::iter::once(self.tree.root())
             .chain(self.tree.joints().map(|j| self.tree.get_joint_child(j)));
-        for (path, visual) in links.filter_map(|l| self.tree.get_visual_geometries(l)).flatten() {
+        for (path, visual) in links
+            .filter_map(|l| self.tree.get_visual_geometries(l))
+            .flatten()
+        {
             let path = path.to_string();
             match &visual.geometry {
                 Geometry::Mesh { .. } => put_static(
@@ -85,7 +92,11 @@ impl Body {
                     &rerun::Asset3D::update_fields().with_albedo_factor(colour.0),
                 ),
                 Geometry::Box { .. } => {
-                    put_static(rec, &path, &rerun::Boxes3D::update_fields().with_colors([colour]));
+                    put_static(
+                        rec,
+                        &path,
+                        &rerun::Boxes3D::update_fields().with_colors([colour]),
+                    );
                 }
                 Geometry::Sphere { .. } => put_static(
                     rec,
@@ -110,6 +121,41 @@ impl Body {
         put(rec, &self.path, &transform(at));
     }
 
+    /// Bends it as the robot is now, joint by joint, from TF.
+    pub(crate) fn as_now(&self, rec: &RecordingStream, robot: &dyn RobotPort) {
+        for joint in self.tree.joints() {
+            if matches!(joint.joint_type, JointType::Fixed) {
+                continue;
+            }
+            let (parent, child) = (&joint.parent.link, &joint.child.link);
+            if let Ok(at) = robot.transform(parent, child) {
+                let framed = transform(&at)
+                    .with_parent_frame(self.tree.apply_frame_prefix(parent))
+                    .with_child_frame(self.tree.apply_frame_prefix(child));
+                put(
+                    rec,
+                    &format!("{}/joints/{}", self.path, joint.name),
+                    &framed,
+                );
+            }
+        }
+    }
+
+    /// Where these joints of the robot are now, rad or m, from TF; 0 for one it does not know.
+    pub(crate) fn joints_now(&self, robot: &dyn RobotPort, joints: &[(String, f64)]) -> Vec<f64> {
+        let of = |name: &str| {
+            let joint = self.tree.get_joint_by_name(name)?;
+            let now = robot
+                .transform(&joint.parent.link, &joint.child.link)
+                .ok()?;
+            Some(value_of(joint, &now))
+        };
+        joints
+            .iter()
+            .map(|(name, _)| of(name).unwrap_or(0.0))
+            .collect()
+    }
+
     /// Sets joints, rad or m; one the model has not is left out, and one it mimics follows.
     pub(crate) fn bend<'a>(
         &self,
@@ -122,9 +168,9 @@ impl Body {
                 continue;
             }
             let value = match &joint.mimic {
-                Some(m) => told.get(m.joint.as_str()).map(|v| {
-                    v * m.multiplier.unwrap_or(1.0) + m.offset.unwrap_or(0.0)
-                }),
+                Some(m) => told
+                    .get(m.joint.as_str())
+                    .map(|v| v * m.multiplier.unwrap_or(1.0) + m.offset.unwrap_or(0.0)),
                 None => told.get(joint.name.as_str()).copied(),
             };
             if let Some(value) = value
@@ -134,6 +180,31 @@ impl Body {
             }
         }
     }
+}
+
+/// How far a joint is turned or pushed, when its child stands at `now` in its parent.
+fn value_of(joint: &Joint, now: &Transform) -> f64 {
+    let [x, y, z] = joint.origin.xyz.0;
+    let [roll, pitch, yaw] = joint.origin.rpy.0;
+    let half = |a: f64| (a / 2.0).sin_cos();
+    let ((sr, cr), (sp, cp), (sy, cy)) = (half(roll), half(pitch), half(yaw));
+    let at_zero = Transform {
+        translation: [x, y, z],
+        rotation: [
+            sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+            cr * cp * cy + sr * sp * sy,
+        ],
+    };
+    let moved = at_zero.inverse().compose(now);
+    let axis = joint.axis.xyz.0;
+    let along = |v: [f64; 3]| v.iter().zip(axis).map(|(a, b)| a * b).sum::<f64>();
+    if matches!(joint.joint_type, JointType::Prismatic) {
+        return along(moved.translation);
+    }
+    let [qx, qy, qz, w] = moved.rotation;
+    2.0 * along([qx, qy, qz]).atan2(w)
 }
 
 /// The text of the profile's URDF, and the folder its meshes are named from.
@@ -195,9 +266,7 @@ impl Draw for Described {
         if self.body.is_none() || self.text.as_deref() != Some(text) {
             let body = Body::load(on.rec, on.path, text, None, None).map_err(Blank::Nothing)?;
             let moving = |j: &&Joint| !matches!(j.joint_type, JointType::Fixed);
-            let named = |j: &Joint| {
-                (j.name.clone(), j.parent.link.clone(), j.child.link.clone())
-            };
+            let named = |j: &Joint| (j.name.clone(), j.parent.link.clone(), j.child.link.clone());
             self.joints = body.tree.joints().filter(moving).map(named).collect();
             self.last = vec![None; self.joints.len()];
             self.body = Some(body);
@@ -225,7 +294,7 @@ struct Shown {
 }
 
 /// The ghost's colour: the violet of what is only planned.
-pub(crate) const GHOST: [u8; 4] = [176, 140, 255, 130];
+pub(crate) const GHOST: [u8; 4] = [186, 150, 255, 190];
 
 /// A motion, played a few times and then left at its end.
 struct Play {
@@ -244,12 +313,22 @@ impl Play {
         let length = self.points.last().map_or(0.0, |p| p.0);
         let round = length + REST_S;
         let over = s >= ROUNDS * round;
-        let t = if over { length } else { (s % round).min(length) };
+        let t = if over {
+            length
+        } else {
+            (s % round).min(length)
+        };
         let next = self.points.partition_point(|p| p.0 < t);
-        let joints = match (next.checked_sub(1).and_then(|i| self.points.get(i)), self.points.get(next)) {
+        let joints = match (
+            next.checked_sub(1).and_then(|i| self.points.get(i)),
+            self.points.get(next),
+        ) {
             (Some(a), Some(b)) => {
                 let share = (t - a.0) / (b.0 - a.0).max(1e-9);
-                a.1.iter().zip(&b.1).map(|(p, q)| p + (q - p) * share).collect()
+                a.1.iter()
+                    .zip(&b.1)
+                    .map(|(p, q)| p + (q - p) * share)
+                    .collect()
             }
             (None, Some(only)) | (Some(only), None) => only.1.clone(),
             (None, None) => Vec::new(),
@@ -276,12 +355,16 @@ impl Shown {
     fn body(&mut self, on: &Canvas<'_>) -> Result<&Body, Blank> {
         if self.body.is_none() {
             let Some((text, dir)) = &self.description else {
-                return Err(Blank::Nothing(format!("no model of the robot on {DESCRIPTION}")));
+                return Err(Blank::Nothing(format!(
+                    "no model of the robot on {DESCRIPTION}"
+                )));
             };
             let body = Body::load(on.rec, on.path, text, dir.clone(), Some(GHOST));
             self.body = Some(body.map_err(Blank::Nothing)?);
         }
-        self.body.as_ref().ok_or_else(|| Blank::Nothing(String::new()))
+        self.body
+            .as_ref()
+            .ok_or_else(|| Blank::Nothing(String::new()))
     }
 
     /// Puts the ghost in a `moveit_msgs/RobotState`.
@@ -413,7 +496,9 @@ impl Draw for Effort {
             return Err(Blank::Nothing("joint states without efforts".to_owned()));
         }
         if self.joints.is_empty() {
-            return Err(Blank::Nothing(format!("no model of the robot on {DESCRIPTION}")));
+            return Err(Blank::Nothing(format!(
+                "no model of the robot on {DESCRIPTION}"
+            )));
         }
         let (mut rings, mut widths, mut colours, mut words) = (vec![], vec![], vec![], vec![]);
         for (name, effort) in msg["name"].list().iter().zip(efforts.iter()) {
@@ -469,7 +554,11 @@ fn about(at: &Transform, axis: [f64; 3], radius: f64) -> Vec<[f32; 3]> {
         v.map(|x| x / n)
     };
     let axis = unit(axis);
-    let other = if axis[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let other = if axis[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
     let u = unit(across(axis, other));
     let w = across(axis, u);
     (0u8..=28)
@@ -523,7 +612,9 @@ impl Frames {
         }
         on.put(
             "axes",
-            &rerun::LineStrips3D::new(axes).with_radii([0.004]).with_colors(colours),
+            &rerun::LineStrips3D::new(axes)
+                .with_radii([0.004])
+                .with_colors(colours),
         );
         on.put(
             "links",
@@ -585,9 +676,26 @@ mod tests {
         };
         assert_eq!(play.at(0.0), (vec![0.0], false));
         assert_eq!(play.at(1.0), (vec![0.5], false));
-        assert_eq!(play.at(2.5), (vec![1.0], false), "it rests before the next round");
+        assert_eq!(
+            play.at(2.5),
+            (vec![1.0], false),
+            "it rests before the next round"
+        );
         assert_eq!(play.at(3.5), (vec![0.25], false));
         assert_eq!(play.at(99.0), (vec![1.0], true));
+    }
+
+    #[test]
+    fn a_joint_is_read_back_from_where_its_link_stands() {
+        let urdf = r#"<robot name="r"><link name="a"/><link name="b"/><joint name="j" type="revolute">
+            <origin xyz="0.1 0 0.3" rpy="0 0 0.4"/><parent link="a"/><child link="b"/>
+            <axis xyz="0 0 1"/><limit lower="-3" upper="3" effort="1" velocity="1"/></joint></robot>"#;
+        let robot = read_urdf(urdf).unwrap();
+        let joint = &robot.joints[0];
+        for turned in [-1.2, 0.0, 0.7] {
+            let stands = Transform::from_yaw([0.1, 0.0, 0.3], 0.4 + turned);
+            assert!((value_of(joint, &stands) - turned).abs() < 1e-9, "{turned}");
+        }
     }
 
     #[test]
@@ -602,6 +710,8 @@ mod tests {
 
     #[test]
     fn a_body_of_its_own_bends_and_leaves_its_collisions_out() {
+        use rerun::external::re_chunk::Chunk;
+        use rerun::external::re_log_types::LogMsg;
         let urdf = r#"<robot name="arm">
              <link name="base"><visual><geometry><box size="0.2 0.2 0.2"/></geometry></visual>
                <collision><geometry><box size="0.3 0.3 0.3"/></geometry></collision></link>
@@ -617,8 +727,6 @@ mod tests {
         body.stand(&rec, &Transform::IDENTITY);
         body.bend(&rec, [("shoulder", 0.5), ("no such joint", 1.0)]);
         rec.flush_blocking().unwrap();
-        use rerun::external::re_chunk::Chunk;
-        use rerun::external::re_log_types::LogMsg;
         let paths: std::collections::BTreeSet<String> = storage
             .take()
             .into_iter()

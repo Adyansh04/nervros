@@ -3,6 +3,7 @@
 //! A header is measured first and painted in one go, so a long list stays cheap to draw. Each part
 //! that takes a click tells its name to a screen reader, which is also how the tests press it.
 
+use std::borrow::Cow;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -10,11 +11,13 @@ use std::sync::Arc;
 use rerun::external::egui::collapsing_header::CollapsingState;
 use rerun::external::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use rerun::external::egui::{
-    self, Button, Color32, CornerRadius, CursorIcon, FontId, Frame, Galley, Margin, Pos2, Rect,
-    Response, RichText, Sense, Stroke, StrokeKind, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    self, Button, Color32, CornerRadius, CursorIcon, FontId, Frame, Galley, Key, Margin, Modifiers,
+    Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, WidgetInfo, WidgetType, pos2,
+    vec2,
 };
 use rerun::external::re_ui::Icon;
 
+use crate::audience;
 use crate::theme::{self, RADIUS, mix};
 
 /// The side of the tinted square an icon sits in.
@@ -144,16 +147,18 @@ pub fn chip(ui: &mut Ui, text: &str, tone: Tone) -> Response {
     let text = ui
         .painter()
         .layout_no_wrap(text.to_owned(), theme::bold(12.0), tone.colour());
-    let (rect, response) =
-        ui.allocate_exact_size(text.size() + vec2(16.0, 5.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(text.size() + vec2(16.0, 5.0), Sense::hover());
     chip_at(ui, rect, text, tone);
     response
 }
 
 fn chip_at(ui: &Ui, rect: Rect, text: Arc<Galley>, tone: Tone) {
     let colour = tone.colour();
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(5), mix(colour, theme::card(), 0.22));
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(5),
+        mix(colour, theme::card(), 0.22),
+    );
     let at = rect.center() - text.size() / 2.0;
     ui.painter().galley(at, text, colour);
 }
@@ -178,11 +183,6 @@ fn count_at(ui: &Ui, left: Pos2, count: usize) -> f32 {
 }
 
 /// The colour a thing has on the map or in a plot, before its name.
-pub fn swatch(ui: &mut Ui, colour: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
-    swatch_at(ui, rect.center(), colour);
-}
-
 fn swatch_at(ui: &Ui, centre: Pos2, colour: Color32) {
     ui.painter().rect_filled(
         Rect::from_center_size(centre, vec2(9.0, 9.0)),
@@ -206,6 +206,21 @@ pub fn primary(text: impl Into<String>) -> Button<'static> {
 /// Any other button.
 pub fn quiet(text: impl Into<String>) -> Button<'static> {
     Button::new(RichText::new(text).size(13.0)).wrap_mode(egui::TextWrapMode::Extend)
+}
+
+/// A [`quiet`] button in a row that wraps, for words of any length: those too long for the row
+/// take all of it, over several lines.
+pub fn quiet_in_row(ui: &mut Ui, text: &str) -> Response {
+    let row = ui.max_rect().width();
+    let words = job(&[(text, theme::body(13.0), theme::text())]);
+    let words = ui.painter().layout_job(words).size().x;
+    if words + 2.0 * ui.spacing().button_padding.x <= row {
+        return ui.add(quiet(text));
+    }
+    let down = egui::Layout::top_down(egui::Align::Min);
+    let wrapped = quiet(text).wrap_mode(egui::TextWrapMode::Wrap);
+    ui.allocate_ui_with_layout(vec2(row, 0.0), down, |ui| ui.add(wrapped))
+        .inner
 }
 
 /// A button that is only an icon; `name` says what it does, on hover and to a screen reader.
@@ -272,7 +287,7 @@ pub fn facts<K: AsRef<str>, V: AsRef<str>>(ui: &mut Ui, facts: &[(K, V)]) {
             names,
         );
         let value = ui.painter().layout(
-            value.as_ref().to_owned(),
+            audience::words(value.as_ref()).into_owned(),
             theme::body(13.0),
             theme::text(),
             (width - names - 12.0).max(40.0),
@@ -303,6 +318,14 @@ pub fn well<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
+/// Runs `body` in all the room there is and no more: what a panel shows must not widen it.
+pub fn within<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    inner.shrink_clip_rect(rect);
+    body(&mut inner)
+}
+
 /// A field for one line of text; `hint` shows while it is empty.
 pub fn field(ui: &mut Ui, id: egui::Id, hint: &str, text: &mut String) -> Response {
     let edit = egui::TextEdit::singleline(text)
@@ -312,6 +335,104 @@ pub fn field(ui: &mut Ui, id: egui::Id, hint: &str, text: &mut String) -> Respon
         .margin(Margin::symmetric(9, 5))
         .desired_width(f32::INFINITY);
     ui.add(edit)
+}
+
+/// One of a list to choose from with the arrows or a click: a command, or something to name.
+pub struct Choice<'a> {
+    /// What a reader of the screen calls it.
+    pub name: &'a str,
+    pub icon: &'static Icon,
+    pub tone: Tone,
+    pub text: LayoutJob,
+    /// What stands at its right, and the keys that do the same.
+    pub about: &'a str,
+    pub keys: &'a str,
+    pub enabled: bool,
+}
+
+/// The height of a [`choice`].
+pub const CHOICE: f32 = 30.0;
+
+/// A row to choose, `on` while the arrows are at it.
+pub fn choice(ui: &mut Ui, choice: Choice<'_>, on: bool) -> Response {
+    let size = vec2(ui.available_width(), CHOICE);
+    let sense = if choice.enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let named = (choice.enabled, choice.name);
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Button, named.0, on, named.1));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    if on || (choice.enabled && response.hovered()) {
+        let fill = theme::mix(theme::accent(), theme::head(), 0.35);
+        ui.painter().rect_filled(rect, 6, fill);
+    }
+    let y = rect.center().y;
+    let square = Rect::from_center_size(pos2(rect.left() + 17.0, y), vec2(20.0, 20.0));
+    let colour = if choice.enabled {
+        choice.tone.colour()
+    } else {
+        theme::faint()
+    };
+    tile_at(ui, square, choice.icon, colour);
+    let mut right = rect.right() - 9.0;
+    if !choice.keys.is_empty() {
+        let keys = job(&[(choice.keys, theme::body(11.5), theme::dim())]);
+        let keys = cut(ui, keys, rect.width() * 0.4, 1);
+        let cap = Rect::from_min_max(
+            pos2(right - keys.size().x - 12.0, y - 9.5),
+            pos2(right, y + 9.5),
+        );
+        let edge = Stroke::new(1.0, theme::line());
+        ui.painter()
+            .rect(cap, 5, theme::inset(), edge, StrokeKind::Inside);
+        let at = pos2(cap.left() + 6.0, y - keys.size().y / 2.0);
+        ui.painter().galley(at, keys, theme::dim());
+        right = cap.left() - 9.0;
+    }
+    if !choice.about.is_empty() {
+        let about = job(&[(choice.about, theme::body(12.0), theme::dim())]);
+        let about = cut(ui, about, rect.width() * 0.4, 1);
+        right -= about.size().x;
+        let at = pos2(right, y - about.size().y / 2.0);
+        ui.painter().galley(at, about, theme::dim());
+        right -= 9.0;
+    }
+    let left = rect.left() + 36.0;
+    let text = cut(ui, choice.text, right - left, 1);
+    let at = pos2(left, y - text.size().y / 2.0);
+    if choice.enabled {
+        ui.painter().galley(at, text, theme::text());
+    } else {
+        ui.painter()
+            .galley_with_override_text_color(at, text, theme::faint());
+    }
+    response
+}
+
+/// The arrows move `at` through a list of `len`, Enter or Tab takes the one it is at; the index
+/// taken.
+pub fn steer(ui: &Ui, at: &mut usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        *at = 0;
+        return None;
+    }
+    *at = (*at).min(len - 1);
+    ui.input_mut(|i| {
+        if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+            *at = at.checked_sub(1).unwrap_or(len - 1);
+        }
+        if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+            *at = (*at + 1) % len;
+        }
+        let taken =
+            i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Tab);
+        taken.then_some(*at)
+    })
 }
 
 /// What a place says while it has nothing to show.
@@ -377,7 +498,8 @@ impl Lead {
                     Step::Done => (mix(colour, theme::card(), 0.24), colour),
                     Step::Running | Step::Failed | Step::Stopped => (colour, theme::inset()),
                 };
-                ui.painter().rect_filled(square, CornerRadius::same(7), fill);
+                ui.painter()
+                    .rect_filled(square, CornerRadius::same(7), fill);
                 let mark = match step {
                     Step::Done => Some(&crate::icons::OK),
                     Step::Failed => Some(&crate::icons::BAD),
@@ -426,7 +548,7 @@ pub fn busy_at(ui: &Ui, centre: Pos2, size: f32) {
 /// A header: what leads it, a title over a line about it, and what stands at its right.
 pub struct Head<'a> {
     lead: Lead,
-    title: &'a str,
+    title: Cow<'a, str>,
     size: f32,
     /// Rows the title may take before it is cut.
     rows: usize,
@@ -447,7 +569,7 @@ impl<'a> Head<'a> {
     pub fn new(lead: Lead, title: &'a str) -> Self {
         Self {
             lead,
-            title,
+            title: audience::words(title),
             size: 14.0,
             rows: 3,
             about: None,
@@ -465,6 +587,7 @@ impl<'a> Head<'a> {
     pub fn about(mut self, text: impl Into<String>) -> Self {
         let text = text.into();
         if !text.is_empty() {
+            let text = audience::words(&text);
             self.about = Some(job(&[(&text, theme::body(12.0), theme::dim())]));
         }
         self
@@ -523,6 +646,10 @@ impl<'a> Head<'a> {
 
     /// Draws it over the width there is, `reserved` of it left free at the right for a button;
     /// `open` turns its arrow, none draws none. The response is the whole header's.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one header, measured and painted in one go"
+    )]
     fn show(self, ui: &mut Ui, open: Option<bool>, reserved: f32) -> Header {
         let width = ui.available_width();
         let back = ui.painter().add(egui::Shape::Noop);
@@ -551,11 +678,13 @@ impl<'a> Head<'a> {
         let room = (width - left - right - counted).max(48.0);
         let title = cut(
             ui,
-            job(&[(self.title, theme::bold(self.size), theme::text())]),
+            job(&[(&self.title, theme::bold(self.size), theme::text())]),
             room,
             self.rows,
         );
-        let about = self.about.map(|about| cut(ui, about, room, self.about_rows));
+        let about = self
+            .about
+            .map(|about| cut(ui, about, room, self.about_rows));
         let text = title.size().y + about.as_ref().map_or(0.0, |a| a.size().y + 1.0);
         let least = if matches!(self.lead, Lead::Icon(..) | Lead::Step(..)) {
             TILE
@@ -569,13 +698,11 @@ impl<'a> Head<'a> {
         };
         let height = text.max(least) + 2.0 * self.pad.y;
         let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
-        let name = self.title;
+        let name = &*self.title;
         let more = about.as_ref().map(|a| a.text().to_owned());
         response.widget_info(|| {
             let mut info = match open {
-                Some(open) => {
-                    WidgetInfo::selected(WidgetType::CollapsingHeader, true, open, name)
-                }
+                Some(open) => WidgetInfo::selected(WidgetType::CollapsingHeader, true, open, name),
                 None => WidgetInfo::labeled(WidgetType::Label, true, name),
             };
             info.current_text_value.clone_from(&more);
@@ -649,7 +776,15 @@ impl Header {
         };
         let lit = self.response.sense.senses_click() && self.response.hovered();
         let colour = if lit {
-            mix(theme::text(), if colour.a() == 0 { theme::card() } else { colour }, 0.05)
+            mix(
+                theme::text(),
+                if colour.a() == 0 {
+                    theme::card()
+                } else {
+                    colour
+                },
+                0.05,
+            )
         } else {
             colour
         };
@@ -780,7 +915,13 @@ impl Parts<'_> {
 
 /// Rows in one box under a header that folds them all: `rows` draws them, each with a
 /// [`divider`] before it.
-pub fn list_box(ui: &mut Ui, id: impl Salt, head: Head<'_>, open: bool, rows: impl FnOnce(&mut Ui)) {
+pub fn list_box(
+    ui: &mut Ui,
+    id: impl Salt,
+    head: Head<'_>,
+    open: bool,
+    rows: impl FnOnce(&mut Ui),
+) {
     let id = ui.make_persistent_id(id);
     let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, open);
     Frame::new()
@@ -823,12 +964,6 @@ impl<'a> Group<'a> {
 
     pub fn count(mut self, n: usize) -> Self {
         self.head = self.head.count(n);
-        self
-    }
-
-    /// Quiet text at the right of the header.
-    pub fn right(mut self, text: impl Into<String>) -> Self {
-        self.head = self.head.right(text);
         self
     }
 
@@ -926,7 +1061,16 @@ pub fn fold(
         header.fill(ui, fill, own, alone && kind != Row::Flush);
         state.show_body_unindented(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            part(ui, Margin { left: 11, right: 11, top: 2, bottom: 10 }, body);
+            part(
+                ui,
+                Margin {
+                    left: 11,
+                    right: 11,
+                    top: 2,
+                    bottom: 10,
+                },
+                body,
+            );
         });
         header.response
     };
@@ -984,11 +1128,15 @@ struct Measured {
 
 fn measure(ui: &Ui, tile: &Tile<'_>, width: f32) -> Measured {
     let room = width - 2.0 * TILE_PAD;
-    let side = if tile.colour.is_some() { 17.0 } else { 0.0 }
-        + if tile.folds() { 14.0 } else { 0.0 };
+    let side =
+        if tile.colour.is_some() { 17.0 } else { 0.0 } + if tile.folds() { 14.0 } else { 0.0 };
     let name = cut(
         ui,
-        job(&[(tile.name, theme::bold(13.5), theme::text())]),
+        job(&[(
+            &audience::words(tile.name),
+            theme::bold(13.5),
+            theme::text(),
+        )]),
         room - side,
         2,
     );
@@ -996,12 +1144,16 @@ fn measure(ui: &Ui, tile: &Tile<'_>, width: f32) -> Measured {
         let colour = tile.colour.unwrap_or(theme::dim());
         let mut text = LayoutJob::default();
         if !tile.kind.is_empty() {
-            text.append(tile.kind, 0.0, TextFormat::simple(theme::bold(12.0), colour));
+            text.append(
+                tile.kind,
+                0.0,
+                TextFormat::simple(theme::bold(12.0), colour),
+            );
         }
         if !tile.about.is_empty() {
             let lead = if tile.kind.is_empty() { 0.0 } else { 5.0 };
             let plain = TextFormat::simple(theme::body(12.0), theme::dim());
-            text.append(&tile.about, lead, plain);
+            text.append(&audience::words(&tile.about), lead, plain);
         }
         cut(ui, text, room, 3)
     });
@@ -1010,10 +1162,8 @@ fn measure(ui: &Ui, tile: &Tile<'_>, width: f32) -> Measured {
     } else {
         TILE_BUTTON + 7.0
     };
-    let height = 2.0 * TILE_PAD
-        + name.size().y
-        + about.as_ref().map_or(0.0, |a| a.size().y + 3.0)
-        + foot;
+    let height =
+        2.0 * TILE_PAD + name.size().y + about.as_ref().map_or(0.0, |a| a.size().y + 3.0) + foot;
     Measured {
         name,
         about,
@@ -1039,10 +1189,7 @@ pub fn tiles(ui: &mut Ui, id: impl Salt, list: &[Tile<'_>]) -> Option<(usize, us
         ui.spacing_mut().item_spacing = vec2(0.0, TILE_GAP);
         let mut n = 0;
         while n < list.len() {
-            let pair = half < width
-                && n + 1 < list.len()
-                && !is_open(ui, n)
-                && !is_open(ui, n + 1);
+            let pair = half < width && n + 1 < list.len() && !is_open(ui, n) && !is_open(ui, n + 1);
             let each = if pair { half } else { width };
             let row: Vec<(usize, Measured)> = (n..=n + usize::from(pair))
                 .map(|k| (k, measure(ui, &list[k], each)))
@@ -1098,7 +1245,11 @@ fn tile(
     open: bool,
 ) -> Option<usize> {
     let folds = tile.folds();
-    let sense = if folds { Sense::click() } else { Sense::hover() };
+    let sense = if folds {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let response = ui.interact(rect, id, sense);
     response.widget_info(|| {
         if folds {
@@ -1230,19 +1381,26 @@ impl Switch<'_> {
             };
             let line = Stroke::new(1.0, theme::line());
             let corners = CornerRadius::same(RADIUS - 1);
-            ui.painter().rect(rect, corners, fill, line, StrokeKind::Inside);
+            ui.painter()
+                .rect(rect, corners, fill, line, StrokeKind::Inside);
             let y = rect.center().y;
             lever_at(ui, pos2(rect.left() + 10.0, y), on);
             let mut x = rect.left() + 46.0;
             if let Some(colour) = self.colour {
-                let shade = if on { colour } else { colour.gamma_multiply(0.35) };
+                let shade = if on {
+                    colour
+                } else {
+                    colour.gamma_multiply(0.35)
+                };
                 swatch_at(ui, pos2(x + 4.5, y), shade);
                 x += 16.0;
             }
             let mut right = rect.right() - 8.0;
             if let Some(tail) = &self.tail {
                 let font = theme::body(11.5);
-                let text = ui.painter().layout_no_wrap(tail.clone(), font, theme::dim());
+                let text = ui
+                    .painter()
+                    .layout_no_wrap(tail.clone(), font, theme::dim());
                 right -= text.size().x;
                 let at = pos2(right, y - text.size().y / 2.0);
                 ui.painter().galley(at, text, theme::dim());
@@ -1270,7 +1428,8 @@ pub fn lever_at(ui: &Ui, left: Pos2, on: bool) {
         (theme::line(), theme::dim(), rect.left() + 8.0)
     };
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-    ui.painter().circle_filled(pos2(x, rect.center().y), 6.0, knob);
+    ui.painter()
+        .circle_filled(pos2(x, rect.center().y), 6.0, knob);
 }
 
 /// Switches two in a row where they fit; the one pressed and what it is now.
@@ -1356,8 +1515,8 @@ pub fn points_at(
 mod tests {
     use std::cell::RefCell;
 
-    use egui_kittest::kittest::Queryable as _;
     use egui_kittest::SnapshotOptions;
+    use egui_kittest::kittest::Queryable as _;
 
     use super::*;
     use crate::icons;
@@ -1392,54 +1551,81 @@ mod tests {
         ]
     }
 
+    #[expect(clippy::too_many_lines, reason = "one of every part")]
     fn sampler(ui: &mut Ui) {
         Boxed::new("nav2", Tone::Good, &icons::WORLD, "Nav2")
             .head(|h| h.about("Knows its place to 4 cm").chip("up", Tone::Good))
             .show(ui, |b| {
-                b.body(|ui| facts(ui, &[("Doing", "standing"), ("Speed limit", "none in force")]));
-            });
-        Boxed::new("pick", Tone::Bad, &icons::BAD, "Pick failed: the hand closed on nothing")
-            .head(|h| h.chip("09:23", Tone::Bad))
-            .show(ui, |b| {
                 b.body(|ui| {
-                    facts(ui, &[("Likely cause", "it stood 3 cm beside its place on the map")]);
-                });
-                b.foot(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(primary("Try the fix"));
-                        ui.add(quiet("Ask the agent"));
-                    });
+                    facts(
+                        ui,
+                        &[("Doing", "standing"), ("Speed limit", "none in force")],
+                    );
                 });
             });
+        Boxed::new(
+            "pick",
+            Tone::Bad,
+            &icons::BAD,
+            "Pick failed: the hand closed on nothing",
+        )
+        .head(|h| h.chip("09:23", Tone::Bad))
+        .show(ui, |b| {
+            b.body(|ui| {
+                facts(
+                    ui,
+                    &[("Likely cause", "it stood 3 cm beside its place on the map")],
+                );
+            });
+            b.foot(|ui| {
+                ui.horizontal(|ui| {
+                    ui.add(primary("Try the fix"));
+                    ui.add(quiet("Ask the agent"));
+                });
+            });
+        });
         Group::new(&icons::WORLD, Tone::Bad, "Zones")
             .count(3)
             .action("Keep out", "Say where", false)
             .show(ui, |ui| {
                 tiles(ui, "zones", &zones());
             });
-        Group::new(&icons::MISSION, Tone::Accent, "Steps").count(3).show(ui, |ui| {
-            segments(
-                ui,
-                ui.available_width(),
-                &[(26.0, Tone::Good, 1.0), (58.0, Tone::Info, 0.4), (32.0, Tone::Plain, 0.0)],
-            );
-            for (n, (step, name, right)) in [
-                (Step::Done, "Walk to the office desk", "26 s"),
-                (Step::Running, "Pick up the toy robot", "15 s"),
-                (Step::Waiting, "Walk to the dining table", ""),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let edge = (step == Step::Running).then(theme::info);
-                let head = Head::new(Lead::Step(n + 1, step), name)
-                    .about("at most 5 min")
-                    .right(right);
-                fold(ui, ("step", n), head, Row::Own(edge), step == Step::Running, |ui| {
-                    facts(ui, &[("object", "O60")]);
-                });
-            }
-        });
+        Group::new(&icons::MISSION, Tone::Accent, "Steps")
+            .count(3)
+            .show(ui, |ui| {
+                segments(
+                    ui,
+                    ui.available_width(),
+                    &[
+                        (26.0, Tone::Good, 1.0),
+                        (58.0, Tone::Info, 0.4),
+                        (32.0, Tone::Plain, 0.0),
+                    ],
+                );
+                for (n, (step, name, right)) in [
+                    (Step::Done, "Walk to the office desk", "26 s"),
+                    (Step::Running, "Pick up the toy robot", "15 s"),
+                    (Step::Waiting, "Walk to the dining table", ""),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let edge = (step == Step::Running).then(theme::info);
+                    let head = Head::new(Lead::Step(n + 1, step), name)
+                        .about("at most 5 min")
+                        .right(right);
+                    fold(
+                        ui,
+                        ("step", n),
+                        head,
+                        Row::Own(edge),
+                        step == Step::Running,
+                        |ui| {
+                            facts(ui, &[("object", "O60")]);
+                        },
+                    );
+                }
+            });
         ui.horizontal(|ui| {
             for (text, tone) in [
                 ("running", Tone::Info),
@@ -1479,13 +1665,13 @@ mod tests {
     fn snapshot_of_the_parts() {
         for (name, contrast) in [("kit", false), ("kit_contrast", true)] {
             let mut harness = crate::testkit::harness(vec2(420.0, 860.0), move |ui| {
-                    theme::set_high_contrast(contrast);
-                    theme::apply(ui);
-                    Frame::new()
-                        .fill(theme::pan())
-                        .inner_margin(Margin::same(12))
-                        .show(ui, sampler);
-                });
+                theme::set_high_contrast(contrast);
+                theme::apply(ui);
+                Frame::new()
+                    .fill(theme::pan())
+                    .inner_margin(Margin::same(12))
+                    .show(ui, sampler);
+            });
             harness.run();
             crate::testkit::compare(&mut harness, name, &SnapshotOptions::new());
             theme::set_high_contrast(false);

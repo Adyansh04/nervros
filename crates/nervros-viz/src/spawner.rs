@@ -10,20 +10,20 @@ use nervros_core::profile::{LayerConfig, LookConfig, Profile, TopicRef};
 use nervros_core::zones::Zones;
 use nervros_ros::{RobotPort, Transform};
 use rerun::RecordingStream;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::blueprint::Layout;
 use crate::cdr::Types;
 use crate::draw::Look;
 use crate::follow::{Topic, follow};
+use crate::ghost::{Rehearsal, beside, ghost};
 use crate::grid::{draw_coverage, draw_map};
 use crate::objects::{Drawn, draw_object_names, draw_objects};
 use crate::plan::{draw_plan, draw_trail};
 use crate::rooms::draw_rooms;
 use crate::signals::{Group, Signals};
-use crate::tasks::{
-    Drawer, arm_scene, camera, camera_rate, draw_detections, robot_model, sample,
-};
+use crate::tasks::{Drawer, arm_scene, camera, camera_rate, draw_detections, robot_model, sample};
 use crate::zones::zones;
 use crate::{
     CAMERA_PATH, CAMERA_PERIOD, Layers, MODEL_PATH, OBJECT_PALETTE, OBJECTS_PERIOD, PLAN_PATH,
@@ -222,13 +222,13 @@ impl Spawner {
             );
             let rooms = self.layer("Rooms", "world/rooms", true).kept();
             let mut drawn = BTreeSet::new();
-            let signals = Arc::clone(&self.signals);
+            let (signals, layers) = (Arc::clone(&self.signals), Arc::clone(&self.layers));
             self.watch(
                 world.rooms.clone(),
-                SLOW_PERIOD,
+                OBJECTS_PERIOD,
                 rooms,
                 Box::new(move |rec, path, msg| {
-                    let mapped = draw_rooms(rec, path, msg, &mut drawn);
+                    let mapped = draw_rooms(rec, path, msg, &mut drawn, layers.without_ids());
                     #[expect(clippy::cast_precision_loss, reason = "a handful of rooms")]
                     let rooms = mapped.rooms as f64;
                     signals.push(Group::Exploring, "Rooms", "", rooms);
@@ -264,12 +264,13 @@ impl Spawner {
             );
             // Off by default: forty names bury the map, and hovering a box names it.
             let names = self.layer("Object names", "world/object_names", false);
+            let layers = Arc::clone(&self.layers);
             self.watch(
                 world.objects.clone(),
                 OBJECTS_PERIOD,
                 names,
-                Box::new(|rec, path, msg| {
-                    draw_object_names(rec, path, msg);
+                Box::new(move |rec, path, msg| {
+                    draw_object_names(rec, path, msg, layers.without_ids());
                     true
                 }),
             );
@@ -332,6 +333,32 @@ impl Spawner {
 }
 
 impl Spawner {
+    /// The ghost that plays a plan before it is approved, and the words beside the robot.
+    pub(super) fn company(
+        &mut self,
+        profile: &Profile,
+        words: watch::Receiver<String>,
+    ) -> Rehearsal {
+        let (plan, plays) = watch::channel(None);
+        let layer = self.layer(crate::GHOST_LAYER, "world/ghost", true);
+        self.tasks.spawn(ghost(
+            self.rec.clone(),
+            Arc::clone(&self.robot),
+            self.urdf.clone(),
+            (
+                profile.ros.map_frame.clone(),
+                profile.ros.base_frame.clone(),
+            ),
+            layer,
+            plays,
+        ));
+        let layer = self
+            .layer(crate::BESIDE_LAYER, "world/robot/words", true)
+            .kept();
+        self.tasks.spawn(beside(self.rec.clone(), layer, words));
+        plan
+    }
+
     /// Starts drawing a topic as `config` says, as a layer of its own.
     pub(super) fn topic_layer(&mut self, config: &LayerConfig, map: &str) {
         let i = self.drawn.len();

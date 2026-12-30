@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use egui_kittest::kittest::Queryable as _;
 use egui_kittest::SnapshotOptions;
+use egui_kittest::kittest::Queryable as _;
 use nervros_core::mission::Outcome;
 use nervros_core::mission::check::{Judged, Work};
 use nervros_core::mission::plan::{PlannedStep, StepArg};
@@ -21,6 +21,20 @@ use super::*;
 use crate::plan_edit;
 use crate::testkit::compare;
 use crate::theme;
+
+#[test]
+fn arguments_read_as_words_and_hold_all_they_say() {
+    let said = |value| super::view::in_words(&value);
+    assert_eq!(said(serde_json::json!(["R2", "R6"])), "R2, R6");
+    assert_eq!(
+        said(serde_json::json!([[1.5, 2], [3, 4]])),
+        "(1.5, 2), (3, 4)"
+    );
+    let rule = serde_json::json!({"what": {"does": "pick"}});
+    assert_eq!(said(rule), "what: (does: pick)");
+    let edits = serde_json::json!([{"room_name": "study"}, {"label": null}]);
+    assert_eq!(said(edits), "room name: study\nlabel: null");
+}
 
 pub(crate) fn sample() -> Chat {
     let mut chat = Chat::default();
@@ -130,10 +144,10 @@ fn condensing_up_to_a_message_keeps_the_ones_after_it() {
     let sent = Rc::new(RefCell::new(Vec::new()));
     let seen = Rc::clone(&sent);
     let mut harness = crate::testkit::harness(egui::vec2(440.0, 400.0), move |ui| {
-            let mut actions = Vec::new();
-            chat.show(ui, Duration::from_mins(10), &mut actions);
-            seen.borrow_mut().extend(actions);
-        });
+        let mut actions = Vec::new();
+        chat.show(ui, Duration::from_mins(10), &mut actions);
+        seen.borrow_mut().extend(actions);
+    });
     harness.run();
     harness.get_by_label("Where is the mug?").click_secondary();
     harness.run();
@@ -157,10 +171,10 @@ fn the_approval_cards_buttons_answer_their_own_request() {
         let sent = Rc::new(RefCell::new(Vec::new()));
         let seen = Rc::clone(&sent);
         let mut harness = crate::testkit::harness(egui::vec2(440.0, 600.0), move |ui| {
-                let mut actions = Vec::new();
-                chat.show(ui, Duration::from_mins(10), &mut actions);
-                seen.borrow_mut().extend(actions);
-            });
+            let mut actions = Vec::new();
+            chat.show(ui, Duration::from_mins(10), &mut actions);
+            seen.borrow_mut().extend(actions);
+        });
         harness.run();
         harness.get_by_label(button).click();
         harness.run();
@@ -275,14 +289,14 @@ fn render(chat: Chat, name: &str) {
 /// As [`render`], with `setup` run on the context first, such as to open an editor.
 fn render_with(chat: Chat, name: &str, setup: impl FnOnce(&egui::Context)) {
     let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| {
-            Frame::new()
-                .fill(theme::pan())
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    // Long, so the countdown reads the same however slowly the test runs.
-                    chat.show(ui, Duration::from_mins(10), &mut Vec::new());
-                });
-        });
+        Frame::new()
+            .fill(theme::pan())
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                // Long, so the countdown reads the same however slowly the test runs.
+                chat.show(ui, Duration::from_mins(10), &mut Vec::new());
+            });
+    });
     setup(&harness.ctx);
     harness.run();
     harness.fit_contents();
@@ -434,13 +448,13 @@ fn snapshot_tree_tab() {
     // A start still to come reads as 0 s: the clock would differ on every run.
     plan.started = Some(std::time::Instant::now() + std::time::Duration::from_hours(1));
     let mut harness = crate::testkit::harness(egui::vec2(440.0, 600.0), move |ui| {
-            Frame::new()
-                .fill(theme::pan())
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    super::tree_tab(ui, Some(&plan), true, &mut Vec::new());
-                });
-        });
+        Frame::new()
+            .fill(theme::pan())
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                super::tree_tab(ui, Some(&plan), true, &mut Vec::new());
+            });
+    });
     harness.run_steps(3);
     harness.fit_contents();
     compare(&mut harness, "tree_tab", &SnapshotOptions::new());
@@ -752,7 +766,9 @@ fn a_scene_checks_doubt_reads_without_its_fences() {
         }],
         by_job: false,
     });
-    let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| chat.show(ui, Duration::from_mins(10), &mut Vec::new()));
+    let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| {
+        chat.show(ui, Duration::from_mins(10), &mut Vec::new());
+    });
     harness.run();
     assert!(
         harness
@@ -777,9 +793,15 @@ fn a_patrol_card_says_patrol() {
             summary: String::new(),
         },
     });
-    let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| chat.show(ui, Duration::from_mins(10), &mut Vec::new()));
+    let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| {
+        chat.show(ui, Duration::from_mins(10), &mut Vec::new());
+    });
     harness.run();
-    assert!(harness.query_by_label("Patrol: living_room, bedroom").is_some());
+    assert!(
+        harness
+            .query_by_label("Patrol: living_room, bedroom")
+            .is_some()
+    );
     assert!(harness.query_by_label("Search").is_none());
 }
 
@@ -787,7 +809,9 @@ fn a_patrol_card_says_patrol() {
 fn arming_first_keeps_the_suggestions() {
     let mut chat = Chat::default();
     chat.apply(&Event::Armed { armed: true });
-    let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| chat.show(ui, Duration::from_mins(10), &mut Vec::new()));
+    let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| {
+        chat.show(ui, Duration::from_mins(10), &mut Vec::new());
+    });
     harness.run();
     assert!(harness.query_by_label("What do you see?").is_some());
 }
@@ -935,6 +959,17 @@ fn snapshot_questions_with_pictures_amounts_and_an_answer() {
         far,
         Why::NotSaid,
     ));
+    let ways = [
+        "Keep the rule: bring it to another room",
+        "Remove the bedroom rule for this mug and then bring it to the bedroom as you asked",
+        "Only this once",
+    ];
+    chat.apply(&ask(
+        4,
+        "You asked never to carry the red mug into the bedroom. How to go on?",
+        ways.map(|label| choice(label, "")).to_vec(),
+        Why::Model,
+    ));
     render(chat, "chat_questions");
 }
 
@@ -1003,6 +1038,7 @@ fn snapshot_plan_with_records_and_a_preview_warning() {
         by_job: false,
     });
     let preview = |id: &str, note: &str| PreviewStep {
+        joints: std::collections::BTreeMap::new(),
         id: id.to_owned(),
         goal: None,
         path: Vec::new(),
@@ -1210,13 +1246,13 @@ fn snapshot_review() {
     );
     // The running card's spinner repaints every frame: a fixed number of frames, not `run`.
     let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| {
-            Frame::new()
-                .fill(theme::pan())
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    chat.show(ui, Duration::from_mins(10), &mut Vec::new());
-                });
-        });
+        Frame::new()
+            .fill(theme::pan())
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                chat.show(ui, Duration::from_mins(10), &mut Vec::new());
+            });
+    });
     harness.run_steps(4);
     harness.fit_contents();
     compare(&mut harness, "chat_review", &SnapshotOptions::new());

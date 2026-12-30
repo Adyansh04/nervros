@@ -24,6 +24,8 @@ pub enum Phase {
 #[derive(Debug, Default)]
 struct State {
     phase: Phase,
+    /// What is being said, as far as the node has it.
+    so_far: String,
     /// Words heard and not yet sent.
     heard: Option<String>,
     /// Why the last press heard nothing, until it is shown.
@@ -58,6 +60,11 @@ impl Talk {
     /// Where push-to-talk is now.
     pub fn phase(&self) -> Phase {
         lock(&self.state).phase
+    }
+
+    /// What is being said, as far as the node has it; empty while nobody speaks.
+    pub fn so_far(&self) -> String {
+        lock(&self.state).so_far.clone()
     }
 
     /// Follows the button and the key, `held` this frame: a press starts listening and its release
@@ -95,7 +102,15 @@ impl Talk {
         self.runtime.spawn(async move {
             let heard = async {
                 voice.listen().await?;
-                let _ = released.wait_for(|held| !held).await;
+                loop {
+                    tokio::select! {
+                        _ = released.wait_for(|held| !held) => break,
+                        words = voice.so_far() => {
+                            lock(&state).so_far = words;
+                            ctx.request_repaint();
+                        }
+                    }
+                }
                 lock(&state).phase = Phase::Hearing;
                 ctx.request_repaint();
                 voice.hear().await
@@ -103,6 +118,7 @@ impl Talk {
             .await;
             let mut s = lock(&state);
             s.phase = Phase::Idle;
+            s.so_far.clear();
             match heard {
                 Ok(words) => s.heard = Some(words),
                 Err(e) => s.note = Some(e.to_string()),
