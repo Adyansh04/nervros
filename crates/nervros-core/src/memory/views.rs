@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::Records;
 use super::clock::{self, Period};
 use super::recall::{room_name, rooms_of};
-use super::world::{SEARCH_WAIT, View};
+use super::world::{SEARCH_WAIT, Verdict, View};
 use crate::mission::check::{Observed, object};
 use crate::text;
 use crate::tools::{Assessment, Risk, Tool, ToolOutcome, ToolSpec, world_label};
@@ -220,8 +220,9 @@ fn changes_spec(judged: bool) -> ToolSpec {
         properties["object_id"] = json!({"type": "string", "description": "To pass on the operator's word on one change: its object."});
         properties["kind"] = json!({"type": "string", "enum": KINDS, "description": "With object_id: the kind reported."});
         properties["right"] = json!({"type": "boolean", "description": "With object_id: whether the operator says it is so."});
+        properties["same_as"] = json!({"type": "string", "description": "With kind `new` and right false, when the operator says the new thing is an old one that was moved: the old one's id."});
         " When the operator says that a change is so or is not, pass it on with `object_id`, `kind` \
-         and `right`."
+         and `right`, and with `same_as` when a new thing is an old one."
     } else {
         ""
     };
@@ -312,12 +313,24 @@ impl Changes {
         Ok(out)
     }
 
-    /// The change a verdict is on, or none when a report is asked for.
-    fn verdict(args: &Value) -> Option<Result<(&str, &str, bool), String>> {
+    /// The operator's verdict on one change, or none when a report is asked for.
+    fn verdict(args: &Value) -> Option<Result<Verdict<'_>, String>> {
         let object = given(args, "object_id")?;
+        let same_as = given(args, "same_as");
         let kind = given(args, "kind").filter(|k| KINDS.contains(k));
         Some(match (kind, args["right"].as_bool()) {
-            (Some(kind), Some(right)) => Ok((object, kind, right)),
+            (Some(kind), Some(right)) if same_as.is_some() && (right || kind != "new") => {
+                Err(format!(
+                    "`same_as` goes with kind `new` and `right` false, not with {kind} and {right}: \
+                     name the new thing in `object_id` and the old one in `same_as`"
+                ))
+            }
+            (Some(kind), Some(right)) => Ok(Verdict {
+                object,
+                kind,
+                right,
+                same_as,
+            }),
             _ => Err(format!(
                 "a verdict on {object} takes `kind`, as reported ({}), and `right`",
                 KINDS.join(", ")
@@ -402,15 +415,19 @@ impl Tool for Changes {
     }
 
     async fn assess(&self, args: &Value) -> Option<Result<Assessment, ToolOutcome>> {
-        let (object, kind, right) = match Self::verdict(args)? {
+        let verdict = match Self::verdict(args)? {
             Ok(verdict) => verdict,
             Err(e) => return Some(Err(ToolOutcome::failed(e))),
         };
-        let not = if right { "" } else { "not " };
+        let is = match verdict.same_as {
+            Some(old) => format!("{old}, moved there"),
+            None if verdict.right => verdict.kind.to_owned(),
+            None => format!("not {}", verdict.kind),
+        };
         Some(Ok(Assessment {
             risk: Risk::Annotate,
             resources: Vec::new(),
-            reason: format!("tells the world model that {object} is {not}{kind}"),
+            reason: format!("tells the world model that {} is {is}", verdict.object),
             args: None,
         }))
     }
@@ -419,8 +436,8 @@ impl Tool for Changes {
         match Self::verdict(&args) {
             None => self.report(&args).await,
             Some(Err(e)) => Err(e),
-            Some(Ok((object, kind, right))) => {
-                let judged = self.records.world.judge(object, kind, right).await;
+            Some(Ok(verdict)) => {
+                let judged = self.records.world.judge(verdict).await;
                 judged.map(|reply| {
                     let mut out = ToolOutcome::ok(json!({"taken": text(&reply, "message")}));
                     if let Some(id) = given(&reply, "new_id") {

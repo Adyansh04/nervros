@@ -461,6 +461,14 @@ impl Recall {
                 ),
                 None => "nothing has been kept yet".to_owned(),
             };
+            if let Some(query) = query
+                && self.records.world.has(|w| w.search_views.as_ref())
+            {
+                let _ = write!(
+                    out.message,
+                    "; a picture the robot kept may still show it: ask `search_views` for \"{query}\""
+                );
+            }
         }
         Ok(out)
     }

@@ -35,6 +35,18 @@ pub(crate) struct View {
     pub(crate) roi: Option<(u32, u32, u32, u32)>,
 }
 
+/// What the operator says of one change it reported.
+#[derive(Clone, Copy)]
+pub(crate) struct Verdict<'a> {
+    /// The changed object's id.
+    pub(crate) object: &'a str,
+    /// The kind of change, as reported.
+    pub(crate) kind: &'a str,
+    pub(crate) right: bool,
+    /// The object that a new thing really is.
+    pub(crate) same_as: Option<&'a str>,
+}
+
 /// The world model's memory, as far as the profile names its services.
 #[derive(Clone)]
 pub struct WorldMemory {
@@ -288,19 +300,16 @@ impl WorldMemory {
         checked(self.ask(service, request, PICTURES_WAIT).await?)
     }
 
-    /// Tells it whether a change it reported is so; what it made of that.
+    /// Tells it what the operator says of a change it reported; what it made of that.
     ///
     /// # Errors
     ///
     /// As [`Self::tell_place`].
-    pub(crate) async fn judge(
-        &self,
-        object: &str,
-        kind: &str,
-        right: bool,
-    ) -> Result<Value, String> {
+    pub(crate) async fn judge(&self, verdict: Verdict<'_>) -> Result<Value, String> {
         let service = self.service(|w| w.judge_change.as_ref(), "takes no verdicts")?;
-        let request = json!({"object_id": object, "kind": kind, "right": right,
+        let request = json!({"object_id": verdict.object, "kind": verdict.kind,
+                             "right": verdict.right,
+                             "same_as": verdict.same_as.unwrap_or_default(),
                              "said_by": "operator"});
         checked(
             self.ask((service, WorldConfig::JUDGE_TYPE), request, ANSWER_WAIT)

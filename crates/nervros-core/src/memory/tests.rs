@@ -401,12 +401,14 @@ async fn a_time_before_anything_happened_still_says_where_the_thing_was() {
     );
     let nothing = day.recall(json!({"query": "umbrella"})).await;
     assert!(lines(&nothing).is_empty());
+    let said = &nothing.message;
     assert!(
-        nothing
-            .message
-            .contains("nothing kept matches; the memory goes back to"),
-        "{}",
-        nothing.message
+        said.contains("nothing kept matches; the memory goes back to"),
+        "{said}"
+    );
+    assert!(
+        said.contains("ask `search_views` for \"umbrella\""),
+        "{said}"
     );
 }
 
@@ -458,6 +460,19 @@ async fn changes_come_with_pictures_and_what_could_not_be_checked() {
     assert_eq!(day.asked("judge")[0]["said_by"], "operator");
     let half = changes.call(json!({"object_id": "O12"})).await;
     assert_eq!(half.status, Status::Failed);
+
+    let mut old = json!({"object_id": "O40", "kind": "new", "right": false, "same_as": "O12"});
+    let asked = changes.assess(&old).await.unwrap().unwrap();
+    assert!(
+        asked.reason.contains("O40 is O12, moved there"),
+        "{}",
+        asked.reason
+    );
+    changes.call(old.clone()).await;
+    assert_eq!(day.asked("judge")[1]["same_as"], "O12");
+    old["kind"] = json!("moved");
+    assert_eq!(changes.call(old).await.status, Status::Failed);
+    assert_eq!(day.asked("judge").len(), 2);
 }
 
 #[tokio::test]

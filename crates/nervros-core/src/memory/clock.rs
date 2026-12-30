@@ -582,6 +582,25 @@ fn part_of(date: Option<Date>, rest: &[&str], now: &Zoned) -> Option<Period> {
         to_s: seconds(to),
     };
     let next = on.checked_add(1.day()).ok()?;
+    // With no day named it is the last one on which it has begun: at one in the night, "this
+    // morning" is the day before's.
+    let begun = |from: &Zoned| {
+        if date.is_none() && from > now {
+            on.checked_sub(1.day()).ok()
+        } else {
+            Some(on)
+        }
+    };
+    let part = |from: i8, to: i8| {
+        let on = begun(&at(on, from))?;
+        // Until an hour of the next day for one that ends before it begins.
+        let ends = if to < from {
+            on.checked_add(1.day()).ok()?
+        } else {
+            on
+        };
+        Some(between(&at(on, from), &at(ends, to)))
+    };
     let rest: Vec<&str> = rest
         .iter()
         .copied()
@@ -590,12 +609,12 @@ fn part_of(date: Option<Date>, rest: &[&str], now: &Zoned) -> Option<Period> {
     match rest.as_slice() {
         // Nothing but a day, which must have been named.
         [] => return date.map(|d| between(&start(d), &start(next))),
-        ["morning"] => return Some(between(&at(on, 5), &at(on, 12))),
-        ["noon" | "midday" | "lunchtime"] => return Some(between(&at(on, 11), &at(on, 14))),
-        ["afternoon"] => return Some(between(&at(on, 12), &at(on, 18))),
-        ["evening"] => return Some(between(&at(on, 17), &at(on, 23))),
+        ["morning"] => return part(5, 12),
+        ["noon" | "midday" | "lunchtime"] => return part(11, 14),
+        ["afternoon"] => return part(12, 18),
+        ["evening"] => return part(17, 23),
         // The night a day ends with: "last night" is yesterday's.
-        ["night" | "tonight"] => return Some(between(&at(on, 20), &at(next, 6))),
+        ["night" | "tonight"] => return part(20, 6),
         ["last", "night"] | ["overnight"] => {
             let before = on.checked_sub(1.day()).ok()?;
             return Some(between(&at(before, 20), &at(on, 6)));
@@ -603,12 +622,7 @@ fn part_of(date: Option<Date>, rest: &[&str], now: &Zoned) -> Option<Period> {
         _ => {}
     }
     let (from, to) = times(&rest)?;
-    let first = from.or(to)?;
-    let on = if date.is_none() && on_clock(on, first) > *now {
-        on.checked_sub(1.day()).ok()?
-    } else {
-        on
-    };
+    let on = begun(&on_clock(on, from.or(to)?))?;
     let around = Span::new().minutes(AROUND_MIN);
     Some(match (from, to) {
         (Some(from), Some(to)) if to < from => between(
@@ -704,7 +718,11 @@ mod tests {
 
     /// The period as "29 15:20 > 29 16:00", days and times on the local clock.
     fn reads(text: &str) -> String {
-        match period(text, now()) {
+        reads_at(text, now())
+    }
+
+    fn reads_at(text: &str, now_s: f64) -> String {
+        match period(text, now_s) {
             Ok(p) => {
                 let show = |s: f64| local(s).strftime("%-d %H:%M").to_string();
                 format!("{} > {}", show(p.from_s), show(p.to_s))
@@ -737,6 +755,21 @@ mod tests {
             period("30 dec", now()).unwrap().to_s < now(),
             "a date to come was last year's"
         );
+    }
+
+    #[test]
+    fn a_part_of_a_day_is_the_last_one_that_has_begun() {
+        let past_midnight = now() + 10.0 * 3600.0; // 30 December, 01:20.
+        for (text, means) in [
+            ("this morning", "29 05:00 > 29 12:00"),
+            ("this evening", "29 17:00 > 29 23:00"),
+            ("tonight", "29 20:00 > 30 06:00"),
+            ("yesterday morning", "29 05:00 > 29 12:00"),
+            ("today", "30 00:00 > 31 00:00"),
+        ] {
+            assert_eq!(reads_at(text, past_midnight), means, "{text}");
+        }
+        assert_eq!(reads("this evening"), "28 17:00 > 28 23:00");
     }
 
     #[test]

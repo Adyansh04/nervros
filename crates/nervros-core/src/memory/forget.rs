@@ -345,7 +345,7 @@ impl ForgetTool {
              of a time or a room (`place`, or `pictures` true), or `everything`. The operator \
              approves it after reading how much goes. One note goes with `memory` instead.",
             json!({"type": "object", "properties": {
-                "when": {"type": "string", "description": "Such as \"yesterday afternoon\", \"today 14:00 to 16:00\" or \"last 2 h\"."},
+                "when": {"type": "string", "description": "Such as \"yesterday afternoon\", \"today 14:00 to 16:00\" or \"last 2 h\": always, with a `place` too, when the operator named a time."},
                 "place": {"type": "string", "description": "A room, by its id or name: its pictures go, and those that look into it."},
                 "pictures": {"type": "boolean", "description": "Only pictures, and what was seen in them."},
                 "everything": {"type": "boolean", "description": "All there is, of all time."}
@@ -386,6 +386,10 @@ impl ForgetTool {
             return Err("`everything` goes with no `when` or `place`".to_owned());
         }
         let mut of = match &room {
+            // With no time it is all of it, which an operator who named one must read here.
+            Some(room) if period.is_none() => {
+                format!("all that was ever seen of the {}", room.name)
+            }
             Some(room) => format!("what was seen of the {}", room.name),
             None if args["pictures"].as_bool() == Some(true) => "every picture".to_owned(),
             None => "everything".to_owned(),
