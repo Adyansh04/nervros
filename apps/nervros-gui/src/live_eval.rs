@@ -170,8 +170,8 @@ impl Step {
             "approve" => on().map(Self::Approve),
             "tab" => Tab::ALL
                 .iter()
-                .find(|(_, n)| n.eq_ignore_ascii_case(rest))
-                .map(|(t, _)| Self::Tab(*t))
+                .find(|t| t.look().0.eq_ignore_ascii_case(rest))
+                .map(|t| Self::Tab(*t))
                 .ok_or_else(|| bad("no such tab")),
             "click" => Ok(Self::Click(rest.to_owned())),
             "type" => Ok(Self::Type(rest.to_owned())),
@@ -602,9 +602,7 @@ impl Run<'_> {
             Step::Edit(on) => {
                 let gui = self.harness.state_mut();
                 if gui.editor.is_some() {
-                    gui.editing = *on;
-                    gui.tab = Tab::World;
-                    gui.dock_open = true;
+                    gui.open_tab(if *on { Tab::Editor } else { Tab::World });
                 } else {
                     eprintln!("no world editor in this profile");
                 }
@@ -763,7 +761,7 @@ impl Run<'_> {
     /// A dock tab's button: the topmost widget of its name, as the viewer's own tabs below share
     /// some names.
     fn tab_button(&self, tab: Tab) -> Option<egui::Rect> {
-        let name = Tab::ALL.iter().find(|(t, _)| *t == tab)?.1;
+        let name = tab.look().0;
         self.harness
             .query_all_by_label(name)
             .map(|node| node.rect())
@@ -910,7 +908,7 @@ fn script() -> Vec<Step> {
         Ok(s) if Path::new(&s).is_file() => std::fs::read_to_string(&s).expect("the script"),
         Ok(s) => s,
         Err(_) => {
-            let tabs = Tab::ALL.iter().map(|(_, name)| {
+            let tabs = Tab::ALL.iter().map(|tab| tab.look().0).map(|name| {
                 format!(":tab {name}\n:wait 1\n:shot tab-{}", name.to_lowercase())
             });
             PROMPTS
@@ -1079,6 +1077,7 @@ fn live_eval() {
         &agent.profile,
         &agent.zones,
         agent.session.subscribe(),
+        || {},
     );
     agent.session.send(nervros_core::session::Command::Arm);
     let handle = runtime.handle().clone();

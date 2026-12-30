@@ -12,33 +12,67 @@ use serde_json::{Value, json};
 use crate::grid::{grid, put_grid};
 use crate::{f32s, num, put, put_static, xyz};
 
+/// One layer: its name, whether it is shown, and the topic it draws when it draws one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    name: String,
+    shown: bool,
+    topic: Option<String>,
+}
+
 /// Every layer the viewer draws, in order, each shown or hidden by the operator.
 #[derive(Debug, Default)]
-pub struct Layers(Mutex<Vec<(String, bool)>>);
+pub struct Layers(Mutex<Vec<Entry>>);
 
 impl Layers {
-    fn lock(&self) -> MutexGuard<'_, Vec<(String, bool)>> {
+    fn lock(&self) -> MutexGuard<'_, Vec<Entry>> {
         lock(&self.0)
     }
 
     /// Adds a layer at the end, unless one has that name.
     pub fn add(&self, name: &str, shown: bool) {
+        self.add_topic(name, None, shown);
+    }
+
+    /// Adds the layer that draws `topic`.
+    pub(crate) fn add_topic(&self, name: &str, topic: Option<&str>, shown: bool) {
         let mut list = self.lock();
-        if !list.iter().any(|(n, _)| n == name) {
-            list.push((name.to_owned(), shown));
+        if !list.iter().any(|e| e.name == name) {
+            list.push(Entry {
+                name: name.to_owned(),
+                shown,
+                topic: topic.map(str::to_owned),
+            });
         }
     }
 
     /// The layers and whether each is shown.
     #[must_use]
     pub fn list(&self) -> Vec<(String, bool)> {
-        self.lock().clone()
+        let list = self.lock();
+        list.iter().map(|e| (e.name.clone(), e.shown)).collect()
+    }
+
+    /// Whether the layer that draws `topic` is shown; none when no layer does.
+    #[must_use]
+    pub fn of_topic(&self, topic: &str) -> Option<bool> {
+        let list = self.lock();
+        let of = list.iter().find(|e| e.topic.as_deref() == Some(topic))?;
+        Some(of.shown)
+    }
+
+    /// Shows the layer that draws `topic` if it is hidden, hides it if it is shown; false when no
+    /// layer does.
+    pub(crate) fn turn_topic(&self, topic: &str) -> bool {
+        let mut list = self.lock();
+        let of = list.iter_mut().find(|e| e.topic.as_deref() == Some(topic));
+        of.map(|e| e.shown = !e.shown).is_some()
     }
 
     /// Shows or hides a layer.
     pub fn set(&self, name: &str, shown: bool) {
-        if let Some(entry) = self.lock().iter_mut().find(|(n, _)| n == name) {
-            entry.1 = shown;
+        if let Some(entry) = self.lock().iter_mut().find(|e| e.name == name) {
+            entry.shown = shown;
         }
     }
 
@@ -47,8 +81,8 @@ impl Layers {
     pub fn shown(&self, name: &str) -> bool {
         self.lock()
             .iter()
-            .find(|(n, _)| n == name)
-            .is_none_or(|(_, s)| *s)
+            .find(|e| e.name == name)
+            .is_none_or(|e| e.shown)
     }
 }
 

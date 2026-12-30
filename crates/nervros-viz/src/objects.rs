@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rerun::RecordingStream;
 use serde_json::{Value, json};
 
-use crate::{OBJECT_PALETTE, REMOVED, STALE, f32s, layers, put, put_static, xyz};
+use crate::{OBJECT_PALETTE, REMOVED, STALE, f32s, layers, put_static, xyz};
 
 /// A colour by label: FNV-1a over its bytes into the palette.
 pub(super) fn object_colour(label: &str, alpha: u8) -> rerun::Color {
@@ -80,13 +80,14 @@ impl Drawn {
 }
 
 /// Objects from a `canopy_msgs/msg/WorldObjectArray`, one entity each so a click in the viewer
-/// names the object; stale ones are faded, and ones that went away are cleared.
+/// names the object; stale ones are faded, and ones that went away are cleared. Returns how many
+/// there are.
 pub(super) fn draw_objects(
     rec: &RecordingStream,
     path: &str,
     msg: &Value,
     drawn: &mut BTreeMap<String, Value>,
-) {
+) -> usize {
     let list = msg["objects"].as_array().map_or(&[][..], Vec::as_slice);
     let mut now = BTreeMap::new();
     for o in list.iter().filter(|o| o["state"].as_u64() != Some(REMOVED)) {
@@ -128,13 +129,9 @@ pub(super) fn draw_objects(
             &rerun::Clear::flat(),
         );
     }
-    #[expect(clippy::cast_precision_loss, reason = "far fewer objects than 2^52")]
-    put(
-        rec,
-        "mapping/objects",
-        &rerun::Scalars::single(now.len() as f64),
-    );
+    let known = now.len();
     *drawn = now;
+    known
 }
 
 #[cfg(test)]

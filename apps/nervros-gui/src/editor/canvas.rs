@@ -153,7 +153,7 @@ impl WorldEditor {
                 Align2::CENTER_CENTER,
                 text,
                 FontId::proportional(14.0),
-                theme::DIM,
+                theme::dim(),
             );
             return;
         };
@@ -577,20 +577,20 @@ impl WorldEditor {
                 colour,
             );
             let galley =
-                painter.layout_no_wrap(name.to_owned(), FontId::proportional(11.0), theme::DIM);
+                painter.layout_no_wrap(name.to_owned(), FontId::proportional(11.0), theme::dim());
             let width = galley.size().x;
             painter.galley(
                 Pos2::new(x + 14.0, y - galley.size().y / 2.0),
                 galley,
-                theme::DIM,
+                theme::dim(),
             );
             x += width + 30.0;
         }
         let dashed = painter.layout_no_wrap(
             "dashed: box set by hand".to_owned(),
             FontId::proportional(11.0),
-            theme::DIM,
+            theme::dim(),
         );
-        painter.galley(Pos2::new(x, y - dashed.size().y / 2.0), dashed, theme::DIM);
+        painter.galley(Pos2::new(x, y - dashed.size().y / 2.0), dashed, theme::dim());
     }
 }

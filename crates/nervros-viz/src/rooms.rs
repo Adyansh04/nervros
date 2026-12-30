@@ -6,7 +6,7 @@ use rerun::RecordingStream;
 use serde_json::Value;
 
 use crate::grid::{seen, seen_colour};
-use crate::{put, put_static, xyz};
+use crate::{put_static, xyz};
 
 /// The area of a polygon, by the shoelace formula.
 pub(super) fn area(points: &[[f32; 3]]) -> f64 {
@@ -20,15 +20,22 @@ pub(super) fn area(points: &[[f32; 3]]) -> f64 {
     twice.abs() / 2.0
 }
 
+/// What the rooms message says of the building as a whole.
+pub(super) struct Mapped {
+    pub(super) rooms: usize,
+    /// How much of it the camera has seen, by area, percent.
+    pub(super) seen: Option<f64>,
+}
+
 /// Room outlines from a `canopy_msgs/msg/RoomArray`, one entity each so a click in the viewer
 /// names the room, labelled and coloured by how much the camera has seen of it; rooms that went
-/// away are cleared. The share seen overall, by area, goes on the "Exploring" plot.
+/// away are cleared. Returns what it says of the building as a whole.
 pub(super) fn draw_rooms(
     rec: &RecordingStream,
     path: &str,
     msg: &Value,
     drawn: &mut BTreeSet<String>,
-) {
+) -> Mapped {
     let list = msg["rooms"].as_array().map_or(&[][..], Vec::as_slice);
     let mut now = BTreeSet::new();
     let (mut seen_area, mut total_area) = (0.0, 0.0);
@@ -79,18 +86,10 @@ pub(super) fn draw_rooms(
             &rerun::Clear::flat(),
         );
     }
-    #[expect(clippy::cast_precision_loss, reason = "a handful of rooms")]
-    put(
-        rec,
-        "mapping/rooms",
-        &rerun::Scalars::single(now.len() as f64),
-    );
-    if total_area > 0.0 {
-        put(
-            rec,
-            "mapping/seen %",
-            &rerun::Scalars::single(100.0 * seen_area / total_area),
-        );
-    }
+    let mapped = Mapped {
+        rooms: now.len(),
+        seen: (total_area > 0.0).then(|| 100.0 * seen_area / total_area),
+    };
     *drawn = now;
+    mapped
 }

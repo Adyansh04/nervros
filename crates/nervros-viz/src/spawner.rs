@@ -16,8 +16,9 @@ use crate::grid::{draw_coverage, draw_map, known_extent};
 use crate::objects::{Drawn, draw_object_names, draw_objects};
 use crate::plan::{draw_plan, draw_trail};
 use crate::rooms::draw_rooms;
+use crate::signals::{Group, Signals};
 use crate::tasks::{
-    Drawer, arm_scene, camera, draw_detections, markers, robot_model, sample, scan,
+    Drawer, arm_scene, camera, camera_rate, draw_detections, markers, robot_model, sample, scan,
 };
 use crate::zones::zones;
 use crate::{
@@ -58,6 +59,9 @@ pub(super) struct Spawner {
     pub(super) rec: RecordingStream,
     pub(super) robot: Arc<dyn RobotPort>,
     pub(super) layers: Arc<Layers>,
+    pub(super) signals: Arc<Signals>,
+    /// The entities of the topics' layers so far, for a name of its own for each.
+    pub(super) drawn: BTreeSet<String>,
     pub(super) tasks: JoinSet<()>,
 }
 
@@ -115,6 +119,11 @@ impl Spawner {
             } else {
                 format!("/cameras/{}", layers::unique_slug(&name, &mut used))
             };
+            self.tasks.spawn(camera_rate(
+                Arc::clone(&self.robot),
+                (crate::blueprint::capitalised(&name), config.image.clone()),
+                Arc::clone(&self.signals),
+            ));
             self.tasks.spawn(camera(
                 self.rec.clone(),
                 Arc::clone(&self.robot),
@@ -170,12 +179,19 @@ impl Spawner {
                 }),
             );
             let (rooms, mut drawn) = (self.layer("Rooms", "world/rooms", true), BTreeSet::new());
+            let signals = Arc::clone(&self.signals);
             self.watch(
                 world.rooms.clone(),
                 SLOW_PERIOD,
                 rooms,
                 Box::new(move |rec, path, msg| {
-                    draw_rooms(rec, path, msg, &mut drawn);
+                    let mapped = draw_rooms(rec, path, msg, &mut drawn);
+                    #[expect(clippy::cast_precision_loss, reason = "a handful of rooms")]
+                    let rooms = mapped.rooms as f64;
+                    signals.push(Group::Exploring, "Rooms", "", rooms);
+                    if let Some(seen) = mapped.seen {
+                        signals.push(Group::Exploring, "Seen", "%", seen);
+                    }
                     true
                 }),
             );
@@ -191,12 +207,15 @@ impl Spawner {
             );
             let objects = self.layer("Objects", "world/objects", true);
             let mut drawn = Drawn::new(objects.clears());
+            let signals = Arc::clone(&self.signals);
             self.watch(
                 world.objects.clone(),
                 OBJECTS_PERIOD,
                 objects,
                 Box::new(move |rec, path, msg| {
-                    draw_objects(rec, path, msg, drawn.looks());
+                    let known = draw_objects(rec, path, msg, drawn.looks());
+                    #[expect(clippy::cast_precision_loss, reason = "far fewer than 2^52")]
+                    signals.push(Group::Exploring, "Things", "", known as f64);
                     true
                 }),
             );
@@ -250,41 +269,8 @@ impl Spawner {
     }
 
     pub(super) fn profile_layers(&mut self, profile: &Profile) {
-        let mut used = BTreeSet::new();
-        for (i, config) in profile.viz.iter().flat_map(|v| &v.layers).enumerate() {
-            let path = format!(
-                "world/layers/{}",
-                layers::unique_slug(&config.name, &mut used)
-            );
-            let layer = self.layer(&config.name, &path, !config.hidden);
-            if config.msg_type == "sensor_msgs/msg/LaserScan" {
-                self.tasks.spawn(scan(
-                    self.rec.clone(),
-                    Arc::clone(&self.robot),
-                    config.topic.clone(),
-                    profile.ros.map_frame.clone(),
-                    layer,
-                    OBJECT_PALETTE[i % OBJECT_PALETTE.len()],
-                ));
-                continue;
-            }
-            let topic = TopicRef {
-                topic: config.topic.clone(),
-                msg_type: config.msg_type.clone(),
-            };
-            if config.msg_type == "visualization_msgs/msg/MarkerArray" {
-                self.tasks.spawn(markers(
-                    self.rec.clone(),
-                    Arc::clone(&self.robot),
-                    topic,
-                    OBJECTS_PERIOD,
-                    layer,
-                    (config.namespaces.clone(), profile.ros.map_frame.clone()),
-                ));
-                continue;
-            }
-            let draw = profile_layer(config, i, &self.robot, &profile.ros.map_frame);
-            self.watch(Some(topic), OBJECTS_PERIOD, layer, draw);
+        for config in profile.viz.iter().flat_map(|v| &v.layers) {
+            self.topic_layer(config, &profile.ros.map_frame);
         }
         // The review's object models: each found object as the library's closest model.
         if let Some(review) = profile.review.clone().map(|r| r.resolved(profile.dir()))
@@ -299,6 +285,48 @@ impl Spawner {
                 layer,
             ));
         }
+    }
+}
+
+impl Spawner {
+    /// Starts drawing a topic as `config` says, as a layer of its own.
+    pub(super) fn topic_layer(&mut self, config: &LayerConfig, map: &str) {
+        let i = self.drawn.len();
+        let path = format!(
+            "world/layers/{}",
+            layers::unique_slug(&config.name, &mut self.drawn)
+        );
+        self.layers
+            .add_topic(&config.name, Some(&config.topic), !config.hidden);
+        let layer = self.layer(&config.name, &path, !config.hidden);
+        if config.msg_type == "sensor_msgs/msg/LaserScan" {
+            self.tasks.spawn(scan(
+                self.rec.clone(),
+                Arc::clone(&self.robot),
+                config.topic.clone(),
+                map.to_owned(),
+                layer,
+                OBJECT_PALETTE[i % OBJECT_PALETTE.len()],
+            ));
+            return;
+        }
+        let topic = TopicRef {
+            topic: config.topic.clone(),
+            msg_type: config.msg_type.clone(),
+        };
+        if config.msg_type == "visualization_msgs/msg/MarkerArray" {
+            self.tasks.spawn(markers(
+                self.rec.clone(),
+                Arc::clone(&self.robot),
+                topic,
+                OBJECTS_PERIOD,
+                layer,
+                (config.namespaces.clone(), map.to_owned()),
+            ));
+            return;
+        }
+        let draw = profile_layer(config, i, &self.robot, map);
+        self.watch(Some(topic), OBJECTS_PERIOD, layer, draw);
     }
 }
 

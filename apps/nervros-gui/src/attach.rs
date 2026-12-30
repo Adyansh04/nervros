@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::theme;
 use nervros_core::session::Event;
 use nervros_core::tools::ImageArtifact;
 use nervros_core::vision::SnapshotStore;
 use rerun::external::egui::{self, RichText};
-use rerun::external::re_ui::{UiExt as _, icons};
+
+use crate::{icons, kit, theme};
 
 /// The longest edge kept: more is slower to send and no clearer to a vision model.
 const EDGE_PX: u32 = 1280;
@@ -148,11 +148,8 @@ impl Attachments {
                         .max_height(40.0)
                         .corner_radius(4),
                 );
-                ui.label(RichText::new(&a.id).small().color(theme::DIM));
-                if ui
-                    .small_icon_button(&icons::CLOSE_SMALL, "Remove this image")
-                    .clicked()
-                {
+                ui.label(RichText::new(&a.id).small().color(theme::dim()));
+                if kit::icon_button(ui, &icons::BAD, "Remove this image").clicked() {
                     dropped = Some(i);
                 }
             }
@@ -161,7 +158,7 @@ impl Attachments {
             self.waiting.remove(i);
         }
         if let Some(problem) = &self.problem {
-            ui.label(RichText::new(problem).small().color(theme::WARN));
+            ui.label(RichText::new(problem).small().color(theme::warn()));
         }
         ui.add_space(4.0);
     }

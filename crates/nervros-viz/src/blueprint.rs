@@ -1,44 +1,39 @@
 //! The viewer's layout, logged as blueprint data by hand: `re_sdk`'s layout builder cannot set a
 //! view's properties from Rust, and the panes need theirs (the 3D view's eye, background and
-//! grid, the camera views' background, the log's columns).
+//! grid, the camera views' background).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use std::time::{Duration, Instant};
 
 use nervros_ros::lock;
 use rerun::blueprint::components::{
     ActiveTab, AutoLayout, AutoViews, BackgroundKind, ColumnShare, ContainerKind, Eye3DKind,
-    IncludedContent, QueryExpression, RootContainer, RowShare, TextLogColumn, TimelineColumn,
-    ViewClass,
+    IncludedContent, QueryExpression, RootContainer, RowShare, ViewClass,
 };
-use rerun::blueprint::encodings::{self, TextLogColumnKind};
 use rerun::external::re_log_types::{BlueprintActivationCommand, RecordingId};
 use rerun::external::re_sdk_types::SerializedComponentBatch;
 use rerun::external::re_sdk_types::blueprint::archetypes::{
-    Background, ContainerBlueprint, EyeControls3D, LineGrid3D, TextLogColumns, TimeAxis,
-    ViewBlueprint, ViewContents, ViewportBlueprint,
+    Background, ContainerBlueprint, EyeControls3D, LineGrid3D, ViewBlueprint, ViewContents, ViewportBlueprint,
 };
-use rerun::external::re_sdk_types::encodings::{TimeInt, TimeRange, TimeRangeBoundary};
 use rerun::{AsComponents, RecordingStream, RecordingStreamBuilder, RecordingStreamResult};
 
 use crate::{CAMERA_PATH, FOLLOW_PATH};
 
 /// Behind the 3D world: a shade above the app's panels and below the map's floor, so the
 /// building stands out from what is around it.
-const WORLD_BACKGROUND: [u8; 3] = [0x1c, 0x21, 0x2a];
+const WORLD_BACKGROUND: [u8; 3] = [0x19, 0x1c, 0x20];
 /// Around a camera frame: the app's panel colour, so the bands beside a frame of another aspect
 /// read as the panel.
-const CAMERA_BACKGROUND: [u8; 3] = [0x12, 0x15, 0x1b];
+const CAMERA_BACKGROUND: [u8; 3] = [0x13, 0x15, 0x18];
 /// How steeply the 3D view looks down on the map.
 const PITCH_DEG: f32 = 52.0;
 /// How steeply it looks down on the robot it follows: lower, so the robot reads as a body.
 const FOLLOW_PITCH_DEG: f32 = 35.0;
 /// The 3D view's vertical field of view, which is the viewer's own.
 const FOV_Y_DEG: f32 = 55.0;
-/// The heights the panes share: the world, the cameras, the strip.
-const ROWS: [f32; 3] = [3.0, 1.1, 1.0];
+/// The heights the panes share: the world, the cameras.
+const ROWS: [f32; 2] = [3.0, 1.0];
 /// The viewer's width over its height until a window says its own.
 const ASPECT: f32 = 1.0;
 
@@ -170,12 +165,8 @@ pub(super) struct Layout {
     aspect: Mutex<Option<f32>>,
     /// The 3D view keeps to the robot.
     follow: AtomicBool,
-    /// The strip's tab on show: the agent's log at first, as the mission lanes are empty until
-    /// one runs; a mission or a plot the agent starts is brought forward.
-    strip: AtomicUsize,
-    /// Until when a plot the operator asked for keeps the strip: a mission it was asked to watch
-    /// would take it over.
-    plots_until: Mutex<Option<Instant>>,
+    /// The cameras fill the views, in place of the world.
+    wall: AtomicBool,
     /// One object shown alone, for its report, in place of the whole layout.
     focus: Mutex<Option<FocusView>>,
 }
@@ -204,8 +195,7 @@ impl Layout {
             framed: Mutex::new(None),
             aspect: Mutex::new(None),
             follow: AtomicBool::new(false),
-            strip: AtomicUsize::new(AGENT_TAB),
-            plots_until: Mutex::new(None),
+            wall: AtomicBool::new(false),
             focus: Mutex::new(None),
         }
     }
@@ -215,13 +205,15 @@ impl Layout {
     pub(super) fn send(&self) {
         let bounds = *lock(&self.bounds);
         *lock(&self.framed) = bounds;
-        let strip = self.strip.load(Ordering::Relaxed);
         let focus = lock(&self.focus).clone();
         let root = focus.as_ref().map_or_else(
             || {
+                if self.walled() {
+                    return wall(&self.cameras);
+                }
                 let aspect = lock(&self.aspect).unwrap_or(ASPECT);
                 let world = (bounds, aspect * ROWS.iter().sum::<f32>() / ROWS[0]);
-                panes(&self.cameras, world, self.following(), strip)
+                panes(&self.cameras, world, self.following())
             },
             focus_pane,
         );
@@ -256,25 +248,14 @@ impl Layout {
         self.follow.load(Ordering::Relaxed)
     }
 
-    /// Shows the strip's Plots tab, where a plot the agent just started draws.
-    pub(super) fn show_plots(&self, for_s: u64) {
-        *lock(&self.plots_until) = Some(Instant::now() + Duration::from_secs(for_s));
-        self.show_strip(PLOTS_TAB);
+    /// Shows every camera large in place of the world, or the world again.
+    pub(super) fn wall(&self, on: bool) {
+        self.wall.store(on, Ordering::Relaxed);
+        self.send();
     }
 
-    /// Shows the strip's Mission tab, where a mission's steps draw as it runs, unless a plot
-    /// still draws there.
-    pub(super) fn show_mission(&self) {
-        let plotting = lock(&self.plots_until).is_some_and(|until| Instant::now() < until);
-        if !plotting {
-            self.show_strip(MISSION_TAB);
-        }
-    }
-
-    fn show_strip(&self, tab: usize) {
-        if self.strip.swap(tab, Ordering::Relaxed) != tab {
-            self.send();
-        }
+    pub(super) fn walled(&self) -> bool {
+        self.wall.load(Ordering::Relaxed)
     }
 
     /// Frames the 3D view on the first map, and again while a map being built outgrows what it
@@ -288,13 +269,6 @@ impl Layout {
     }
 }
 
-/// The strip's tabs, in the order `panes` lays them out.
-const MISSION_TAB: usize = 0;
-const AGENT_TAB: usize = 1;
-const PLOTS_TAB: usize = 3;
-/// How much of a plot stays in view, nanoseconds of `log_time`.
-const PLOT_WINDOW_NS: i64 = 120_000_000_000;
-
 /// The map has grown past the extent the view was framed on by more than a margin on some side,
 /// as while a building is mapped.
 fn outgrows([x0, y0, x1, y1]: [f32; 4], [a0, b0, a1, b1]: [f32; 4]) -> bool {
@@ -302,20 +276,14 @@ fn outgrows([x0, y0, x1, y1]: [f32; 4], [a0, b0, a1, b1]: [f32; 4]) -> bool {
     a0 < x0 - MARGIN || b0 < y0 - MARGIN || a1 > x1 + MARGIN || b1 > y1 + MARGIN
 }
 
-/// The world wide, as a building's plan is; under it the cameras and the agent's last marked
-/// image side by side; below, the mission's steps, the agent's log and the plots, in tabs as wide
-/// as the viewer so their columns read. `aspect` is the world pane's width over its height.
-fn panes(
-    cameras: &[(String, String)],
-    (bounds, aspect): (Option<[f32; 4]>, f32),
-    follow: bool,
-    strip: usize,
-) -> Pane {
-    let camera = |name: &str, path: &str| {
-        let background =
-            Background::new(BackgroundKind::SolidColor).with_color(rgb(CAMERA_BACKGROUND));
-        Pane::view("2D", name, path).with("Background", &background)
-    };
+/// A camera's picture as a pane.
+fn camera(name: &str, path: &str) -> Pane {
+    let background = Background::new(BackgroundKind::SolidColor).with_color(rgb(CAMERA_BACKGROUND));
+    Pane::view("2D", name, path).with("Background", &background)
+}
+
+/// A pane for each camera, and one for the agent's last marked image.
+fn camera_panes(cameras: &[(String, String)]) -> Vec<Pane> {
     let mut row: Vec<Pane> = match cameras {
         [] => vec![camera("Camera", CAMERA_PATH[0])],
         [(_, path)] => vec![camera("Camera", path)],
@@ -325,6 +293,22 @@ fn panes(
             .collect(),
     };
     row.push(camera("Last look", "/agent/look"));
+    row
+}
+
+/// Every camera as large as the views allow.
+fn wall(cameras: &[(String, String)]) -> Pane {
+    Pane::split(ContainerKind::Grid, camera_panes(cameras), &[])
+}
+
+/// The world wide, as a building's plan is; under it the cameras and the agent's last marked
+/// image side by side. `aspect` is the world pane's width over its height.
+fn panes(
+    cameras: &[(String, String)],
+    (bounds, aspect): (Option<[f32; 4]>, f32),
+    follow: bool,
+) -> Pane {
+    let row = camera_panes(cameras);
     let shares = vec![1.0; row.len()];
     let mut world = Pane::view("3D", "World", "/world")
         .with(
@@ -356,41 +340,7 @@ fn panes(
         (None, false) => {}
     }
     let cameras = Pane::split(ContainerKind::Horizontal, row, &shares);
-    let log_columns = TextLogColumns::new()
-        .with_timeline_columns([TimelineColumn(encodings::TimelineColumn {
-            visible: false.into(),
-            timeline: "log_time".into(),
-        })])
-        .with_text_log_columns(
-            [
-                (TextLogColumnKind::EntityPath, false),
-                (TextLogColumnKind::LogLevel, true),
-                (TextLogColumnKind::Body, true),
-            ]
-            .map(|(kind, visible)| {
-                TextLogColumn(encodings::TextLogColumn {
-                    visible: visible.into(),
-                    kind,
-                })
-            }),
-        );
-    // A plot shows its last two minutes up to now: the viewer's own window is centred on the time
-    // cursor, so half of it would stay empty and a walk's start scroll away.
-    let last_two_minutes =
-        TimeAxis::new().with_view_range(rerun::blueprint::components::TimeRange(TimeRange {
-            start: TimeRangeBoundary::CursorRelative(TimeInt(-PLOT_WINDOW_NS)),
-            end: TimeRangeBoundary::CursorRelative(TimeInt(0)),
-        }));
-    let strip = Pane::tabs(
-        vec![
-            Pane::view("StateTimeline", "Mission", "/mission"),
-            Pane::view("TextLog", "Agent", "/agent/log").with("TextLogColumns", &log_columns),
-            Pane::view("TimeSeries", "Exploring", "/mapping"),
-            Pane::view("TimeSeries", "Plots", "/plots").with("TimeAxis", &last_two_minutes),
-        ],
-        strip,
-    );
-    Pane::split(ContainerKind::Vertical, vec![world, cameras, strip], &ROWS)
+    Pane::split(ContainerKind::Vertical, vec![world, cameras], &ROWS)
 }
 
 /// One object alone: a 3D view rooted at it, a fine grid at its floor, and the eye in front of it,
@@ -493,7 +443,7 @@ fn rgb([r, g, b]: [u8; 3]) -> rerun::Color {
     rerun::Color::from_rgb(r, g, b)
 }
 
-fn capitalised(name: &str) -> String {
+pub(super) fn capitalised(name: &str) -> String {
     let mut c = name.chars();
     c.next()
         .map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
@@ -595,69 +545,41 @@ mod tests {
             Some(batches.iter().any(|b| b.descriptor.component == tracking))
         };
         assert_eq!(
-            eye_of(&panes(&[], (None, 1.7), false, MISSION_TAB)),
+            eye_of(&panes(&[], (None, 1.7), false)),
             None,
             "no map: the viewer frames what it has"
         );
         assert_eq!(
-            eye_of(&panes(
-                &[],
-                (Some([0.0, 0.0, 4.0, 3.0]), 1.7),
-                false,
-                MISSION_TAB
-            )),
+            eye_of(&panes(&[], (Some([0.0, 0.0, 4.0, 3.0]), 1.7), false)),
             Some(false)
         );
         assert_eq!(
-            eye_of(&panes(&[], (None, 1.7), true, MISSION_TAB)),
+            eye_of(&panes(&[], (None, 1.7), true)),
             Some(true),
             "following needs no map"
         );
     }
 
     #[test]
-    fn every_camera_gets_a_pane_and_the_strip_opens_on_the_mission() {
+    fn every_camera_gets_a_pane_under_the_world_and_on_the_wall() {
         let cameras = [
             ("chest".to_owned(), "/camera".to_owned()),
             ("head".to_owned(), "/cameras/head".to_owned()),
         ];
-        let Pane::Split { panes, .. } = panes(&cameras, (None, 1.7), false, MISSION_TAB) else {
+        let names = |pane: &Pane| -> Vec<String> {
+            let Pane::Split { panes, .. } = pane else {
+                panic!("the cameras are side by side");
+            };
+            let named = panes.iter().map(|p| match p {
+                Pane::View { name, .. } => name.clone(),
+                Pane::Split { .. } => String::new(),
+            });
+            named.collect()
+        };
+        let Pane::Split { panes, .. } = panes(&cameras, (None, 1.7), false) else {
             panic!("the root is a split");
         };
-        let Pane::Split { panes: row, .. } = &panes[1] else {
-            panic!("the cameras are side by side");
-        };
-        let names: Vec<&str> = row
-            .iter()
-            .map(|p| match p {
-                Pane::View { name, .. } => name.as_str(),
-                Pane::Split { .. } => "",
-            })
-            .collect();
-        assert_eq!(names, ["Chest", "Head", "Last look"]);
-        let Pane::Split {
-            panes: tabs,
-            active,
-            ..
-        } = &panes[2]
-        else {
-            panic!("the strip is tabs");
-        };
-        assert_eq!(*active, Some(MISSION_TAB));
-        let tab_name = |i: usize| match &tabs[i] {
-            Pane::View { name, .. } => name.clone(),
-            Pane::Split { .. } => String::new(),
-        };
-        assert_eq!(tab_name(MISSION_TAB), "Mission");
-        assert_eq!(tab_name(AGENT_TAB), "Agent");
-        assert_eq!(tab_name(PLOTS_TAB), "Plots");
-        let Pane::Split { panes, .. } = super::panes(&cameras, (None, 1.7), false, PLOTS_TAB)
-        else {
-            panic!("the root is a split");
-        };
-        let Pane::Split { active, .. } = &panes[2] else {
-            panic!("the strip is tabs");
-        };
-        assert_eq!(*active, Some(PLOTS_TAB), "a plot asked for is on show");
+        assert_eq!(names(&panes[1]), ["Chest", "Head", "Last look"]);
+        assert_eq!(names(&wall(&cameras)), ["Chest", "Head", "Last look"]);
     }
 }

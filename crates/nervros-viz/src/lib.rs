@@ -4,13 +4,13 @@
 //! robot at fixed rates and logs only what changed, which bounds what the viewer stores and keeps
 //! it idle while the robot is.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nervros_core::profile::Profile;
+use nervros_core::profile::{LayerConfig, Profile};
 use nervros_core::session::Event;
 use nervros_core::zones::Zones;
-use nervros_ros::RobotPort;
+use nervros_ros::{RobotPort, lock};
 use rerun::external::re_log_channel::{self, LogReceiver, LogSource};
 use rerun::sink::CallbackSink;
 use rerun::{AsComponents, RecordingStream, RecordingStreamBuilder};
@@ -27,8 +27,10 @@ mod models;
 mod objects;
 mod plan;
 mod rooms;
+pub mod signals;
 mod spawner;
 mod tasks;
+pub mod topics;
 mod zones;
 
 pub use focus::Focus;
@@ -36,12 +38,15 @@ pub use layers::Layers;
 
 use agent::agent;
 use blueprint::Layout;
+use signals::Signals;
 use spawner::Spawner;
 use tasks::pose;
+use topics::Topics;
 
-const POSE_PERIOD: Duration = Duration::from_millis(100);
+const POSE_PERIOD: Duration = Duration::from_millis(50);
 const SCAN_PERIOD: Duration = Duration::from_millis(200);
-const CAMERA_PERIOD: Duration = Duration::from_millis(500);
+/// Ten pictures a second: what a walking robot's camera shows is a second old at two.
+const CAMERA_PERIOD: Duration = Duration::from_millis(100);
 const OBJECTS_PERIOD: Duration = Duration::from_secs(1);
 const SLOW_PERIOD: Duration = Duration::from_secs(5);
 const TOPIC_WAIT: Duration = Duration::from_secs(1);
@@ -113,12 +118,47 @@ pub fn in_process() -> rerun::RecordingStreamResult<(RecordingStream, LogReceive
 pub struct Bridge {
     /// Every layer the viewer draws, which the operator can hide.
     pub layers: Arc<Layers>,
+    /// The numbers the window plots.
+    pub signals: Arc<Signals>,
+    /// The robot's topics, while the window lists them.
+    pub topics: Arc<Topics>,
     layout: Arc<Layout>,
     rec: RecordingStream,
-    _tasks: JoinSet<()>,
+    map: String,
+    /// Its tasks, and what starts another for a topic to draw.
+    spawner: Mutex<Spawner>,
+}
+
+/// Whether the viewer has a drawing for a message type, such as `nav_msgs/msg/Path`.
+#[must_use]
+pub fn can_draw(msg_type: &str) -> bool {
+    nervros_core::profile::LAYER_TYPES.contains(&msg_type)
 }
 
 impl Bridge {
+    /// Draws a topic as a layer of its own, or shows or hides the layer that draws it already.
+    /// False for a type without a drawing.
+    pub fn draw(&self, topic: &str, msg_type: &str) -> bool {
+        if self.layers.turn_topic(topic) {
+            return true;
+        }
+        if !can_draw(msg_type) {
+            return false;
+        }
+        let config = LayerConfig {
+            name: topic.trim_start_matches('/').to_owned(),
+            topic: topic.to_owned(),
+            msg_type: msg_type.to_owned(),
+            namespaces: Vec::new(),
+            hidden: false,
+            color: None,
+            group: Some("Your topics".to_owned()),
+            style: topic.contains("costmap").then(|| "costmap".to_owned()),
+        };
+        lock(&self.spawner).topic_layer(&config, &self.map);
+        true
+    }
+
     /// Puts the viewer's panes back as NervROS lays them out, the 3D view on the latest map.
     pub fn reset_layout(&self) {
         self.layout.send();
@@ -134,6 +174,17 @@ impl Bridge {
     /// layout is sent anew, so its panes are put back too.
     pub fn follow(&self, on: bool) {
         self.layout.follow(on);
+    }
+
+    /// Shows every camera large in place of the world, or the world again.
+    pub fn wall(&self, on: bool) {
+        self.layout.wall(on);
+    }
+
+    /// Whether the cameras fill the views.
+    #[must_use]
+    pub fn walled(&self) -> bool {
+        self.layout.walled()
     }
 
     /// Whether the 3D view keeps to the robot.
@@ -164,26 +215,34 @@ impl Bridge {
 }
 
 /// Starts the bridge: robot pose, cameras, map, rooms and objects from ROS, the profile's layers,
-/// the keep-out zones and the agent's events.
+/// the keep-out zones and the agent's events. `changed` is called when the topics listed change.
 pub fn spawn(
     rec: &RecordingStream,
     robot: &Arc<dyn RobotPort>,
     profile: &Profile,
     zones: &Arc<Zones>,
     events: broadcast::Receiver<Event>,
+    changed: impl Fn() + Send + 'static,
 ) -> Bridge {
+    let (signals, topics) = (Arc::<Signals>::default(), Arc::<Topics>::default());
     put_static(rec, "world", &rerun::ViewCoordinates::RIGHT_HAND_Z_UP());
     let mut bridge = Spawner {
         rec: rec.clone(),
         robot: Arc::clone(robot),
         layers: Arc::default(),
+        signals: Arc::clone(&signals),
+        drawn: std::collections::BTreeSet::new(),
         tasks: JoinSet::new(),
     };
+    let listed = Arc::clone(&topics);
+    bridge
+        .tasks
+        .spawn(topics::follow(Arc::clone(robot), listed, changed));
     bridge.tasks.spawn(pose(
         rec.clone(),
         Arc::clone(robot),
-        profile.ros.map_frame.clone(),
-        profile.ros.base_frame.clone(),
+        (profile.ros.map_frame.clone(), profile.ros.base_frame.clone()),
+        Arc::clone(&signals),
     ));
     bridge.robot_model(profile);
     let layout = Arc::new(Layout::new(rec.clone(), bridge.cameras(profile)));
@@ -195,14 +254,17 @@ pub fn spawn(
     bridge.tasks.spawn(agent(
         rec.clone(),
         (Arc::clone(robot), profile.ros.map_frame.clone()),
-        Arc::clone(&layout),
+        Arc::clone(&signals),
         events,
     ));
     Bridge {
-        layers: bridge.layers,
+        layers: Arc::clone(&bridge.layers),
+        signals,
+        topics,
         layout,
         rec: rec.clone(),
-        _tasks: bridge.tasks,
+        map: profile.ros.map_frame.clone(),
+        spawner: Mutex::new(bridge),
     }
 }
 

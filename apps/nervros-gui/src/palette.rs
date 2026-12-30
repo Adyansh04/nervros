@@ -245,10 +245,7 @@ mod tests {
         let all = entries();
         let mut palette = rerun::external::re_ui::CommandPalette::default();
         palette.toggle();
-        let mut harness = egui_kittest::Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(720.0, 420.0))
-            .build_ui(move |ui| {
+        let mut harness = crate::testkit::harness(egui::vec2(720.0, 420.0), move |ui| {
                 let available = |cmd: &Cmd| !matches!(cmd, Cmd::Live | Cmd::EditWorld);
                 let mut provider = Provider {
                     entries: &all,
@@ -256,7 +253,6 @@ mod tests {
                 };
                 let _ = palette.show(ui.ctx(), &mut provider);
             });
-        crate::testkit::style_for_tests(&harness.ctx);
         harness.run_steps(2);
         crate::testkit::compare(
             &mut harness,

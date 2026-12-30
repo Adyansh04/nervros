@@ -15,6 +15,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::layers::Markers;
 use crate::objects::object_colour;
+use crate::signals::{Group, Signals};
 use crate::spawner::{Layer, to_map};
 use crate::{
     CAMERA_PERIOD, CAMERA_QUALITY, FOLLOW_PATH, LOST_MARK, MODEL_PATH, POSE_PERIOD, ROBOT_FRAME,
@@ -209,8 +210,8 @@ fn apart(a: &Transform, b: &Transform, metres: f64, radians: f64) -> bool {
 pub(super) async fn pose(
     rec: RecordingStream,
     robot: Arc<dyn RobotPort>,
-    map: String,
-    base: String,
+    (map, base): (String, String),
+    signals: Arc<Signals>,
 ) {
     // A ring on the floor and an arrow the way it faces, in one bright colour: in a view framed
     // on the whole map the model alone is a few pixels tall.
@@ -229,8 +230,9 @@ pub(super) async fn pose(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last: Option<Transform> = None;
     let mut adrift = false;
+    let (mut pace, mut ticks) = (Pace::default(), 0u32);
     loop {
-        tick.tick().await;
+        let now = tick.tick().await;
         // The port refuses a chain with a link gone stale: the robot drawn is where it was, so
         // its mark goes grey until it is placed again.
         let Ok(t) = robot.transform(&map, &base) else {
@@ -243,6 +245,15 @@ pub(super) async fn pose(
         if adrift {
             adrift = false;
             mark(&rec, ROBOT_MARK);
+        }
+        // Each other tick is enough for a plot, and evens out how poses come.
+        ticks = ticks.wrapping_add(1);
+        let (x, y, yaw) = t.planar();
+        if ticks.is_multiple_of(2)
+            && let Some((speed, turn)) = pace.take(now, [x, y, yaw])
+        {
+            signals.push(Group::Robot, "Speed", "m/s", speed);
+            signals.push(Group::Robot, "Turning", "°/s", turn);
         }
         if last.as_ref().is_some_and(|l| !moved(l, &t)) {
             continue;
@@ -741,18 +752,17 @@ pub(super) async fn markers(
     }
 }
 
-/// Draws one number from a topic's messages over `for_s` seconds; `source` is the topic, its
-/// type and the field.
+/// Keeps one number from a topic's messages for the plots, over `for_s` seconds; `source` is the
+/// topic, its type and the field.
 pub(super) fn plot(
-    rec: &RecordingStream,
+    signals: &Arc<Signals>,
     robot: &Arc<dyn RobotPort>,
     name: &str,
     (topic, ty, field): (&str, &str, &str),
     for_s: u64,
 ) -> impl Future<Output = ()> + Send + 'static {
-    let path = format!("plots/{}", layers::slug(name));
-    put_static(rec, &path, &rerun::SeriesLines::new().with_names([name]));
-    let (rec, robot) = (rec.clone(), Arc::clone(robot));
+    signals.forget(Group::Asked, name);
+    let (signals, robot, name) = (Arc::clone(signals), Arc::clone(robot), name.to_owned());
     let (topic, ty, field) = (topic.to_owned(), ty.to_owned(), field.to_owned());
     let until = tokio::time::Instant::now() + Duration::from_secs(for_s);
     async move {
@@ -764,15 +774,81 @@ pub(super) fn plot(
             let Ok(msg) = robot.latest_shared(&topic, &ty, TOPIC_WAIT).await else {
                 continue;
             };
-            // The newest message stays until the next arrives: draw each once.
+            // The newest message stays until the next arrives: keep each once.
             if !last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &msg)) {
                 let value = nervros_core::watch::field(&msg, &field).and_then(Value::as_f64);
                 if let Some(v) = value {
-                    put(&rec, &path, &rerun::Scalars::single(v));
+                    signals.push(Group::Asked, &name, "", v);
                 }
                 last = Some(msg);
             }
         }
+    }
+}
+
+/// How often a camera sends, counted each second, for the plots.
+pub(super) async fn camera_rate(
+    robot: Arc<dyn RobotPort>,
+    (name, topic): (String, String),
+    signals: Arc<Signals>,
+) {
+    let label = format!("{name} camera");
+    let mut second = interval(Duration::from_secs(1));
+    second.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut frames = None;
+    let mut count = 0u32;
+    loop {
+        if frames.is_none() {
+            frames = robot.frames(&topic).ok();
+        }
+        tokio::select! {
+            _ = second.tick() => {
+                signals.push(Group::Robot, &label, "Hz", f64::from(std::mem::take(&mut count)));
+            }
+            came = async {
+                match frames.as_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if came {
+                    count += 1;
+                } else {
+                    // The port dropped it: subscribed again after the next second.
+                    frames = None;
+                    second.tick().await;
+                }
+            }
+        }
+    }
+}
+
+/// How fast the base moves and turns, from one pose to the next, smoothed over a few.
+#[derive(Debug, Default)]
+struct Pace {
+    last: Option<(tokio::time::Instant, [f64; 3])>,
+    speed: f64,
+    turn: f64,
+}
+
+impl Pace {
+    /// How much of a new reading counts.
+    const NEW: f64 = 0.35;
+
+    /// Takes the pose `[x, y, yaw]` now; metres and degrees a second.
+    fn take(&mut self, now: tokio::time::Instant, at: [f64; 3]) -> Option<(f64, f64)> {
+        let (before, was) = self.last.replace((now, at))?;
+        let dt = now.duration_since(before).as_secs_f64();
+        if dt <= 0.0 {
+            return None;
+        }
+        let speed = (at[0] - was[0]).hypot(at[1] - was[1]) / dt;
+        let around = std::f64::consts::TAU;
+        let turned = (at[2] - was[2] + std::f64::consts::PI).rem_euclid(around);
+        let turn = (turned - std::f64::consts::PI).to_degrees() / dt;
+        self.speed += Self::NEW * (speed - self.speed);
+        self.turn += Self::NEW * (turn - self.turn);
+        Some((self.speed, self.turn))
     }
 }
 

@@ -4,12 +4,12 @@
 use nervros_core::memory::worth::{Kind, Trials};
 use nervros_core::mission::catalog::Catalog;
 use nervros_core::session::Command;
-use rerun::external::egui::{self, RichText};
-use rerun::external::re_ui::ReButton;
+use rerun::external::egui;
 use serde_json::json;
 
 use crate::chat::Action;
-use crate::theme;
+use crate::kit::{self, Group, Tile, Tone};
+use crate::{icons, worth};
 
 /// The taught skills, when the robot's executor takes taught skills, with what `trials` showed of
 /// them.
@@ -17,58 +17,61 @@ pub fn show(ui: &mut egui::Ui, catalog: &Catalog, trials: &Trials, actions: &mut
     if catalog.learnable.is_none() {
         return;
     }
-    ui.add_space(16.0);
-    theme::section(ui, "Taught skills");
     let taught: Vec<_> = catalog
         .skills
         .iter()
         .filter(|s| !s.learned.is_empty())
         .collect();
-    if taught.is_empty() {
-        ui.label(
-            RichText::new(
-                "None yet: ask for something no skill does, such as \"point at the red mug\", \
-                 and the agent can teach the robot a skill for it.",
-            )
-            .small()
-            .color(theme::DIM),
-        );
-        return;
-    }
-    for skill in taught {
-        // A draft may have been tried and failed: it is kept only once a mission with it works.
-        let state = if skill.learned == "draft" {
-            "not kept yet"
-        } else {
-            "kept"
-        };
-        theme::row(
-            ui,
-            |ui| {
-                if ui
-                    .add(ReButton::new("Forget").small().secondary())
-                    .on_hover_text("You approve it before the robot forgets the skill")
-                    .clicked()
-                {
-                    actions.push(Action::Send(Command::Run {
-                        tool: "teach_skill".to_owned(),
-                        args: json!({"action": "forget", "name": skill.name}),
-                    }));
-                }
-            },
-            |ui| {
-                ui.label(RichText::new(&skill.name).strong());
-                let why = if skill.taught_for.is_empty() {
-                    state.to_owned()
-                } else {
-                    format!("{state} · taught for \"{}\"", skill.taught_for)
+    let group = Group::new(&icons::TAUGHT, Tone::Good, "Taught skills").count(taught.len());
+    group.show(ui, |ui| {
+        if taught.is_empty() {
+            kit::empty(
+                ui,
+                "None yet: ask for something no skill does, such as \"point at the red mug\", and \
+                 the agent can teach the robot a skill for it.",
+            );
+            return;
+        }
+        let tiles: Vec<Tile<'_>> = taught
+            .iter()
+            .map(|skill| {
+                // A draft may have been tried and failed: it is kept only once a mission with it
+                // works.
+                let draft = skill.learned == "draft";
+                let tried = worth::of(trials, Kind::Skill, &skill.name, skill.taught_s);
+                let (tone, word) = match &tried {
+                    Some(w) => (w.tone, w.word),
+                    None if draft => (Tone::Plain, "not kept yet"),
+                    None => (Tone::Good, "kept"),
                 };
-                ui.label(RichText::new(why).small().color(theme::DIM))
-                    .on_hover_text(&skill.description);
-            },
-        );
-        crate::worth::line(ui, trials, Kind::Skill, &skill.name, skill.taught_s);
-    }
+                let mut facts = vec![("Does", skill.description.clone())];
+                if !skill.taught_for.is_empty() {
+                    facts.push(("Taught for", format!("\"{}\"", skill.taught_for)));
+                }
+                if let Some(w) = tried {
+                    facts.push(("Tried", w.said));
+                }
+                Tile {
+                    name: &skill.name,
+                    colour: Some(tone.colour()),
+                    kind: word,
+                    about: skill.taught_for.clone(),
+                    facts,
+                    actions: vec![(
+                        "Forget",
+                        "You approve it before the robot forgets the skill",
+                    )],
+                    ..Tile::default()
+                }
+            })
+            .collect();
+        if let Some((n, _)) = kit::tiles(ui, "taught", &tiles) {
+            actions.push(Action::Send(Command::Run {
+                tool: "teach_skill".to_owned(),
+                args: json!({"action": "forget", "name": taught[n].name}),
+            }));
+        }
+    });
 }
 
 #[cfg(test)]
@@ -77,6 +80,7 @@ mod tests {
     use nervros_core::memory::worth::{Gain, Side, Worth};
 
     use super::*;
+    use crate::theme;
 
     #[test]
     fn snapshot_taught() {
@@ -112,16 +116,12 @@ mod tests {
             };
             trials.keep(&worth).unwrap();
         }
-        let mut harness = egui_kittest::Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(380.0, 300.0))
-            .build_ui(move |ui| {
+        let mut harness = crate::testkit::harness(egui::vec2(380.0, 300.0), move |ui| {
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(theme::pan())
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| show(ui, &catalog, &trials, &mut Vec::new()));
             });
-        crate::testkit::style_for_tests(&harness.ctx);
         harness.run_steps(2);
         harness.fit_contents();
         crate::testkit::compare(

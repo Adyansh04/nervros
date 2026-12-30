@@ -7640,6 +7640,7 @@ dependencies = [
  "clap",
  "egui_kittest",
  "image",
+ "jiff",
  "mimalloc",
  "nervros-core",
  "nervros-ros",

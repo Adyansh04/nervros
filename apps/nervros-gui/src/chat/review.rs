@@ -1,4 +1,4 @@
-//! Review cards: one object's review as it runs, a row per model call (the crops it sent and
+//! Reviews: one object's review as it runs, a row per model call (the crops it sent and
 //! what the model saw), then the verdict and why, with a button to the object's page.
 
 use std::cell::RefCell;
@@ -7,12 +7,11 @@ use std::path::PathBuf;
 
 use nervros_core::review::rules::{ImageSet, Outcome, Pass};
 use nervros_core::review::store::{ReviewEvent, StepImage, StepState};
-use rerun::external::egui;
-use rerun::external::egui::{CornerRadius, RichText};
-use rerun::external::re_ui::ReButton;
+use rerun::external::egui::{self, CornerRadius, RichText};
 
 use super::Action;
-use crate::theme;
+use crate::kit::{self, Boxed, Head, Lead, Row, Tone};
+use crate::{icons, theme};
 
 /// Calls shown open with their crops and lines; older ones keep one line each.
 const OPEN: usize = 3;
@@ -138,64 +137,47 @@ fn calls_text(n: usize) -> String {
     }
 }
 
-/// The card.
+/// The box: how the review stands, its calls, and why it came out as it did.
 pub(super) fn review_card(ui: &mut egui::Ui, card: &ReviewCard, actions: &mut Vec<Action>) {
     let verdict = card.outcome.as_ref().map(|o| o.final_verdict);
-    let strip = verdict.map_or(theme::INFO, crate::review::colour);
-    theme::status_card(ui, strip, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Review").strong().size(14.0));
-            ui.label(RichText::new(&card.object).size(14.0));
-            match (verdict, card.outcome.as_ref()) {
-                (Some(v), Some(o)) => {
-                    crate::review::verdict_chip(ui, v, o.decided_by.as_deref());
+    let tone = verdict.map_or(Tone::Info, crate::review::tone);
+    let title = format!("Review of {}", card.object);
+    let about = match card.finished {
+        Some((calls, usd, seconds)) => {
+            format!("{}, ${usd:.3}, {seconds:.0} s", calls_text(calls))
+        }
+        None => format!("{} so far", calls_text(card.steps.len())),
+    };
+    let decided = card.outcome.as_ref().and_then(|o| o.decided_by.clone());
+    let word = verdict.map_or_else(|| "at work".to_owned(), |v| crate::review::word(v).to_owned());
+    Boxed::new(("review", &card.object, &card.folder), tone, &icons::REVIEW, &title)
+        .head(|h| {
+            h.about(about)
+                .right(decided.map_or_else(String::new, |by| format!("by {by}")))
+                .chip(word, tone)
+        })
+        .show(ui, |b| {
+            b.body(|ui| {
+                let open_from = card.steps.len().saturating_sub(OPEN);
+                for (k, step) in card.steps.iter().enumerate() {
+                    step_row(ui, card, step, k >= open_from && !card.done());
                 }
-                _ => {
-                    ui.add(egui::Spinner::new().size(12.0));
+                if let Some(o) = &card.outcome {
+                    reasons(ui, o);
                 }
+            });
+            if card.outcome.is_some() {
+                b.foot(|ui| {
+                    if ui.add(kit::quiet("Open its page")).clicked() {
+                        let run = card.folder.parent().and_then(std::path::Path::parent);
+                        actions.push(Action::OpenReview(
+                            run.map(PathBuf::from).unwrap_or_default(),
+                            card.object.clone(),
+                        ));
+                    }
+                });
             }
         });
-        let facts = match card.finished {
-            Some((calls, usd, seconds)) => {
-                format!("{} · ${usd:.3} · {seconds:.0} s", calls_text(calls))
-            }
-            None => format!("{} so far", calls_text(card.steps.len())),
-        };
-        ui.label(RichText::new(facts).size(12.0).color(theme::FAINT));
-        ui.add_space(4.0);
-        let open_from = card.steps.len().saturating_sub(OPEN);
-        for (k, step) in card.steps.iter().enumerate() {
-            step_row(ui, card, step, k >= open_from && !card.done());
-        }
-        if let Some(o) = &card.outcome {
-            ui.add_space(6.0);
-            let lines: Vec<&str> = o
-                .reasons
-                .iter()
-                .map(String::as_str)
-                .chain(o.unmet.iter().map(|u| u.sentence.as_str()))
-                .collect();
-            for line in lines.iter().take(REASONS) {
-                ui.add(egui::Label::new(RichText::new(*line).size(13.0)).wrap());
-            }
-            if lines.len() > REASONS {
-                ui.label(
-                    RichText::new(format!("and {} more", lines.len() - REASONS))
-                        .size(12.5)
-                        .color(theme::DIM),
-                );
-            }
-            ui.add_space(4.0);
-            if ui.add(ReButton::new("Open").small()).clicked() {
-                let run = card.folder.parent().and_then(std::path::Path::parent);
-                actions.push(Action::OpenReview(
-                    run.map(PathBuf::from).unwrap_or_default(),
-                    card.object.clone(),
-                ));
-            }
-        }
-    });
     if !card.done() {
         // Only while it runs, so an idle window does not redraw.
         ui.ctx()
@@ -203,56 +185,75 @@ pub(super) fn review_card(ui: &mut egui::Ui, card: &ReviewCard, actions: &mut Ve
     }
 }
 
-/// One call: a dot for how it stands, what it was and the model; open, its crops and lines.
+/// Why it came out as it did, the first few reasons.
+fn reasons(ui: &mut egui::Ui, o: &Outcome) {
+    let lines: Vec<&str> = o
+        .reasons
+        .iter()
+        .map(String::as_str)
+        .chain(o.unmet.iter().map(|u| u.sentence.as_str()))
+        .collect();
+    if lines.is_empty() {
+        return;
+    }
+    kit::well(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for line in lines.iter().take(REASONS) {
+            ui.add(egui::Label::new(RichText::new(*line).size(13.0)).wrap());
+        }
+        if lines.len() > REASONS {
+            let more = format!("and {} more", lines.len() - REASONS);
+            ui.label(RichText::new(more).size(12.5).color(theme::dim()));
+        }
+    });
+}
+
+/// One call: how it stands, what it was and the model; open, its crops and lines.
 fn step_row(ui: &mut egui::Ui, card: &ReviewCard, step: &Step, open: bool) {
-    let colour = match step.state {
-        StepState::Running => theme::INFO,
-        StepState::Done => theme::SUCCESS,
-        StepState::Failed => theme::ERROR,
+    let tone = match step.state {
+        StepState::Running => Tone::Info,
+        StepState::Done => Tone::Good,
+        StepState::Failed => Tone::Bad,
+    };
+    let lead = if step.state == StepState::Running {
+        Lead::Busy
+    } else {
+        Lead::Swatch(tone.colour())
     };
     let model = match &step.event {
         ReviewEvent::Step { model, .. } => model.clone().unwrap_or_default(),
         _ => String::new(),
     };
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
-        ui.painter().circle_filled(rect.center(), 3.5, colour);
-        ui.label(RichText::new(step_words(&step.event)).size(13.0));
-        if !model.is_empty() {
-            ui.label(RichText::new(model).size(11.5).color(theme::FAINT));
-        }
-    });
-    if !open {
-        return;
-    }
-    ui.horizontal_wrapped(|ui| {
-        for image in &step.images {
-            let mut thumbs = card.thumbs.borrow_mut();
-            let texture = thumbs
-                .entry(image.file.clone())
-                .or_insert_with(|| {
-                    crate::review::thumbnail(ui.ctx(), &card.folder.join(&image.file), 200)
-                })
-                .clone();
-            if let Some(texture) = texture {
-                ui.add(
-                    egui::Image::new(&texture)
-                        .max_height(72.0)
-                        .corner_radius(CornerRadius::same(4)),
-                )
-                .on_hover_text(&image.label);
+    let title = step_words(&step.event);
+    let head = Head::new(lead, &title).size(13.0).one_row().right(model);
+    let id = ("review step", &card.object, step.n, open);
+    kit::fold(ui, id, head, Row::Own(None), open, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for image in &step.images {
+                let mut thumbs = card.thumbs.borrow_mut();
+                let texture = thumbs
+                    .entry(image.file.clone())
+                    .or_insert_with(|| {
+                        crate::review::thumbnail(ui.ctx(), &card.folder.join(&image.file), 200)
+                    })
+                    .clone();
+                if let Some(texture) = texture {
+                    ui.add(
+                        egui::Image::new(&texture)
+                            .max_height(72.0)
+                            .corner_radius(CornerRadius::same(5)),
+                    )
+                    .on_hover_text(&image.label);
+                }
             }
+        });
+        let ink = if step.state == StepState::Failed {
+            theme::bad()
+        } else {
+            theme::dim()
+        };
+        for line in &step.lines {
+            ui.add(egui::Label::new(RichText::new(line).size(12.5).color(ink)).wrap());
         }
     });
-    if step.state == StepState::Running {
-        ui.label(RichText::new("thinking…").size(12.5).color(theme::DIM));
-    }
-    for line in &step.lines {
-        let ink = if step.state == StepState::Failed {
-            theme::ERROR
-        } else {
-            theme::DIM
-        };
-        ui.add(egui::Label::new(RichText::new(line).size(12.5).color(ink)).wrap());
-    }
 }

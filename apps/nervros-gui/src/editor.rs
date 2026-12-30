@@ -521,17 +521,13 @@ mod tests {
         let mut editor = WorldEditor::new(client, robot, runtime.handle().clone());
         editor.show_world(&fixture(), plan());
         editor.select(Picked::Object(2));
-        let mut harness = egui_kittest::Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(1100.0, 560.0))
-            .build_ui(move |ui| {
+        let mut harness = crate::testkit::harness(egui::vec2(1100.0, 560.0), move |ui| {
                 egui::Panel::right("editor_panel")
                     .exact_size(340.0)
-                    .frame(egui::Frame::new().fill(crate::theme::BG).inner_margin(12))
+                    .frame(egui::Frame::new().fill(crate::theme::pan()).inner_margin(12))
                     .show(ui, |ui| editor.panel(ui));
                 egui::CentralPanel::no_frame().show(ui, |ui| editor.canvas(ui));
             });
-        crate::testkit::style_for_tests(&harness.ctx);
         harness.run_steps(4);
         crate::testkit::compare(
             &mut harness,

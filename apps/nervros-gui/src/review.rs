@@ -22,11 +22,10 @@ use nervros_core::review::{ReviewConfig, ReviewFiles};
 use nervros_ros::RobotPort;
 use rerun::external::egui;
 use rerun::external::egui::{Color32, CornerRadius, RichText, Stroke};
-use rerun::external::re_ui::ReButton;
 use serde_json::Value;
 
 use crate::chat::Action;
-use crate::theme;
+use crate::{kit, theme};
 
 /// How often the open run's files are read again, so a review run elsewhere shows up.
 const REREAD: Duration = Duration::from_secs(2);
@@ -86,9 +85,18 @@ pub(crate) fn pin_number(path: &str) -> Option<usize> {
 /// A verdict's colour.
 pub(crate) fn colour(v: Verdict) -> Color32 {
     match v {
-        Verdict::Pass => theme::SUCCESS,
-        Verdict::Fail => theme::ERROR,
-        Verdict::NeedsReview => theme::WARN,
+        Verdict::Pass => theme::good(),
+        Verdict::Fail => theme::bad(),
+        Verdict::NeedsReview => theme::warn(),
+    }
+}
+
+/// A verdict's tone.
+pub(crate) fn tone(v: Verdict) -> crate::kit::Tone {
+    match v {
+        Verdict::Pass => crate::kit::Tone::Good,
+        Verdict::Fail => crate::kit::Tone::Bad,
+        Verdict::NeedsReview => crate::kit::Tone::Warn,
     }
 }
 
@@ -103,7 +111,7 @@ pub(crate) fn word(v: Verdict) -> &'static str {
 
 /// A word in a rounded chip: filled, or outlined (a verdict an operator gave).
 pub(crate) fn chip(ui: &mut egui::Ui, text: &str, colour: Color32, filled: bool) -> egui::Response {
-    let ink = if filled { theme::BG } else { colour };
+    let ink = if filled { theme::pan() } else { colour };
     let galley =
         ui.painter()
             .layout_no_wrap(text.to_owned(), egui::FontId::proportional(11.5), ink);
@@ -135,11 +143,11 @@ pub(crate) fn verdict_chip(ui: &mut egui::Ui, v: Verdict, by: Option<&str>) -> e
 
 fn state_chip(ui: &mut egui::Ui, state: State) -> egui::Response {
     let (text, colour) = match state {
-        State::Ok => ("OK", theme::SUCCESS),
-        State::Defect => ("DEFECT", theme::ERROR),
-        State::Uncertain => ("UNCERTAIN", theme::WARN),
-        State::NotApplicable => ("NOT APPLICABLE", theme::FAINT),
-        State::NotInspected => ("NOT INSPECTED", theme::FAINT),
+        State::Ok => ("OK", theme::good()),
+        State::Defect => ("DEFECT", theme::bad()),
+        State::Uncertain => ("UNCERTAIN", theme::warn()),
+        State::NotApplicable => ("NOT APPLICABLE", theme::faint()),
+        State::NotInspected => ("NOT INSPECTED", theme::faint()),
     };
     chip(
         ui,
@@ -571,7 +579,7 @@ impl ReviewView {
         self.refresh(false);
         let noun = self.config.noun.clone();
         if let Some(e) = &self.error {
-            ui.label(RichText::new(e).color(theme::ERROR));
+            ui.label(RichText::new(e).color(theme::bad()));
             return;
         }
         let Some(run) = &self.run else {
@@ -579,7 +587,7 @@ impl ReviewView {
                 RichText::new(format!(
                     "No {noun}s reviewed yet. Ask the robot to inspect one, or open a recorded run."
                 ))
-                .color(theme::DIM),
+                .color(theme::dim()),
             );
             return;
         };
@@ -608,7 +616,7 @@ impl ReviewView {
         ui.add_space(8.0);
         self.progress(ui);
         ui.add_space(10.0);
-        if ui.add(ReButton::new("Open the site report")).clicked() {
+        if ui.add(kit::quiet("Open the site report")).clicked() {
             self.report = true;
         }
         ui.add_space(8.0);
@@ -628,7 +636,7 @@ impl ReviewView {
             .filter(|id| !reviewed.contains_key(id.as_str()))
             .collect();
         for o in &self.site.objects {
-            let response = theme::card()
+            let response = theme::plain_card()
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -637,7 +645,7 @@ impl ReviewView {
                     });
                     if let Some(why) = o.reasons.first().or_else(|| o.unmet.first()) {
                         ui.add(
-                            egui::Label::new(RichText::new(why).size(12.5).color(theme::DIM))
+                            egui::Label::new(RichText::new(why).size(12.5).color(theme::dim()))
                                 .truncate(),
                         );
                     }
@@ -680,7 +688,7 @@ impl ReviewView {
             theme::row(
                 ui,
                 |ui| {
-                    if ui.add(ReButton::new("Answer").small()).clicked() {
+                    if ui.add(kit::quiet("Answer")).clicked() {
                         open = Some(o.object.clone());
                     }
                 },
@@ -690,7 +698,7 @@ impl ReviewView {
                         egui::Label::new(
                             RichText::new(o.unmet.first().map_or("", String::as_str))
                                 .size(12.5)
-                                .color(theme::DIM),
+                                .color(theme::dim()),
                         )
                         .truncate(),
                     );
@@ -721,7 +729,7 @@ impl ReviewView {
         ui.horizontal(|ui| {
             for (label, lang) in [("Export, Deutsch", Lang::De), ("Export, English", Lang::En)] {
                 if ui
-                    .add_enabled(!busy, ReButton::new(label).small())
+                    .add_enabled(!busy, kit::quiet(label))
                     .clicked()
                 {
                     export = Some(lang);
@@ -733,10 +741,10 @@ impl ReviewView {
             ui.label(
                 RichText::new("Writing the protocol…")
                     .size(12.0)
-                    .color(theme::DIM),
+                    .color(theme::dim()),
             );
         } else if let Some(note) = &self.exported {
-            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme::DIM)).wrap());
+            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme::dim())).wrap());
         }
         if let Some(run) = &self.run {
             ui.horizontal(|ui| {
@@ -745,7 +753,7 @@ impl ReviewView {
                         .join("review")
                         .join(format!("protocol-{code}"))
                         .join(format!("protocol-{code}.pdf"));
-                    if pdf.exists() && ui.add(ReButton::new(label).small()).clicked() {
+                    if pdf.exists() && ui.add(kit::quiet(label)).clicked() {
                         open_with_viewer(&pdf);
                     }
                 }
@@ -795,7 +803,7 @@ impl ReviewView {
                     self.objects.len(),
                     self.site.objects.iter().filter(|o| !o.unreviewed).count(),
                 ))
-                .color(theme::DIM),
+                .color(theme::dim()),
             );
             for v in [Verdict::Fail, Verdict::NeedsReview, Verdict::Pass] {
                 chip(ui, &format!("{} {}", count(v), word(v)), colour(v), true);
@@ -807,7 +815,7 @@ impl ReviewView {
                 self.site.calls, self.site.usd
             ))
             .size(12.0)
-            .color(theme::FAINT),
+            .color(theme::faint()),
         );
     }
 
@@ -841,14 +849,14 @@ impl ReviewView {
         let form_files = self.files.as_ref().ok();
         let form_lang = &mut self.form_lang;
         egui::Frame::new()
-            .fill(theme::BG)
+            .fill(theme::pan())
             .inner_margin(egui::Margin::symmetric(24, 16))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.add(ReButton::new(back).small()).clicked() {
+                            if ui.add(kit::quiet(back)).clicked() {
                                 close = true;
                             }
                         });
@@ -941,7 +949,7 @@ impl ReviewView {
         });
         let item_name = |id: &str| id.replace('_', " ");
         egui::Frame::new()
-            .fill(theme::BG)
+            .fill(theme::pan())
             .inner_margin(egui::Margin::symmetric(24, 16))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
@@ -949,7 +957,7 @@ impl ReviewView {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if ui
-                                .add(ReButton::new("Back to the 3D view").small())
+                                .add(kit::quiet("Back to the 3D view"))
                                 .clicked()
                             {
                                 close = true;
@@ -991,7 +999,7 @@ impl ReviewView {
                         if cards.is_empty() {
                             ui.label(
                                 RichText::new(format!("No {noun} reviewed yet in this run."))
-                                    .color(theme::DIM),
+                                    .color(theme::dim()),
                             );
                         }
                     });
@@ -1055,11 +1063,11 @@ fn queue(
         return None;
     }
     let mut decide = None;
-    theme::status_card(ui, theme::WARN, |ui| {
+    theme::status_card(ui, theme::warn(), |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new("Needs your eyes").strong().size(15.0));
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Your name").color(theme::DIM));
+            ui.label(RichText::new("Your name").color(theme::dim()));
             ui.add(egui::TextEdit::singleline(operator).desired_width(160.0));
         });
         let named = !operator.trim().is_empty();
@@ -1068,11 +1076,11 @@ fn queue(
             let question = questions.get(&u.key).unwrap_or(&u.sentence);
             ui.add(egui::Label::new(RichText::new(question).size(14.0)).wrap());
             ui.add(
-                egui::Label::new(RichText::new(&u.sentence).size(12.0).color(theme::DIM)).wrap(),
+                egui::Label::new(RichText::new(&u.sentence).size(12.0).color(theme::dim())).wrap(),
             );
             ui.horizontal(|ui| {
                 for (label, kind) in [("OK", DecisionKind::Ok), ("Defect", DecisionKind::Defect)] {
-                    let button = ui.add_enabled(named, ReButton::new(label).small());
+                    let button = ui.add_enabled(named, kit::quiet(label));
                     if button.clicked() {
                         decide = Some(Decide {
                             key: u.key.clone(),
@@ -1084,7 +1092,7 @@ fn queue(
                     ui.label(
                         RichText::new("give your name first")
                             .size(12.0)
-                            .color(theme::FAINT),
+                            .color(theme::faint()),
                     );
                 }
             });
@@ -1097,9 +1105,9 @@ fn queue(
 fn not_reviewed(ui: &mut egui::Ui, noun: &str, run: &Path, page: &Page, actions: &mut Vec<Action>) {
     ui.label(
         RichText::new(page.not_reviewed.as_deref().unwrap_or("Not reviewed yet."))
-            .color(theme::DIM),
+            .color(theme::dim()),
     );
-    if ui.add(ReButton::new("Review now")).clicked() {
+    if ui.add(kit::quiet("Review now")).clicked() {
         actions.push(Action::Begin(review_request(
             noun,
             &page.object,
@@ -1120,14 +1128,14 @@ fn pending_row(
     theme::row(
         ui,
         |ui| {
-            if ui.add(ReButton::new("Review now").small()).clicked() {
+            if ui.add(kit::quiet("Review now")).clicked() {
                 let run = run.unwrap_or(Path::new(""));
                 actions.push(Action::Begin(review_request(noun, id, run, false)));
             }
         },
         |ui| {
             ui.label(RichText::new(id).strong());
-            ui.label(RichText::new("not reviewed yet").color(theme::FAINT));
+            ui.label(RichText::new("not reviewed yet").color(theme::faint()));
         },
     );
 }
@@ -1135,7 +1143,7 @@ fn pending_row(
 /// Why the last decision was not kept, above the object's card.
 fn decision_notice(ui: &mut egui::Ui, error: Option<&str>) {
     if let Some(e) = error {
-        ui.label(RichText::new(e).color(theme::ERROR));
+        ui.label(RichText::new(e).color(theme::bad()));
         ui.add_space(8.0);
     }
 }
@@ -1204,7 +1212,7 @@ fn report_card(
     thumbs: &mut Thumbs,
     item_name: &dyn Fn(&str) -> String,
 ) -> bool {
-    let response = theme::card()
+    let response = theme::plain_card()
         .show(ui, |ui| {
             ui.set_width(300.0);
             ui.set_min_height(330.0);
@@ -1236,27 +1244,27 @@ fn report_card(
                         ui.label(RichText::new(tag).strong());
                         if let Some(date) = &c.date {
                             let colour = match date.state {
-                                State::Ok => theme::SUCCESS,
-                                State::Defect => theme::ERROR,
-                                _ => theme::WARN,
+                                State::Ok => theme::good(),
+                                State::Defect => theme::bad(),
+                                _ => theme::warn(),
                             };
                             chip(ui, date.reason.trim_end_matches('.'), colour, false);
                         }
                     }
                     None => {
-                        chip(ui, "No label read", theme::FAINT, false);
+                        chip(ui, "No label read", theme::faint(), false);
                     }
                 });
                 if let Some(why) = c.site.reasons.first().or_else(|| c.site.unmet.first()) {
                     ui.add(
-                        egui::Label::new(RichText::new(why).size(12.5).color(theme::DIM))
+                        egui::Label::new(RichText::new(why).size(12.5).color(theme::dim()))
                             .truncate(),
                     );
                 }
                 if !c.site.defects.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         for d in &c.site.defects {
-                            chip(ui, &item_name(d), theme::ERROR, true);
+                            chip(ui, &item_name(d), theme::bad(), true);
                         }
                     });
                 }
@@ -1264,7 +1272,7 @@ fn report_card(
                     ui.label(
                         RichText::new(format!("Model: {model} ({source})"))
                             .size(12.0)
-                            .color(theme::FAINT),
+                            .color(theme::faint()),
                     );
                 }
                 if let Some(text) = c.texts.first() {
@@ -1273,7 +1281,7 @@ fn report_card(
                             RichText::new(format!("Read: \u{201c}{text}\u{201d}"))
                                 .size(12.0)
                                 .italics()
-                                .color(theme::FAINT),
+                                .color(theme::faint()),
                         )
                         .truncate(),
                     );
@@ -1306,7 +1314,7 @@ fn card(
         ui.vertical(|ui| {
             header(ui, noun, object, verdict);
             facts(ui, verdict, index);
-            if verdict.is_some() && ui.add(ReButton::new("Review again").small()).clicked() {
+            if verdict.is_some() && ui.add(kit::quiet("Review again")).clicked() {
                 actions.push(Action::Begin(review_request(noun, object, run, true)));
             }
         });
@@ -1403,12 +1411,12 @@ fn tag_name(kind: &str, id: i64) -> String {
 /// unknown or unread.
 fn facts(ui: &mut egui::Ui, verdict: Option<&VerdictFile>, index: Option<&ImageIndex>) {
     if index.is_some_and(|i| i.flags.iter().any(|f| f == "lying")) {
-        ui.label(RichText::new("Lying on the floor").color(theme::ERROR));
+        ui.label(RichText::new("Lying on the floor").color(theme::bad()));
     }
     ui.horizontal(|ui| {
         let code = index.and_then(ImageIndex::single_code);
         let Some(code) = code else {
-            chip(ui, "No label read", theme::WARN, false);
+            chip(ui, "No label read", theme::warn(), false);
             return;
         };
         ui.label(RichText::new(tag_name(&code.kind, code.id)).strong());
@@ -1416,9 +1424,9 @@ fn facts(ui: &mut egui::Ui, verdict: Option<&VerdictFile>, index: Option<&ImageI
             return;
         };
         let colour = match date.state {
-            State::Ok => theme::SUCCESS,
-            State::Defect => theme::ERROR,
-            _ => theme::WARN,
+            State::Ok => theme::good(),
+            State::Defect => theme::bad(),
+            _ => theme::warn(),
         };
         chip(ui, date.reason.trim_end_matches('.'), colour, false);
     });
@@ -1467,7 +1475,7 @@ fn header(ui: &mut egui::Ui, noun: &str, object: &str, verdict: Option<&VerdictF
             models.join(", ")
         ))
         .size(12.5)
-        .color(theme::FAINT),
+        .color(theme::faint()),
     );
 }
 
@@ -1487,10 +1495,10 @@ fn why_not(ui: &mut egui::Ui, v: &VerdictFile) {
         ui.label(RichText::new(title).strong().size(15.0));
         ui.add_space(4.0);
         for reason in &o.reasons {
-            bullet(ui, theme::ERROR, reason);
+            bullet(ui, theme::bad(), reason);
         }
         for u in &o.unmet {
-            bullet(ui, theme::WARN, &u.sentence);
+            bullet(ui, theme::warn(), &u.sentence);
         }
     });
 }
@@ -1537,11 +1545,11 @@ fn checklist(
                 ui.add(
                     egui::ProgressBar::new(share)
                         .desired_width(70.0)
-                        .fill(theme::ACCENT),
+                        .fill(theme::accent()),
                 );
                 ui.vertical(|ui| {
                     ui.add(
-                        egui::Label::new(RichText::new(&c.reason).size(12.5).color(theme::DIM))
+                        egui::Label::new(RichText::new(&c.reason).size(12.5).color(theme::dim()))
                             .wrap(),
                     );
                     ui.horizontal(|ui| {
@@ -1591,7 +1599,7 @@ fn thumb(
             }
         }
         None => {
-            ui.label(RichText::new(&frame.id).size(11.0).color(theme::FAINT));
+            ui.label(RichText::new(&frame.id).size(11.0).color(theme::faint()));
         }
     }
 }
@@ -1621,7 +1629,7 @@ fn gallery(
             }
             ui.end_row();
             for posture in postures {
-                ui.label(RichText::new(posture.replace('_', " ")).color(theme::DIM));
+                ui.label(RichText::new(posture.replace('_', " ")).color(theme::dim()));
                 for side in sides {
                     let frames: Vec<&Frame> = index
                         .frames
@@ -1635,7 +1643,7 @@ fn gallery(
                                 .iter()
                                 .find(|g| !g.top_in_view && g.side == side)
                                 .map_or("not reached", |g| g.reason.as_str());
-                            ui.label(RichText::new(why).size(11.5).color(theme::FAINT));
+                            ui.label(RichText::new(why).size(11.5).color(theme::faint()));
                         }
                         for f in frames.iter().take(3) {
                             thumb(ui, f, folder, thumbs, 64.0, enlarged);
@@ -1659,7 +1667,7 @@ fn gallery(
                     code.kind, code.id, code.frame
                 ))
                 .size(12.5)
-                .color(theme::ROBOT),
+                .color(theme::robot()),
             );
         }
     }
@@ -1686,9 +1694,9 @@ fn timeline(ui: &mut egui::Ui, events: &[ReviewEvent]) {
         } = e
         {
             let colour = match state {
-                StepState::Running => theme::INFO,
-                StepState::Done => theme::SUCCESS,
-                StepState::Failed => theme::ERROR,
+                StepState::Running => theme::info(),
+                StepState::Done => theme::good(),
+                StepState::Failed => theme::bad(),
             };
             let id = ui.id().with(("review-step", n));
             let label = RichText::new(format!(
@@ -1700,7 +1708,7 @@ fn timeline(ui: &mut egui::Ui, events: &[ReviewEvent]) {
             theme::disclosure(ui, id, label, |ui| {
                 for line in lines {
                     ui.add(
-                        egui::Label::new(RichText::new(line).size(12.0).color(theme::DIM)).wrap(),
+                        egui::Label::new(RichText::new(line).size(12.0).color(theme::dim())).wrap(),
                     );
                 }
             });
@@ -1710,7 +1718,6 @@ fn timeline(ui: &mut egui::Ui, events: &[ReviewEvent]) {
 
 #[cfg(test)]
 mod tests {
-    use egui_kittest::Harness;
 
     use super::*;
 
@@ -1760,16 +1767,12 @@ mod tests {
         let object = var("REVIEW_OBJECT");
         let view = std::rc::Rc::new(std::cell::RefCell::new(view));
         let shown = std::rc::Rc::clone(&view);
-        let mut tab = Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(380.0, 1100.0))
-            .build_ui(move |ui| {
+        let mut tab = crate::testkit::harness(egui::vec2(380.0, 1100.0), move |ui| {
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(theme::pan())
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| shown.borrow_mut().tab(ui, &mut Vec::new()));
             });
-        crate::testkit::style_for_tests(&tab.ctx);
         tab.run();
         tab.render()
             .unwrap()
@@ -1777,13 +1780,9 @@ mod tests {
             .unwrap();
         view.borrow_mut().open(&object);
         let shown = std::rc::Rc::clone(&view);
-        let mut page = Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(1280.0, 2400.0))
-            .build_ui(move |ui| {
+        let mut page = crate::testkit::harness(egui::vec2(1280.0, 2400.0), move |ui| {
                 shown.borrow_mut().page(ui, &mut Vec::new());
             });
-        crate::testkit::style_for_tests(&page.ctx);
         // Thumbnails decode on the first frames.
         page.run_steps(4);
         page.render()
@@ -1796,13 +1795,9 @@ mod tests {
         view.borrow_mut().page = None;
         view.borrow_mut().open_report();
         let shown = std::rc::Rc::clone(&view);
-        let mut report = Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(1400.0, 1600.0))
-            .build_ui(move |ui| {
+        let mut report = crate::testkit::harness(egui::vec2(1400.0, 1600.0), move |ui| {
                 shown.borrow_mut().page(ui, &mut Vec::new());
             });
-        crate::testkit::style_for_tests(&report.ctx);
         report.run_steps(4);
         report
             .render()

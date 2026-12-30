@@ -58,10 +58,10 @@ pub(super) struct FormView<'a> {
 
 fn state_colour(state: RowState) -> Color32 {
     match state {
-        RowState::Ok => theme::SUCCESS,
-        RowState::Defect => theme::ERROR,
-        RowState::Uncertain => theme::WARN,
-        RowState::ByHand | RowState::NotApplicable => theme::FAINT,
+        RowState::Ok => theme::good(),
+        RowState::Defect => theme::bad(),
+        RowState::Uncertain => theme::warn(),
+        RowState::ByHand | RowState::NotApplicable => theme::faint(),
     }
 }
 
@@ -106,7 +106,7 @@ fn data(ui: &mut egui::Ui, v: &FormView<'_>, texts: &Texts, lang: Lang) {
                             ui.label(if on {
                                 text.strong()
                             } else {
-                                text.color(theme::DIM)
+                                text.color(theme::dim())
                             });
                         }
                     });
@@ -187,7 +187,7 @@ fn criteria(
                             egui::Label::new(
                                 RichText::new(reasons.join("; "))
                                     .size(12.5)
-                                    .color(theme::DIM),
+                                    .color(theme::dim()),
                             )
                             .wrap(),
                         );
@@ -227,7 +227,7 @@ fn criteria(
     ui.label(
         RichText::new(format!("{}: {}", texts.legend, legend.join(" · ")))
             .size(12.0)
-            .color(theme::FAINT),
+            .color(theme::faint()),
     );
 }
 
@@ -319,7 +319,7 @@ pub(super) fn show(
     ui.label(
         RichText::new(v.form.basis.get(*lang))
             .size(12.0)
-            .color(theme::DIM),
+            .color(theme::dim()),
     );
     ui.add_space(6.0);
     data(ui, v, texts, *lang);

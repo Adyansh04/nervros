@@ -3,9 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use crate::theme;
 use rerun::external::egui::{self, Align2, RichText};
-use rerun::external::re_ui::{UiExt as _, icons};
+
+use crate::kit::{self, Tone};
+use crate::{icons, theme};
 
 /// How long a note stays; a failure stays longer, as it needs reading.
 const SHOWN: Duration = Duration::from_secs(6);
@@ -66,20 +67,38 @@ impl Toasts {
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     theme::apply(ui);
-                    let (colour, icon) = match toast.kind {
-                        Kind::Success => (theme::SUCCESS, &icons::SUCCESS),
-                        Kind::Failure => (theme::ERROR, &icons::ERROR),
-                        Kind::Info => (theme::INFO, &icons::INFO),
+                    let (tone, icon) = match toast.kind {
+                        Kind::Success => (Tone::Good, &icons::OK),
+                        Kind::Failure => (Tone::Bad, &icons::BAD),
+                        Kind::Info => (Tone::Info, &icons::INFO),
                     };
+                    let colour = tone.colour();
                     // Its own scope: the area's response is the area's, which already senses.
                     ui.scope(|ui| {
-                        theme::status_card(ui, colour, |ui| {
-                            ui.set_max_width(380.0);
-                            ui.horizontal(|ui| {
-                                ui.small_icon(icon, Some(colour));
-                                ui.add(egui::Label::new(RichText::new(&toast.text)).wrap());
+                        egui::Frame::new()
+                            .fill(theme::mix(colour, theme::card(), 0.12))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                theme::mix(colour, theme::line(), 0.5),
+                            ))
+                            .corner_radius(theme::RADIUS)
+                            .inner_margin(egui::Margin::symmetric(11, 9))
+                            .shadow(egui::Shadow {
+                                offset: [0, 4],
+                                blur: 14,
+                                spread: 0,
+                                color: egui::Color32::from_black_alpha(110),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_max_width(380.0);
+                                ui.horizontal(|ui| {
+                                    let size = egui::vec2(22.0, 22.0);
+                                    let (at, _) =
+                                        ui.allocate_exact_size(size, egui::Sense::hover());
+                                    kit::tile_at(ui, at, icon, colour);
+                                    ui.add(egui::Label::new(RichText::new(&toast.text)).wrap());
+                                });
                             });
-                        });
                     })
                     .response
                 })
@@ -122,11 +141,7 @@ mod tests {
             "failure: put the cup away at s3: the grasp slipped, and the cup is on the floor",
         );
         toasts.add(Kind::Info, "Stopped: patrol the kitchen");
-        let mut harness = egui_kittest::Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(440.0, 260.0))
-            .build_ui(move |ui| toasts.show(ui.ctx()));
-        crate::testkit::style_for_tests(&harness.ctx);
+        let mut harness = crate::testkit::harness(egui::vec2(440.0, 260.0), move |ui| toasts.show(ui.ctx()));
         harness.run_steps(2);
         crate::testkit::compare(
             &mut harness,

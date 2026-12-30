@@ -1,29 +1,41 @@
-//! What trials showed of something the robot keeps (a taught skill, a program, a note), under its
-//! row: one that shows no gain stands out beside its **Forget**.
+//! What trials showed of something the robot keeps (a taught skill, a program, a note): one that
+//! shows no gain stands out beside its **Forget**.
 
 use nervros_core::memory::worth::{Gain, Kind, Trials};
-use rerun::external::egui::{self, RichText};
 
-use crate::theme;
+use crate::kit::Tone;
 
-/// The line for the `kind` called `name`, made or last changed at `made_s`; nothing where it was
-/// never tried since.
-pub fn line(ui: &mut egui::Ui, trials: &Trials, kind: Kind, name: &str, made_s: f64) {
-    let Some(worth) = trials.of(kind, name, made_s) else {
-        return;
-    };
-    let (color, advice) = match worth.gain {
-        Gain::Helps => (theme::SUCCESS, "It earns its place."),
-        Gain::Harms => (theme::WARN, "Forgetting it would help."),
+/// What the trials of one thing come to.
+pub struct Shown {
+    pub tone: Tone,
+    /// One or two words for it.
+    pub word: &'static str,
+    /// The numbers, what they were tried on, and what to do about it.
+    pub said: String,
+}
+
+/// For the `kind` called `name`, made or last changed at `made_s`; none where it was never tried
+/// since.
+pub fn of(trials: &Trials, kind: Kind, name: &str, made_s: f64) -> Option<Shown> {
+    let worth = trials.of(kind, name, made_s)?;
+    let (tone, word, advice) = match worth.gain {
+        Gain::Helps => (Tone::Good, "helps", "It earns its place."),
+        Gain::Harms => (Tone::Bad, "harms", "Forgetting it would help."),
         Gain::NotShown => (
-            theme::WARN,
+            Tone::Warn,
+            "no gain shown",
             "Forget it, or try it on more tasks: what does not help still costs the model \
              attention.",
         ),
     };
-    ui.add(egui::Label::new(RichText::new(worth.said()).small().color(color)).wrap())
-        .on_hover_text(format!(
-            "Tried on the tasks of {} with {}, all but those it was made from. {advice}",
-            worth.suite, worth.model
-        ));
+    Some(Shown {
+        tone,
+        word,
+        said: format!(
+            "{}. Tried on the tasks of {} with {}, all but those it was made from. {advice}",
+            worth.said(),
+            worth.suite,
+            worth.model
+        ),
+    })
 }

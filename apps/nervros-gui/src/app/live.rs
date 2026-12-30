@@ -7,6 +7,7 @@ use std::time::Duration;
 use nervros_core::app::Agent;
 use nervros_ros::lock;
 use rerun::external::egui;
+use serde_json::Value;
 use tokio::sync::broadcast;
 
 use super::SharedLive;
@@ -97,22 +98,15 @@ pub(super) fn watch(
             let objects = objects_msg
                 .as_ref()
                 .and_then(|m| m["objects"].as_array().map(Vec::len));
-            let object_names: HashMap<String, String> = objects_msg
+            let things = objects_msg
                 .as_ref()
                 .and_then(|m| m["objects"].as_array())
-                .map(|list| {
-                    list.iter()
-                        .filter_map(|o| {
-                            let id = o["id"].as_str()?;
-                            let name = o["name"]
-                                .as_str()
-                                .filter(|n| !n.is_empty())
-                                .or_else(|| o["label"].as_str())?;
-                            Some((id.to_owned(), plain_name(name)))
-                        })
-                        .collect()
-                })
+                .map(|list| list.iter().filter_map(Thing::of).collect::<Vec<_>>())
                 .unwrap_or_default();
+            let object_names: HashMap<String, String> = things
+                .iter()
+                .map(|t| (t.id.clone(), t.name.clone()))
+                .collect();
             // A dead node's last charge or temperature is not shown as now's.
             let read = |topic: Option<String>, msg_type: &'static str| {
                 let robot = Arc::clone(&robot);
@@ -139,6 +133,7 @@ pub(super) fn watch(
                 l.rooms = rooms;
                 l.objects = objects;
                 l.object_names = object_names;
+                l.things = things;
                 l.battery = battery;
                 l.motors = motors;
             }
@@ -162,6 +157,35 @@ pub(super) fn watch(
         }
     });
     tx
+}
+
+/// A thing of the world model, as the window lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Thing {
+    pub id: String,
+    pub name: String,
+    /// The room it is in, by id.
+    pub room: String,
+    /// When it was last seen, in seconds since 1970; none when it does not tell.
+    pub seen_s: Option<f64>,
+    pub sightings: Option<u64>,
+}
+
+impl Thing {
+    fn of(o: &Value) -> Option<Self> {
+        let name = o["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .or_else(|| o["label"].as_str())?;
+        let seen = o["last_seen"]["sec"].as_f64().filter(|s| *s > 0.0);
+        Some(Self {
+            id: o["id"].as_str()?.to_owned(),
+            name: plain_name(name),
+            room: o["room_id"].as_str().unwrap_or_default().to_owned(),
+            seen_s: seen,
+            sightings: o["observations"].as_u64(),
+        })
+    }
 }
 
 /// A world-model name as the window puts it in a sentence the operator sends: one line, no quotes

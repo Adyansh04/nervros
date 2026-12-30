@@ -1,25 +1,56 @@
-//! The bars above and below the chat: stop, arming, the model and its quota, the robot at a glance.
+//! The bars above and below: what the robot does now, how it and what it needs are, arming, the
+//! view menu, pause and stop; and under the window the session's numbers.
 
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime};
 
+use nervros_core::mission::plan::PlannedStep;
 use nervros_core::providers::router::{Need, Router};
 use nervros_core::providers::{ModelConfig, Role};
 use nervros_core::session::Command;
-use rerun::external::egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText};
-use rerun::external::re_ui::{ReButton, UiExt as _};
-use rerun::external::{eframe, egui, re_memory};
+use rerun::external::egui::{
+    self, Align, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke, StrokeKind,
+    WidgetInfo, WidgetType, pos2, vec2,
+};
+use rerun::external::re_ui::UiExt as _;
+use rerun::external::{eframe, re_memory};
 
 use super::{Gui, PAUSE_HINT, STOP_HINT, Tab};
+use crate::kit::{self, Tone};
 use crate::theme;
+
+/// The height of the boxes in the top bar.
+const MODULE: f32 = 46.0;
+/// How wide the box that says what the robot does may grow.
+const DOING: f32 = 340.0;
+
+/// What the robot does now, for the top bar.
+struct Doing {
+    tone: Tone,
+    title: String,
+    about: String,
+    /// The plan's steps as one bar, while there is a plan.
+    bar: Vec<(f32, Tone, f32)>,
+}
+
+/// One fact about what the robot needs: its name, its value, how it stands, and the tab that
+/// says more.
+struct Cell {
+    name: &'static str,
+    value: String,
+    tone: Tone,
+    tab: Tab,
+    hover: String,
+}
 
 impl Gui {
     pub(super) fn top_bar(&mut self, ui: &mut egui::Ui) {
         // With the viewer drawing the window's decorations, its top bar is hidden and its window
         // buttons and drag handle with it; ours has them instead.
         let window_chrome = self.viewer.app_options().custom_window_decorations;
+        let all = ui.max_rect();
         if window_chrome {
-            let bar = ui.interact(ui.max_rect(), ui.id().with("drag"), egui::Sense::click());
+            let bar = ui.interact(all, ui.id().with("drag"), Sense::click());
             if bar.double_clicked() {
                 let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
                 ui.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
@@ -27,206 +58,356 @@ impl Gui {
                 ui.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
         }
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(RichText::new("NervROS").strong().size(17.0));
-            // The robot's name gives way, cut short with the whole of it on hover: squeezed
-            // instead, a chip would run under the controls and "Armed" break into a column of
-            // letters.
-            let room = (ui.available_width() - self.bar_reserved).max(0.0);
-            ui.allocate_ui(egui::vec2(room, ui.available_height()), |ui| {
-                let name = RichText::new(&self.agent.profile.robot.name).color(theme::DIM);
-                ui.add(egui::Label::new(name).truncate());
-            });
-            ui.add_space(6.0);
-            let chips_from = ui.cursor().left();
-            self.status_chips(ui);
-            let chips = ui.cursor().left() - chips_from;
-            let controls = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if window_chrome {
-                    ui.native_window_buttons_ui();
-                    ui.add_space(4.0);
-                }
-                let stop = egui::Button::new(
-                    RichText::new(self.stop_label())
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(theme::STOP)
-                .corner_radius(CornerRadius::same(8))
-                .min_size(egui::vec2(0.0, 30.0));
-                if ui.add(stop).on_hover_text(STOP_HINT).clicked() {
-                    self.send(Command::StopMission);
-                }
-                if self.mission_running()
-                    && self
-                        .agent
-                        .profile
-                        .mission
-                        .as_ref()
-                        .is_some_and(|m| m.pause.is_some())
-                {
-                    let paused = self.mission_paused();
-                    let pause = egui::Button::new(
-                        RichText::new(if paused { "Resume" } else { "Pause" }).strong(),
-                    )
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(egui::vec2(0.0, 30.0));
-                    if ui.add(pause).on_hover_text(PAUSE_HINT).clicked() {
-                        self.pause(!paused, "button");
-                    }
-                }
-                ui.add_space(4.0);
-                self.view_buttons(ui);
-                ui.add_space(8.0);
-                let mut armed = self.agent.guard.armed();
-                let (label, colour) = if armed {
-                    ("Armed", theme::WARN)
-                } else {
-                    ("Observe only", theme::DIM)
-                };
-                ui.label(RichText::new(label).strong().color(colour))
-                    .on_hover_text(
-                        "Armed, the agent may move the robot once you approve; observing, it \
-                         only looks",
-                    );
-                let toggle = ui.toggle_switch(15.0, &mut armed);
-                toggle.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, armed, "Arm")
-                });
-                if toggle.changed() {
-                    self.agent
-                        .session
-                        .send(if armed { Command::Arm } else { Command::Disarm });
-                }
-                ui.min_rect().width()
-            });
-            let reserved = 6.0 + chips + controls.inner + 2.0 * ui.spacing().item_spacing.x;
-            // A chip came or went: the name is laid out again for it at once.
-            if (reserved - self.bar_reserved).abs() > 0.5 {
-                self.bar_reserved = reserved;
-                ui.ctx().request_repaint();
-            }
-        });
-    }
-
-    /// The dock, the world editor and the viewer's layout and eye, right to left.
-    fn view_buttons(&mut self, ui: &mut egui::Ui) {
-        if let Some(review) = &mut self.review
-            && ui
-                .add(ReButton::new("Report").small().secondary())
-                .on_hover_text(format!(
-                    "The site report: every {}'s verdict, label and defects",
-                    review.noun()
-                ))
-                .clicked()
-        {
-            review.open_report();
+        // The controls first, from the right: what is left of the width is for the rest.
+        let place = egui::UiBuilder::new()
+            .id_salt("controls")
+            .max_rect(all)
+            .layout(Layout::right_to_left(Align::Center));
+        let mut right = ui.new_child(place);
+        if window_chrome {
+            right.native_window_buttons_ui();
         }
-        let toggle = ReButton::new("Dock")
-            .small()
-            .secondary()
-            .selected(self.dock_open);
-        if ui
-            .add(toggle)
-            .on_hover_text("Show or hide the panel on the right")
-            .clicked()
-        {
-            self.dock_open = !self.dock_open;
-        }
-        if self.editor.is_some() {
-            let edit = ReButton::new("Edit world")
-                .small()
-                .secondary()
-                .selected(self.editing);
-            if ui
-                .add(edit)
-                .on_hover_text("The saved world on its floor plan, to fix by hand")
-                .clicked()
-            {
-                self.editing = !self.editing;
-                if self.editing {
-                    self.tab = Tab::World;
-                    self.dock_open = true;
-                }
-            }
-        }
-        let following = self.bridge.following();
-        let follow = ReButton::new("Follow robot")
-            .small()
-            .secondary()
-            .selected(following);
-        if ui
-            .add(follow)
-            .on_hover_text(
-                "Keep the 3D view on the robot as it moves; off, it shows the whole map. \
-                 Either puts the viewer's panes back as NervROS lays them out",
-            )
-            .clicked()
-        {
-            self.bridge.follow(!following);
-        }
-        let reset = ReButton::new("Reset layout").small().secondary();
-        if ui
-            .add(reset)
-            .on_hover_text("Put the viewer's panes back the way NervROS lays them out")
-            .clicked()
-        {
-            self.bridge.reset_layout();
-        }
-    }
-
-    /// How the robot, the executor and the model are, and a way back to the live 3D view.
-    fn status_chips(&mut self, ui: &mut egui::Ui) {
-        let (topics, executor) = {
-            let live = self.live();
-            (live.topics, live.executor.is_some())
+        self.controls(&mut right);
+        let end = right.min_rect().left() - 12.0;
+        let mut x = all.left();
+        let mut take = |width: f32| {
+            let min = pos2(x, all.center().y - MODULE / 2.0);
+            let rect = Rect::from_min_size(min, vec2(width.min(end - x).max(0.0), MODULE));
+            x = rect.right() + 9.0;
+            rect
         };
-        match topics {
-            Some(n) if n > 2 => chip(ui, theme::SUCCESS, format!("ROS · {n} topics")),
-            Some(_) => chip(ui, theme::ERROR, "ROS · empty graph"),
-            None => chip(ui, theme::WARN, "ROS · connecting"),
+        self.name_module(ui, take(178.0));
+        let doing = self.doing();
+        let room = end - all.left() - 178.0 - 18.0;
+        // The state gives way last: a narrow window drops facts before words.
+        let state = take(DOING.min(room));
+        self.doing_module(ui, state, &doing);
+        let rest = room - state.width();
+        if rest > 90.0 {
+            self.facts_module(ui, take(rest));
         }
-        if self.agent.profile.mission.is_some() {
-            if executor {
-                chip(ui, theme::SUCCESS, "Executor");
+    }
+
+    /// The robot's name under the app's.
+    fn name_module(&self, ui: &egui::Ui, rect: Rect) {
+        module(ui, rect, None);
+        let name = &self.agent.profile.robot.name;
+        let at = rect.min + vec2(12.0, 5.0);
+        let painter = ui.painter().with_clip_rect(rect.shrink(4.0));
+        let ink = theme::text();
+        painter.text(at, egui::Align2::LEFT_TOP, "NervROS", theme::bold(16.0), ink);
+        let text = kit::job(&[(name, theme::body(12.0), theme::dim())]);
+        let text = kit::cut(ui, text, rect.width() - 24.0, 1);
+        painter.galley(at + vec2(0.0, 20.0), text, theme::dim());
+        ui.interact(rect, ui.id().with("robot name"), Sense::hover())
+            .on_hover_text(name);
+    }
+
+    /// What the robot does or waits for, first what wants the operator.
+    fn doing(&self) -> Doing {
+        let plan = self.chat.latest_plan();
+        let bar = plan.map(crate::chat::plan_bar).unwrap_or_default();
+        let intent = plan.map_or_else(String::new, |p| crate::chat::capitalise(p.intent()));
+        let now = |tone, title: &str, about: String, bar| Doing {
+            tone,
+            title: title.to_owned(),
+            about,
+            bar,
+        };
+        if self.stopping() {
+            return now(Tone::Warn, "Stopping", intent, bar);
+        }
+        if let Some(a) = self.chat.pending().next() {
+            let what = if plan.is_some_and(|p| self.chat.asks_for(p).is_some()) {
+                intent
             } else {
-                chip(ui, theme::WARN, "Executor offline");
+                crate::chat::capitalise(&a.tool().replace('_', " "))
+            };
+            return now(Tone::Warn, "Waits for your approval", what, bar);
+        }
+        if let Some(question) = self.chat.open_question() {
+            let text = question.to_owned();
+            return now(Tone::Info, "Waits for your answer", text, Vec::new());
+        }
+        if let Some(p) = plan.filter(|p| p.running()) {
+            let title = p
+                .step_now()
+                .map_or_else(|| "At work".to_owned(), |s: &PlannedStep| crate::chat::step_title(s));
+            let (at, of) = p.place();
+            let about = format!("Step {at} of {of}: {intent}");
+            return if p.paused() {
+                now(Tone::Warn, "Paused", format!("{title}, step {at} of {of}"), bar)
+            } else {
+                now(Tone::Info, &title, about, bar)
+            };
+        }
+        let jobs = self.agent.jobs.list();
+        let running = nervros_core::job::JobState::Running;
+        if let Some(job) = jobs.iter().find(|j| j.state == running) {
+            let kind = crate::chat::capitalise(job.kind.as_str());
+            return now(Tone::Info, &job.name, format!("{kind} {}", job.id), Vec::new());
+        }
+        if self.mission_running() {
+            let about = "Started outside this window".to_owned();
+            return now(Tone::Info, "A mission runs", about, Vec::new());
+        }
+        if self.chat.turn.is_some() {
+            let about = "The agent is at work".to_owned();
+            return now(Tone::Info, "Thinking", about, Vec::new());
+        }
+        match plan.and_then(|p| p.ended().map(|(tone, word)| (p, tone, word))) {
+            Some((_, tone, word)) => now(tone, &word, intent, bar),
+            None if self.agent.guard.armed() => {
+                now(Tone::Good, "Ready", "Nothing runs".to_owned(), Vec::new())
+            }
+            None => {
+                let about = "The agent looks and answers, and moves nothing".to_owned();
+                now(Tone::Plain, "Observing", about, Vec::new())
             }
         }
-        if self.mission_paused() {
-            chip(ui, theme::WARN, "Mission paused");
+    }
+
+    fn doing_module(&mut self, ui: &egui::Ui, rect: Rect, doing: &Doing) {
+        module(ui, rect, Some(doing.tone));
+        let colour = doing.tone.colour();
+        let y = rect.center().y;
+        let painter = ui.painter();
+        painter.circle_filled(pos2(rect.left() + 17.0, y), 5.0, colour);
+        let bar = if doing.bar.is_empty() { 0.0 } else { 88.0 };
+        let left = rect.left() + 32.0;
+        let room = rect.right() - left - 12.0 - if bar > 0.0 { bar + 12.0 } else { 0.0 };
+        let title = kit::job(&[(&doing.title, theme::bold(14.0), theme::text())]);
+        let title = kit::cut(ui, title, room, 1);
+        let about = kit::job(&[(&doing.about, theme::body(12.0), theme::dim())]);
+        let about = kit::cut(ui, about, room, 1);
+        painter.galley(pos2(left, rect.top() + 5.0), title, theme::text());
+        painter.galley(pos2(left, rect.top() + 25.0), about, theme::dim());
+        if bar > 0.0 {
+            let at = Rect::from_min_size(pos2(rect.right() - bar - 12.0, y - 3.0), vec2(bar, 6.0));
+            kit::segments_at(ui, at, &doing.bar);
+        }
+        let response = ui.interact(rect, ui.id().with("doing"), Sense::click());
+        let name = format!("{}: {}", doing.title, doing.about);
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &name));
+        let hover = if doing.about.is_empty() {
+            "Open the mission"
+        } else {
+            &doing.about
+        };
+        if response.on_hover_text(hover).clicked() {
+            let waits = self.chat.pending().count() > 0;
+            self.open_tab(if waits { Tab::Approvals } else { Tab::Mission });
+        }
+    }
+
+    /// What the robot and the agent need, and how each stands.
+    fn facts(&self) -> Vec<Cell> {
+        let (topics, executor, battery) = {
+            let live = self.live();
+            (
+                live.topics,
+                live.executor.is_some(),
+                live.battery.as_ref().and_then(crate::robot::charge),
+            )
+        };
+        let mut cells = Vec::with_capacity(5);
+        let (value, tone) = match topics {
+            Some(n) if n > 2 => (format!("{n} topics"), Tone::Good),
+            Some(_) => ("empty graph".to_owned(), Tone::Bad),
+            None => ("connecting".to_owned(), Tone::Warn),
+        };
+        cells.push(Cell {
+            name: "ROS",
+            value,
+            tone,
+            tab: Tab::Doctor,
+            hover: "Topics in the robot's graph".to_owned(),
+        });
+        if self.agent.profile.mission.is_some() {
+            let (value, tone) = if executor {
+                ("online", Tone::Good)
+            } else {
+                ("offline", Tone::Warn)
+            };
+            cells.push(Cell {
+                name: "Executor",
+                value: value.to_owned(),
+                tone,
+                tab: Tab::Robot,
+                hover: "What runs the robot's missions".to_owned(),
+            });
         }
         let (model, quota) = self.model_status();
-        chip(ui, theme::INFO, format!("{model} · {quota}"));
-        if let Some((text, warn)) = spend_chip(&self.agent.llm.router().spend()) {
-            chip(ui, if warn { theme::WARN } else { theme::SUCCESS }, text);
+        cells.push(Cell {
+            name: "Model",
+            value: model.clone(),
+            tone: Tone::Info,
+            tab: Tab::Agent,
+            hover: format!("{model}, {quota}"),
+        });
+        if let Some(percent) = battery {
+            let tone = if percent < 20.0 {
+                Tone::Bad
+            } else if percent < 40.0 {
+                Tone::Warn
+            } else {
+                Tone::Good
+            };
+            cells.push(Cell {
+                name: "Battery",
+                value: format!("{percent:.0} %"),
+                tone,
+                tab: Tab::Robot,
+                hover: "The robot's battery".to_owned(),
+            });
         }
-        if let Some(name) = self
-            .review
+        if let Some((text, warn)) = spend_chip(&self.agent.llm.router().spend()) {
+            cells.push(Cell {
+                name: "Spent",
+                value: text,
+                tone: if warn { Tone::Warn } else { Tone::Good },
+                tab: Tab::Agent,
+                hover: "Of the budgets in models.toml".to_owned(),
+            });
+        }
+        cells
+    }
+
+    /// The facts side by side, as many as fit whole.
+    fn facts_module(&mut self, ui: &egui::Ui, room: Rect) {
+        let painter = ui.painter();
+        let mut width = 0.0;
+        let mut shown = Vec::new();
+        for cell in self.facts() {
+            let name = painter.layout_no_wrap(
+                cell.name.to_owned(),
+                theme::body(11.5),
+                theme::dim(),
+            );
+            let value =
+                painter.layout_no_wrap(cell.value.clone(), theme::bold(13.0), theme::text());
+            let wide = name.size().x.max(value.size().x + 13.0) + 26.0;
+            if width + wide > room.width() {
+                break;
+            }
+            shown.push((width, wide, name, value, cell));
+            width += wide;
+        }
+        if shown.is_empty() {
+            return;
+        }
+        let rect = Rect::from_min_size(room.min, vec2(width, MODULE));
+        module(ui, rect, None);
+        let mut open = None;
+        for (n, (at, wide, name, value, cell)) in shown.into_iter().enumerate() {
+            let area = Rect::from_min_size(rect.min + vec2(at, 0.0), vec2(wide, MODULE));
+            let response = ui.interact(area, ui.id().with(("fact", cell.name)), Sense::click());
+            let said = format!("{}: {}", cell.name, cell.value);
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &said));
+            if response.hovered() {
+                painter.rect_filled(area.shrink(1.0), theme::RADIUS - 1, theme::head());
+            }
+            if n > 0 {
+                let line = Stroke::new(1.0, theme::line());
+                painter.vline(area.left(), area.y_range().shrink(1.0), line);
+            }
+            let left = area.left() + 13.0;
+            painter.galley(pos2(left, area.top() + 7.0), name, theme::dim());
+            let y = area.top() + 23.0;
+            painter.circle_filled(pos2(left + 3.5, y + 8.0), 3.5, cell.tone.colour());
+            painter.galley(pos2(left + 13.0, y), value, theme::text());
+            if response.on_hover_text(&cell.hover).clicked() {
+                open = Some(cell.tab);
+            }
+        }
+        if let Some(tab) = open {
+            self.open_tab(tab);
+        }
+    }
+
+    /// Right to left: stop, pause, the view menu, arming, and the way back from an earlier moment
+    /// or run.
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let size = vec2(0.0, 36.0);
+        let corners = CornerRadius::same(theme::RADIUS);
+        let stop = RichText::new(self.stop_label())
+            .font(theme::bold(13.5))
+            .color(Color32::WHITE);
+        let stop = egui::Button::new(stop)
+            .fill(theme::STOP)
+            .stroke(Stroke::NONE)
+            .corner_radius(corners)
+            .min_size(size);
+        if ui.add(stop).on_hover_text(STOP_HINT).clicked() {
+            self.send(Command::StopMission);
+        }
+        let can_pause = self
+            .agent
+            .profile
+            .mission
             .as_ref()
-            .and_then(crate::review::ReviewView::recorded)
-        {
-            let back = ReButton::new(format!("Recorded run {name} · back to the newest"))
-                .small()
-                .blue();
-            if ui.add(back).clicked()
-                && let Some(review) = &mut self.review
-            {
-                review.follow_newest();
+            .is_some_and(|m| m.pause.is_some());
+        if can_pause && self.mission_running() {
+            let paused = self.mission_paused();
+            let label = if paused { "Resume" } else { "Pause" };
+            let pause = kit::quiet(label).corner_radius(corners).min_size(size);
+            if ui.add(pause).on_hover_text(PAUSE_HINT).clicked() {
+                self.pause(!paused, "button");
+            }
+        }
+        self.view_menu(ui, size);
+        self.arm_switch(ui);
+        if let Some(review) = &mut self.review {
+            let hint = format!(
+                "The site report: every {}'s verdict, label and defects",
+                review.noun()
+            );
+            if ui.add(kit::quiet("Report")).on_hover_text(hint).clicked() {
+                review.open_report();
+            }
+            if let Some(name) = review.recorded() {
+                let back = kit::primary(format!("Recorded run {name}, back to the newest"));
+                if ui.add(back).clicked() {
+                    review.follow_newest();
+                }
             }
         }
         if let Some(at) = self.viewing {
-            let secs = nervros_core::unix_secs(at);
-            let back = ReButton::new(format!(
-                "Viewing {} · back to live",
-                crate::sessions::ago(secs)
-            ))
-            .small()
-            .blue();
-            if ui.add(back).clicked() {
+            let ago = crate::sessions::ago(nervros_core::unix_secs(at));
+            if ui
+                .add(kit::primary("Back to live"))
+                .on_hover_text(format!("The views show how it was {ago}"))
+                .clicked()
+            {
                 self.follow_live();
             }
+        }
+    }
+
+    fn arm_switch(&mut self, ui: &mut egui::Ui) {
+        let armed = self.agent.guard.armed();
+        let (label, ink) = if armed {
+            ("Armed", theme::text())
+        } else {
+            ("Observing", theme::dim())
+        };
+        let text = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), theme::bold(13.5), ink);
+        let size = vec2(text.size().x + 46.0, 36.0);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, armed, "Arm"));
+        kit::lever_at(ui, pos2(rect.left() + 5.0, rect.center().y), armed);
+        let at = pos2(rect.left() + 41.0, rect.center().y - text.size().y / 2.0);
+        ui.painter().galley(at, text, ink);
+        let hint = "Armed, the agent may move the robot once you approve; observing, it only looks";
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            self.send(if armed { Command::Disarm } else { Command::Arm });
         }
     }
 
@@ -253,17 +434,22 @@ impl Gui {
         (id, quota)
     }
 
+    /// The model that answers now, by its id.
+    pub(super) fn model_name(&self) -> String {
+        self.model_status().0
+    }
+
     pub(super) fn status_bar(&self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        let item = |s: String| RichText::new(s).small().color(theme::DIM);
+        let item = |s: String| RichText::new(s).small().color(theme::dim());
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
             match self.chat.turn {
                 Some(since) => {
                     let text = format!("Working {} s", since.elapsed().as_secs());
-                    ui.label(RichText::new(text).small().color(theme::INFO));
+                    ui.label(RichText::new(text).small().color(theme::info()));
                 }
                 None if self.mission_running() => {
-                    ui.label(RichText::new("Mission running").small().color(theme::INFO));
+                    ui.label(RichText::new("Mission running").small().color(theme::info()));
                 }
                 None => {
                     ui.label(item("Idle".to_owned()));
@@ -281,7 +467,7 @@ impl Gui {
                 }
                 // Past three quarters a compaction is near; past the window, a request fails.
                 let full = used.saturating_mul(4) >= window.saturating_mul(3);
-                let colour = if full { theme::WARN } else { theme::DIM };
+                let colour = if full { theme::warn() } else { theme::dim() };
                 ui.label(RichText::new(text).small().color(colour))
                     .on_hover_text(
                         "Tokens the latest request took. As the model's window fills, older turns \
@@ -354,20 +540,21 @@ fn spend_chip(budgets: &[(String, f64, f64)]) -> Option<(String, bool)> {
     Some((format!("${spent:.2} of ${budget:.2}"), warn))
 }
 
-fn chip(ui: &mut egui::Ui, color: Color32, text: impl Into<String>) {
-    Frame::new()
-        .fill(theme::SURFACE)
-        .stroke(egui::Stroke::new(1.0, theme::BORDER))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(9, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.0, color);
-                ui.label(RichText::new(text.into()).small());
-            });
-        });
+/// A box of the top bar, tinted when it has a state.
+fn module(ui: &egui::Ui, rect: Rect, tone: Option<Tone>) {
+    let (fill, edge) = tone.map_or((theme::card(), theme::line()), |t| {
+        (
+            theme::mix(t.colour(), theme::card(), 0.12),
+            theme::mix(t.colour(), theme::line(), 0.5),
+        )
+    });
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::RADIUS),
+        fill,
+        Stroke::new(1.0, edge),
+        StrokeKind::Inside,
+    );
 }
 
 #[cfg(test)]

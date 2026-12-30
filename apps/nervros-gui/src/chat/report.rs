@@ -1,29 +1,29 @@
 //! Mission reports, as the model read them.
 
-use rerun::external::egui;
-use rerun::external::egui::{CornerRadius, Frame, Margin, RichText};
-use rerun::external::re_ui::{UiExt as _, icons};
+use rerun::external::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke};
 
-use crate::theme;
+use crate::{icons, kit, theme};
 
 /// A report from the robot, not the agent: its own colour, so the two never read as one voice.
 pub(super) fn report(ui: &mut egui::Ui, text: &str) {
     Frame::new()
-        .fill(theme::SURFACE)
-        .stroke(egui::Stroke::new(1.0, theme::BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 7))
+        .fill(theme::mix(theme::robot(), theme::card(), 0.07))
+        .stroke(Stroke::new(
+            1.0,
+            theme::mix(theme::robot(), theme::line(), 0.3),
+        ))
+        .corner_radius(CornerRadius::same(theme::RADIUS))
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.small_icon(&icons::AGENT, Some(theme::ROBOT));
-                ui.label(
-                    RichText::new("Robot")
-                        .strong()
-                        .size(13.0)
-                        .color(theme::ROBOT),
-                );
-                ui.add(egui::Label::new(RichText::new(report_text(text)).size(13.0)).wrap());
+            ui.horizontal_top(|ui| {
+                kit::icon(ui, &icons::ROBOT, 17.0, theme::robot());
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let robot = RichText::new("Robot").font(theme::bold(13.0));
+                    ui.label(robot.color(theme::robot()));
+                    ui.add(egui::Label::new(RichText::new(report_text(text)).size(13.0)).wrap());
+                });
             });
         });
 }
