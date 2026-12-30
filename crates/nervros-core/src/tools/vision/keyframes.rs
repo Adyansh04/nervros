@@ -22,6 +22,8 @@ const THUMB: (u32, u32) = (32, 18);
 const CHANGE: f64 = 6.0;
 /// How often the oldest frames are removed, in looks.
 const PRUNE_EVERY: u32 = 30;
+/// How far along the floor a view must point to have a heading: 15 degrees off the vertical.
+const FACES: f64 = 0.26;
 
 /// One kept frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +127,8 @@ async fn keep(
         Duration::try_from_secs_f64(config.period_s.max(0.2)).unwrap_or(Duration::from_secs(2));
     let mut last: Vec<(String, f64, GrayImage)> = Vec::new();
     let mut looks = 0u32;
+    // Whether a detector has used the label to blur, or it was said that none has.
+    let mut named = config.blur.is_none();
     // Said once a run of failures, not every look: a full disk fails every one.
     let mut failing = false;
     loop {
@@ -140,7 +144,9 @@ async fn keep(
                 continue;
             }
             let before = seen.map(|(.., thumb)| thumb.clone());
-            let facing = robot.transform(&map, &frame.frame_id).ok().map(facing_deg);
+            named |= !hidden.is_empty();
+            let pose = robot.transform(&map, &frame.frame_id).ok();
+            let facing = pose.and_then(facing_deg);
             let (name, folder, edge) = (name.to_owned(), dir.join(name), config.edge_px);
             // Tens of milliseconds of pixels and a file: off the threads that serve the stop.
             let kept = tokio::task::spawn_blocking(move || {
@@ -186,6 +192,12 @@ async fn keep(
         }
         looks += 1;
         if looks.is_multiple_of(PRUNE_EVERY) {
+            if !std::mem::replace(&mut named, true) {
+                tracing::warn!(
+                    label = config.blur.as_deref(),
+                    "no detection has had the label to blur so far: is it one of the detectors'?"
+                );
+            }
             let (dir, keep_h, max_mb) = (dir.clone(), config.keep_h, config.max_mb);
             let now_ms = millis(crate::now_s());
             let _ = tokio::task::spawn_blocking(move || prune(&dir, now_ms, keep_h, max_mb)).await;
@@ -220,7 +232,7 @@ async fn candidate(
         });
     };
     let (frame, mut hidden) = camera.looked_through(robot).await.ok()?;
-    hidden.retain(|instance| instance.label == what);
+    hidden.retain(|instance| instance.label.eq_ignore_ascii_case(what));
     let now = (newest.stamp_s > frame.stamp_s).then_some(newest);
     Some(Candidate { frame, hidden, now })
 }
@@ -255,18 +267,23 @@ fn difference(a: &GrayImage, b: &GrayImage) -> f64 {
     mean
 }
 
-/// The heading of a camera at `pose`: optical frames look along z.
-fn facing_deg(pose: Transform) -> u16 {
+/// The heading of a camera at `pose`: optical frames look along z. None for one that looks so
+/// steeply up or down that it faces nowhere.
+fn facing_deg(pose: Transform) -> Option<u16> {
     let ahead = pose.apply([0.0, 0.0, 1.0]);
     let [x, y, _] = pose.translation;
-    let deg = (ahead[1] - y).atan2(ahead[0] - x).to_degrees();
+    let (dx, dy) = (ahead[0] - x, ahead[1] - y);
+    if dx.hypot(dy) < FACES {
+        return None;
+    }
+    let deg = dy.atan2(dx).to_degrees();
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "0 to 360"
     )]
     let whole = deg.rem_euclid(360.0).round() as u16;
-    whole % 360
+    Some(whole % 360)
 }
 
 /// Writes `rgb` as `<folder>/<name>.jpg`, its longest side cut to `edge` px: whole when it shows
@@ -423,7 +440,7 @@ mod tests {
         .unwrap();
         let cameras = Cameras::start(&look, "", &robot).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let config = toml::from_str("period_s = 0.2\nblur = \"person\"\n").unwrap();
+        let config = toml::from_str("period_s = 0.2\nblur = \"Person\"\n").unwrap();
         let port = (robot, "map".to_owned());
         let kept = Keyframes::start(config, cameras, port, dir.path().to_owned());
         tokio::time::sleep(Duration::from_millis(700)).await;
@@ -431,6 +448,28 @@ mod tests {
             .iter()
             .map(|k| image::open(&k.path).unwrap().to_luma8())
             .collect()
+    }
+
+    #[test]
+    fn a_camera_that_looks_straight_down_faces_nowhere() {
+        // Turned about y: an optical frame's z, up at first, then along x, then down.
+        let pitched = |deg: f64| Transform {
+            translation: [1.0, 2.0, 1.2],
+            rotation: [
+                0.0,
+                (deg / 2.0).to_radians().sin(),
+                0.0,
+                (deg / 2.0).to_radians().cos(),
+            ],
+        };
+        assert_eq!(facing_deg(pitched(90.0)), Some(0));
+        assert_eq!(
+            facing_deg(pitched(150.0)),
+            Some(0),
+            "30 degrees off the floor's normal"
+        );
+        assert_eq!(facing_deg(pitched(172.0)), None);
+        assert_eq!(facing_deg(pitched(5.0)), None);
     }
 
     #[tokio::test]

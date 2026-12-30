@@ -17,6 +17,8 @@ use crate::text;
 pub(super) const AT_PLACE_M: f64 = 0.5;
 /// The spot before a room the robot cannot stand in moves a little as the map is filled in.
 const BEFORE_ROOM_M: f64 = 0.8;
+/// A walk to a room may end this far outside its outline, m, in its doorway.
+const DOORWAY_M: f64 = 0.25;
 /// How far from an object still counts as at it: arm's reach.
 const AT_OBJECT_M: f64 = 1.2;
 /// Slack around a container's footprint for `inside` and `on`.
@@ -234,7 +236,8 @@ struct Doubt {
 fn doubt(predicate: &str, ok: Option<bool>, seen: &Observed, since_s: f64) -> Option<Doubt> {
     match predicate_of(predicate)? {
         ("at", args) if ok == Some(false) => {
-            let (off, tolerance, what) = how_far(args.first()?, seen)?;
+            let target = args.first()?;
+            let (off, tolerance, what) = how_far(target, seen).or_else(|| outside(target, seen))?;
             (off <= 2.0 * tolerance).then(|| Doubt {
                 why: format!("{off:.2} m from {what}: near it, not at it"),
                 unseen: false,
@@ -506,6 +509,23 @@ fn how_far(target: &str, seen: &Observed) -> Option<(f64, f64, String)> {
     Some((d, AT_OBJECT_M, format!("{target}'s edge")))
 }
 
+/// How far the robot is outside a room it is not in, m, as [`how_far`] says it of a place: a walk
+/// may end in the doorway.
+fn outside(target: &str, seen: &Observed) -> Option<(f64, f64, String)> {
+    let (x, y) = seen.pose?;
+    let points = room(seen, target)?["outline"]["points"].as_array()?;
+    let corners: Vec<(f64, f64)> = points.iter().map(xy).collect();
+    let edges = corners.iter().zip(corners.iter().cycle().skip(1));
+    let off = edges.map(|(a, b)| {
+        let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+        let along = ((x - a.0) * ex + (y - a.1) * ey) / (ex * ex + ey * ey).max(f64::EPSILON);
+        let along = along.clamp(0.0, 1.0);
+        (a.0 + along * ex - x).hypot(a.1 + along * ey - y)
+    });
+    let off = off.min_by(f64::total_cmp)?;
+    Some((off, DOORWAY_M, target.to_owned()))
+}
+
 fn at(target: &str, seen: &Observed, out: impl Fn(Option<bool>, String) -> Verdict) -> Verdict {
     let Some((x, y)) = seen.pose else {
         return out(None, "the robot's pose is not available".to_owned());
@@ -754,8 +774,11 @@ pub(super) fn room_named(seen: &Observed, name: &str) -> bool {
 /// The id of the room the robot stands in, by the rooms' outlines; none off them or unknown.
 #[must_use]
 pub fn room_of_robot(seen: &Observed) -> Option<&str> {
-    let pose = seen.pose?;
-    let (x, y) = pose;
+    room_at(seen, seen.pose?)
+}
+
+/// The id of the room that point of the map lies in, by the rooms' outlines.
+pub(super) fn room_at(seen: &Observed, (x, y): (f64, f64)) -> Option<&str> {
     seen.rooms["rooms"]
         .as_array()?
         .iter()
@@ -817,8 +840,15 @@ fn word_list(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// `word` without one plural `s`: "mugs" is a mug, but "glass" stays a glass.
+/// `word` without its plural ending: "mugs" is a mug, "glasses" a glass, and "glass" stays one.
 pub(crate) fn singular(word: &str) -> &str {
+    // "glasses", "boxes", "benches", "dishes".
+    const HISSED: [&str; 4] = ["ss", "x", "ch", "sh"];
+    if let Some(one) = word.strip_suffix("es")
+        && HISSED.iter().any(|end| one.ends_with(end))
+    {
+        return one;
+    }
     if word.ends_with("ss") {
         word
     } else {
@@ -1277,6 +1307,37 @@ mod tests {
         assert!(there.detail.contains("before R1"), "{}", there.detail);
         seen.pose = Some((42.0, 40.0));
         assert_eq!(check(&goal, &seen, 0.0)[0].ok, Some(false));
+    }
+
+    #[test]
+    fn a_walk_to_a_room_may_end_in_its_doorway() {
+        let goal = ["at(R1)".to_owned()];
+        let mut seen = seen();
+        // The kitchen reaches from 0 to 4 m.
+        for (x, work) in [
+            (3.9, Work::Done),
+            (4.2, Work::Unknown),
+            (4.6, Work::NotDone),
+        ] {
+            seen.pose = Some((x, 2.0));
+            let judged = judge(&goal, &serde_json::Map::new(), &seen, 0.0);
+            assert_eq!(judged.work, work, "at {x}: {}", judged.detail);
+        }
+    }
+
+    #[test]
+    fn one_of_many_is_said_in_the_singular() {
+        for (many, one) in [
+            ("mugs", "mug"),
+            ("glasses", "glass"),
+            ("glass", "glass"),
+            ("boxes", "box"),
+            ("benches", "bench"),
+            ("dishes", "dish"),
+            ("tables", "table"),
+        ] {
+            assert_eq!(singular(many), one);
+        }
     }
 
     #[test]

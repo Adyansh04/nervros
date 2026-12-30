@@ -96,21 +96,19 @@ impl Verdict {
 
 /// The cases both sides ran, with how each did, in the order the first ran them.
 pub(super) fn pairs(before: &[&Trial], after: &[&Trial]) -> Vec<Pair> {
-    in_order(before.iter().map(|t| (&t.suite, &t.case, &t.family)))
+    in_order(before.iter().map(|t| (&t.suite, &t.case)))
         .into_iter()
-        .filter_map(|(suite, case, family)| {
-            let score = |side: &[&Trial]| {
-                Score::of(
-                    side.iter()
-                        .copied()
-                        .filter(|t| t.suite == *suite && t.case == *case),
-                )
-            };
+        .filter_map(|(suite, case)| {
+            let of = |t: &&&Trial| t.suite == *suite && t.case == *case;
+            // A case may be given its family between two runs; without one it is its own.
+            let mut families = before.iter().chain(after).filter(of).map(|t| &t.family);
+            let family = families.rfind(|family| *family != case);
+            let score = |side: &[&Trial]| Score::of(side.iter().filter(of).copied());
             let (before, after) = (score(before), score(after));
             (after.trials > 0).then(|| Pair {
                 suite: suite.clone(),
                 case: case.clone(),
-                family: family.clone(),
+                family: family.unwrap_or(case).clone(),
                 before,
                 after,
             })
@@ -633,7 +631,7 @@ mod tests {
             wrong <= 24,
             "of 300 comparisons of a version with itself: {alike:?}"
         );
-        // Four sure cases that now pass one time in five.
+        // Four sure cases that pass one time in five in the version after.
         for r in rates.iter_mut().take(4) {
             r.1 = 0.2;
         }
@@ -699,6 +697,19 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("no version")
+        );
+    }
+
+    #[test]
+    fn a_case_given_its_family_between_two_runs_is_one() {
+        let mut later = trial("a", "m", 2, false);
+        later.family = "walks".to_owned();
+        let (first, other) = (trial("a", "m", 1, true), trial("a", "n", 1, true));
+        let paired = pairs(&[&first, &later], &[&other]);
+        assert_eq!(paired.len(), 1);
+        assert_eq!(
+            (paired[0].before.trials, paired[0].family.as_str()),
+            (2, "walks")
         );
     }
 

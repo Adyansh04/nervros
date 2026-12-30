@@ -1,23 +1,25 @@
-//! Forgetting: a time, a room's pictures or everything, deleted from every record the robot
-//! keeps and from the world model's pictures. The operator is told what would go before they
+//! Forgetting: a time, a room's pictures or everything, deleted from the robot's records of what
+//! happened and from the world model's pictures. The operator is told what would go before they
 //! approve it, and it cannot be undone.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
 
 use super::clock::{self, Period};
 use super::journal::{Entry, Stand, Who, stand_at};
 use super::{Kept, Records};
 use crate::boundary::Grid;
-use crate::session::{Command, SessionHandle};
-use crate::text;
+use crate::incident::Store as Incidents;
+use crate::session::{Command, Event, SessionHandle};
 use crate::tools::{Assessment, Risk, Tool, ToolOutcome, ToolSpec};
 use crate::vision::Keyframe;
+use crate::{given, text};
 
 /// How far a camera shows a room it looks into from outside, m.
 const SEEN_FROM_M: f64 = 8.0;
@@ -79,10 +81,10 @@ impl Tally {
         .filter(|(n, ..)| *n > 0)
         .map(|(n, one, more)| format!("{n} {}", if n == 1 { one } else { more }))
         .collect();
-        let mut said = match parts.split_last() {
-            None => "nothing".to_owned(),
-            Some((last, [])) => last.clone(),
-            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        let mut said = if parts.is_empty() {
+            "nothing".to_owned()
+        } else {
+            crate::listed(&parts)
         };
         if self.unplaced > 0 {
             let _ = write!(
@@ -199,6 +201,7 @@ impl Records {
         };
         let (kept, keyframes, logs) =
             (self.kept.clone(), self.keyframes.clone(), self.logs.clone());
+        let robot = self.robot.clone();
         let mine = scope.clone();
         // Thousands of files and a database: off the async threads.
         let (mut tally, mut left) = crate::contain::blocking(move || {
@@ -223,13 +226,16 @@ impl Records {
                 }
             }
             if delete && let Some(dir) = logs {
-                left.extend(of_the_logs(&dir, &mine, &sights));
+                left.extend(of_the_logs((&dir, &robot), &mine, &sights));
             }
             Ok::<_, String>((tally, left))
         })
         .await??;
         if !scope.seen_only {
-            tally.incidents = self.forget_incidents(scope.period, delete);
+            let (incidents, period) = (Arc::clone(&self.incidents), scope.period);
+            tally.incidents =
+                crate::contain::blocking(move || of_the_incidents(&incidents, period, delete))
+                    .await?;
         }
         if delete {
             let room = scope.room.as_ref().map_or("", |r| r.id.as_str());
@@ -315,9 +321,19 @@ fn of_the_database(
     Ok(tally)
 }
 
+/// The incidents, which a file of their own keeps.
+fn of_the_incidents(incidents: &Incidents, period: Period, delete: bool) -> usize {
+    let opened = incidents.list();
+    let count = opened.iter().filter(|i| period.holds(i.opened_s)).count();
+    if delete && count > 0 {
+        incidents.forget(period);
+    }
+    count
+}
+
 /// The sessions' logs, with the pictures beside them.
-fn of_the_logs(dir: &Path, scope: &Scope, sights: &Sights) -> Option<String> {
-    crate::log::forget(dir, scope.seen_only, &|at_s, seen| {
+fn of_the_logs(logs: (&Path, &str), scope: &Scope, sights: &Sights) -> Option<String> {
+    crate::log::forget(logs, scope.seen_only, &|at_s, seen| {
         if seen {
             sights.verdict(at_s, None) != Verdict::Stays
         } else {
@@ -333,6 +349,11 @@ pub(crate) struct ForgetTool {
     spec: ToolSpec,
     records: Arc<Records>,
     session: OnceLock<SessionHandle>,
+    /// When the conversation under way began; 0 for one taken up from before.
+    began_s: Mutex<f64>,
+    /// The period of what the operator was asked to approve last, by the arguments: "the last two
+    /// minutes" are those before they were asked.
+    asked: Mutex<Option<(Value, Period)>>,
 }
 
 impl ForgetTool {
@@ -357,22 +378,42 @@ impl ForgetTool {
             spec,
             records,
             session: OnceLock::new(),
+            began_s: Mutex::new(crate::now_s()),
+            asked: Mutex::default(),
         })
     }
 
     /// The session whose conversation goes too when the time it was held in is forgotten.
-    pub(crate) fn attach(&self, session: SessionHandle) {
+    pub(crate) fn attach(self: &Arc<Self>, session: SessionHandle) {
+        let mut events = session.subscribe();
         let _ = self.session.set(session);
+        let me = Arc::downgrade(self);
+        // It ends with the session, whose events it follows.
+        tokio::spawn(async move {
+            loop {
+                let began_s = match events.recv().await {
+                    Ok(Event::Restored { .. }) => 0.0,
+                    Ok(Event::StartedAfresh) => crate::now_s(),
+                    Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return,
+                };
+                let Some(me) = me.upgrade() else { return };
+                *crate::lock(&me.began_s) = began_s;
+            }
+        });
     }
 
     async fn scope(&self, args: &Value) -> Result<(Scope, String), String> {
-        let given = |key: &str| Some(text(args, key).trim()).filter(|t| !t.is_empty());
         let everything = args["everything"].as_bool() == Some(true);
         let now_s = crate::now_s();
-        let period = given("when")
-            .map(|when| clock::period(when, now_s))
-            .transpose()?;
-        let room = match given("place") {
+        let asked = crate::lock(&self.asked).clone();
+        let asked = asked.filter(|(of, _)| of == args);
+        let period = match (given(args, "when"), asked) {
+            (Some(_), Some((_, period))) => Some(period),
+            (Some(when), None) => Some(clock::period(when, now_s)?),
+            (None, _) => None,
+        };
+        let room = match given(args, "place") {
             Some(place) => Some(self.records.area(place).await?),
             None => None,
         };
@@ -424,7 +465,9 @@ impl Tool for ForgetTool {
 
     async fn assess(&self, args: &Value) -> Option<Result<Assessment, ToolOutcome>> {
         let counted = async {
+            crate::lock(&self.asked).take();
             let (scope, of) = self.scope(args).await?;
+            *crate::lock(&self.asked) = Some((args.clone(), scope.period));
             let tally = self.records.tally(&scope).await?;
             let world = if self.records.world.has(|w| w.forget_views.as_ref()) {
                 ", and the world model's pictures"
@@ -447,6 +490,8 @@ impl Tool for ForgetTool {
     }
 
     async fn call(&self, args: Value) -> ToolOutcome {
+        // Before anything goes: deleting may take longer than the period is.
+        let (began_s, now_s) = (*crate::lock(&self.began_s), crate::now_s());
         let done = async {
             let (scope, of) = self.scope(&args).await?;
             let done = self.records.forget(&scope).await?;
@@ -461,9 +506,12 @@ impl Tool for ForgetTool {
             out.data["still_there"] = json!(left);
             out.message = format!("not all of it: {}", left.join("; "));
         }
-        // This conversation holds what was said in it: it goes too, once this answer is given.
-        if !scope.seen_only
-            && scope.period.holds(crate::now_s() - 1.0)
+        crate::lock(&self.asked).take();
+        // This conversation holds what was said in it, and what the cameras showed: it goes too,
+        // once this answer is given.
+        let within = scope.period.from_s <= now_s && began_s <= scope.period.to_s;
+        if within
+            && (!scope.seen_only || tally.sights > 0)
             && let Some(session) = self.session.get()
         {
             session.send(Command::StartAfresh);

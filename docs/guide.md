@@ -16,8 +16,10 @@ Setup is in the [README](../README.md). Every setting is in the [profile](profil
 - **Ask:** [Asking what it sees](#asking-what-it-sees) ·
   [Pointing and outlining](#pointing-and-outlining)
 - **[Give it a task](#giving-it-a-task):** [Walking somewhere](#walking-somewhere) ·
-  [The plan check](#a-short-one-and-the-plan-check) · [Fetching something](#fetching-something) ·
-  [Fetching something new](#fetching-something-new) · [Stopping](#stopping) · [Pausing](#pausing) ·
+  [Following someone](#following-someone) · [The plan check](#a-short-one-and-the-plan-check) ·
+  [Fetching something](#fetching-something) · [Fetching something new](#fetching-something-new) ·
+  [When it asks you](#when-it-asks-you) · [Checked as it goes](#checked-as-it-goes) ·
+  [Stopping](#stopping) · [Pausing](#pausing) ·
   [One step's answer in the next](#one-steps-answer-in-the-next) ·
   [Doing it again](#doing-it-again)
 - **Programs and skills:** [Counting, looping and measuring](#counting-looping-and-measuring) ·
@@ -279,10 +281,10 @@ or denies the newest card.
 
 ### Checked as it goes
 
-After each step the robot waits for a moment while NervROS looks whether the step did its work: is the
-robot where it was to go, does the hand hold the mug, is the mug on the tray. The card says "checked"
-beside the step. If the work was not done, the mission ends there instead of carrying an empty hand
-to the next room:
+Where the robot's executor can wait (`[mission] checkpoint`), a mission stops for a moment after
+each step while NervROS looks whether the step did its work: is the robot where it was to go, does
+the hand hold the mug, is the mug on the tray. The card says "checked" beside the step. If the work
+was not done, the mission ends there instead of carrying an empty hand to the next room:
 
 ```text
 Failed at s2 PickObject(object_id=mug_4, arm=right): it reported success, but the right hand holds
@@ -299,8 +301,9 @@ https://github.com/user-attachments/assets/a5b97882-0def-494f-917c-8106eb45d82c
 >
 > **You:** Stop.
 
-A plain "stop" (or "halt", "freeze", "stop!") never waits for a model. It stops the reply and the
-robot at once, through the executor's `StopAll`. In the clip the walk had run for nine seconds:
+A plain "stop" (or "halt", "freeze", "stop!") never waits for a model, also when a question or a card
+waits for your words. It stops the reply and the robot at once, through the executor's `StopAll`. In
+the clip the walk had run for nine seconds:
 
 ```text
 [halted: the operator stopped the reply and asked the robot to stop]
@@ -849,8 +852,9 @@ sentence for a model to weigh:
 - **An order or a time** becomes a rule: one thing before another, a thing not at some hours. A
   plan that breaks one is refused, and the refusal names the rule. A step that would begin in the
   forbidden hours ends the mission there; the one under way is finished.
-- **A way of doing it** becomes a rule too: mugs with the left hand. The agent has to follow it
-  unless what you ask for now says otherwise.
+- **A way of doing it** becomes a rule too: mugs with the left hand. A plan that does it otherwise
+  goes back to the agent once; if it stays so, the card says which rule it does not follow. What
+  you ask for now counts more than the rule.
 - **A fact** becomes a note.
 
 The approval shows what will be checked and until when. The Agent tab lists the rules, each with
@@ -1170,7 +1174,7 @@ nervros-cli --profile my.toml ask "What can you see?" --image frame.jpg
 
 | Command | Does |
 |---|---|
-| `chat` | Chats with the robot; `--say` sends a script of messages and exits (with `--approve --live`, on a simulator, it approves each request but the ones always asked), `--model <id>` talks on one model alone |
+| `chat` | Chats with the robot; `--say` sends a script of messages and exits (with `--approve --live`, on a simulator, it approves each request but the ones always asked; without, a question it is asked stays unanswered), `--model <id>` talks on one model alone |
 | `ask` | Sends one prompt to one role's models, with any images in order (`--image` once each) |
 | `look`, `segment` | Saves the camera's marks, or the regions a prompt names, as an image |
 | `ros` | Runs one read-only ROS tool with no model: graph, topic sample, interface, TF, parameters, logs |
@@ -1261,7 +1265,7 @@ $ nervros-cli --profile nervros.toml eval eval/apartment.toml --live --out eval-
   part is worth: `critic`, `advisor`, `questions` (the harness's own), `checkpoints`,
   `measurements` (of a failed step), `reach` (whether a hand gets to its thing), `pictures` and
   `map-memory` (of the past), or tools by name or pattern (`program`, `nav_*`), several with commas.
-  Each `--without` adds one version. `stop` cannot be left out.
+  Each `--without` adds one version. `stop` cannot be left out, nor what the robot does not have.
 - `--settle n` then repeats only the cases on which the versions disagree, or that pass only
   sometimes, until each has n trials.
 
@@ -1333,11 +1337,29 @@ A suite is TOML. Each `[[case]]` has an `id`, the `say` messages, optional `setu
 and an `expect` table (`tools`, `not_tools`, `tool_said`, `skills`, `steps`, `not_steps`, `mission`,
 `asked`, `approvals_max`, `reply_has`, `reply_has_all`, `reply_lacks`, `moved_m`, `turned_deg`,
 `compacted`). `answers` are what the operator answers to the questions asked of them, in order; after
-these, the first choice.
+these, the first choice, but never another try of what has failed as often as it may.
 `steps = ["GoToPlace(target=O14)"]` wants a planned step with at least those arguments, where
 `target` is the place, room or object a walk went to; `not_steps` forbids one. `needs` lists the
 cases whose outcome this one starts from, and `family` names what several cases ask alike.
 `scenarios/bench/suite.toml` is a small one.
+
+A suite whose cases ask what the robot remembers gives it a past. Each `[[past]]` is one thing that
+happened before the first case, written into the robot's own records:
+
+```toml
+[[past]]
+ago = "26h"                               # "90 min", "2 days"
+room = "R3"                               # it stood there from then on
+said = "The plumber comes on Thursday."   # you, and `answered` the agent
+noted = "The plumber comes on Thursday."  # a note it kept; `until` when, `replaces` the one before
+
+[[past]]
+ago = "5h"
+mission = { intent = "Fetch the mug", outcome = "failure", reason = "no usable grasp", steps = ["PickObject(object_id=O12, arm=right)"] }
+```
+
+An entry can also hold what a camera's model `saw` or a `picture` it kept, each with its `camera`; an
+`incident`; and an `event` of the world model, which a scripted robot with a `[history]` tells.
 
 </details>
 
@@ -1378,6 +1400,7 @@ places = { kitchen = { x = 3.0, y = 4.0 } }   # a step's argument naming one goe
 state = "/executor/robot_state"
 takes = [{ skill = "PickObject", hand = "arm", object = "object_id" }]
 empties = [{ skill = "PlaceOn", hand = "arm" }]
+# names = { gripper = "right" }           # for hands not called left and right, as [mission] hands
 ```
 
 A mission can fail as well: `fails` names the skill whose first step in a plan fails, with the skill

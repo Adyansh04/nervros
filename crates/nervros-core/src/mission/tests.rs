@@ -529,7 +529,7 @@ async fn a_plan_runs_and_reports_with_goal_checks() {
         result: Ok(GoalResult {
             status: GoalStatus::Succeeded,
             result: json!({"outcome": 0, "failed_step_id": "", "failure_reason": "",
-                           "outputs_json": r#"{"s1_target_id": "O17"}"#}),
+                           "outputs_json": r#"{"s1_target_id": "O17", "s2_object_id": "mug_4"}"#}),
         }),
         ..ScriptedRun::default()
     };
@@ -559,7 +559,7 @@ async fn a_plan_runs_and_reports_with_goal_checks() {
     );
     assert!(
         text.contains("Its steps found: s1_target_id = <world>O17</world>."),
-        "{text}"
+        "and what it wrote before it failed is no find: {text}"
     );
     // The checks come from the steps, not the model's goal list: the pick moves the base, so
     // no at(dock), and the fake's hands never change.
@@ -785,13 +785,32 @@ async fn whether_the_same_step_again_may_help_goes_by_what_was_measured() {
 
 #[tokio::test]
 async fn an_executor_without_checkpoints_gets_a_tree_without_them() {
+    // Also where its skills say that a mission can wait after them.
+    let mut waits: Value = serde_json::from_str(CATALOG).unwrap();
+    for skill in waits["skills"].as_array_mut().unwrap() {
+        skill["checkpoint"] = json!(true);
+    }
+    for catalog in [CATALOG.to_owned(), waits.to_string()] {
+        let robot = robot(ScriptedRun::default())
+            .with_service("/x/catalog", move |_| Ok(json!({"catalog_json": catalog})));
+        let missions =
+            Missions::new(&profile(), Places::new(&profile(), None), Arc::new(robot)).unwrap();
+        let planned = missions.plan(steps(), By::Model).await;
+        let compiled = missions
+            .find(planned.data["hash"].as_str().unwrap())
+            .unwrap();
+        assert!(!compiled.xml.contains("Checkpoint"), "{}", compiled.xml);
+    }
+}
+
+#[tokio::test]
+async fn a_skill_left_out_that_the_robot_never_had_is_named() {
     let robot: Arc<dyn RobotPort> = Arc::new(robot(ScriptedRun::default()));
-    let missions = Missions::new(&profile(), Places::new(&profile(), None), robot).unwrap();
-    let planned = missions.plan(steps(), By::Model).await;
-    let compiled = missions
-        .find(planned.data["hash"].as_str().unwrap())
-        .unwrap();
-    assert!(!compiled.xml.contains("Checkpoint"), "{}", compiled.xml);
+    let missions = Missions::new(&profile(), Places::new(&profile(), None), robot)
+        .unwrap()
+        .without_skills(vec!["PickObject".to_owned(), "PointAtt".to_owned()]);
+    let in_vain = missions.left_out_in_vain().await;
+    assert_eq!(in_vain, Ok(vec!["PointAtt".to_owned()]));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1952,6 +1971,28 @@ async fn an_amount_nobody_gave_is_asked_and_the_answer_goes_into_the_plan() {
 }
 
 #[tokio::test]
+async fn an_answered_amount_stands_in_every_plan_of_the_request() {
+    let walk = |metres: &str| one_step("WalkStraight", &[("distance_m", metres)]);
+    let (missions, asked) = missions_answered("Walk forward", &["half a metre", "2 m"]);
+    for proposed in ["1", "0.5", "1.5"] {
+        let planned = missions.plan(walk(proposed), By::Model).await;
+        assert_eq!(
+            compiled_args(&missions, &planned, 0),
+            ["0.5"],
+            "{proposed} proposed"
+        );
+    }
+    assert_eq!(lock(&asked).len(), 1);
+    missions.asked("Walk forward".to_owned());
+    let planned = missions.plan(walk("1"), By::Model).await;
+    assert_eq!(
+        compiled_args(&missions, &planned, 0),
+        ["2"],
+        "another request, another answer"
+    );
+}
+
+#[tokio::test]
 async fn an_answer_a_plan_does_not_take_goes_back_to_the_model_and_none_is_no_guess() {
     let walk = one_step("WalkStraight", &[("distance_m", "1")]);
     let (missions, _) = missions_answered("Walk forward", &["to the sofa"]);
@@ -2004,6 +2045,185 @@ async fn which_of_several_is_asked_once_and_remembered() {
 
     missions.plan(pick("O19"), By::Model).await;
     assert_eq!(lock(&asked).len(), 1, "the operator chose it already");
+
+    // Told in words of their own, the model finds out which it is: its next plan is not asked about.
+    let (missions, asked) = missions_answered("Pick up the red mug", &["the one by the window"]);
+    let back = missions.plan(pick("O17"), By::Model).await;
+    assert!(back.message.contains("by the window"), "{}", back.message);
+    let planned = missions.plan(pick("O19"), By::Model).await;
+    assert_eq!(planned.status, Status::Succeeded, "{}", planned.message);
+    assert_eq!(lock(&asked).len(), 1);
+}
+
+#[tokio::test]
+async fn a_yes_or_another_try_goes_on_with_the_request() {
+    let missions = missions_asked("Take the mug to the study, slowly this once.");
+    missions.goes_on.store(true, Ordering::SeqCst);
+    missions.asked("Yes, please".to_owned());
+    assert_eq!(
+        missions.request(),
+        "Take the mug to the study, slowly this once (Yes, please)"
+    );
+    missions.asked("Yes, please".to_owned());
+    assert_eq!(missions.request(), "Yes, please", "to no question");
+    missions.asked("Go to the kitchen.".to_owned());
+    missions.asked("Try again".to_owned());
+    assert_eq!(missions.request(), "Go to the kitchen (Try again)");
+}
+
+/// Missions that all succeed, with a zone for this once well away from where they go, in a session
+/// whose events the sender takes and gives.
+fn missions_with_a_zone_for_once() -> (
+    Arc<Missions>,
+    Arc<crate::zones::Zones>,
+    tokio::sync::broadcast::Sender<Event>,
+) {
+    let robot = robot(ScriptedRun::default()).with_action("/x/execute", |_| ended(0, "", ""));
+    let guard = Arc::new(Guard::new(Policy::default()));
+    let zones = crate::zones::Zones::new(&profile(), None);
+    zones
+        .add(crate::zones::Zone {
+            name: "study".into(),
+            polygon: vec![[50.0, 50.0], [60.0, 50.0], [60.0, 60.0], [50.0, 60.0]],
+            once: true,
+            ..crate::zones::Zone::default()
+        })
+        .unwrap();
+    guard.set_zones(Arc::clone(&zones));
+    let missions = Missions::new(&profile(), Places::new(&profile(), None), Arc::new(robot))
+        .unwrap()
+        .with_guard(guard);
+    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let (events, _) = tokio::sync::broadcast::channel(256);
+    missions.attach(SessionHandle::for_tests(&tx, events.clone()));
+    (missions, zones, events)
+}
+
+/// Has the agent answer `text` and end its turn.
+fn replies(events: &tokio::sync::broadcast::Sender<Event>, text: &str) {
+    let said = Event::Reply {
+        turn: 1,
+        text: text.to_owned(),
+        model: "m".to_owned(),
+    };
+    events.send(said).unwrap();
+    events.send(Event::TurnFinished { turn: 1 }).unwrap();
+}
+
+#[tokio::test]
+async fn a_zone_for_this_once_ends_with_the_request_it_was_for() {
+    let (missions, zones, events) = missions_with_a_zone_for_once();
+    let mut heard = events.subscribe();
+    let run = async || {
+        let hash = missions.plan(steps(), By::Model).await.data["hash"].clone();
+        *lock(&missions.last) = None;
+        let started = missions.run(&json!({"hash": hash})).await;
+        assert_eq!(started.status, Status::Accepted, "{}", started.message);
+        eventually(|| !missions.busy()).await;
+    };
+    run().await;
+    // The agent asks whether to go on: it is not over.
+    replies(&events, "It is at the dock. Shall I bring the mug too?");
+    eventually(|| missions.goes_on.load(Ordering::SeqCst)).await;
+    events
+        .send(Event::User {
+            turn: 2,
+            text: "Yes".to_owned(),
+        })
+        .unwrap();
+    eventually(|| missions.request().ends_with("(Yes)")).await;
+    assert_eq!(zones.all().len(), 1, "the request goes on");
+    run().await;
+    replies(&events, "Done.");
+    eventually(|| zones.all().is_empty()).await;
+    let told = async {
+        loop {
+            if let Ok(Event::Notice { text }) = heard.recv().await {
+                return text;
+            }
+        }
+    };
+    let told = tokio::time::timeout(Duration::from_secs(5), told).await;
+    assert_eq!(told.unwrap(), "Gone, as it was for this once: study.");
+}
+
+#[tokio::test]
+async fn a_schedules_mission_does_not_end_what_the_operator_asked_for() {
+    let (missions, zones, events) = missions_with_a_zone_for_once();
+    let hash = missions.plan(steps(), By::Model).await.data["hash"].clone();
+    let compiled = missions.find(hash.as_str().unwrap()).unwrap();
+    missions.run_scheduled(compiled, "a round").await.unwrap();
+    eventually(|| !missions.busy()).await;
+    assert!(lock(&missions.last).is_none(), "nor counts as its last try");
+    replies(&events, "The round is done.");
+    // Once this is heard, the turn's end before it was too.
+    events
+        .send(Event::User {
+            turn: 2,
+            text: "Try again".to_owned(),
+        })
+        .unwrap();
+    eventually(|| missions.request().ends_with("(Try again)")).await;
+    assert_eq!(zones.all().len(), 1);
+}
+
+#[tokio::test]
+async fn a_job_does_first_in_one_mission_what_a_rule_wants_first_in_the_next() {
+    use crate::job::{Approval, Envelope, JobKind, JobState, Jobs};
+    let robot = robot(ScriptedRun::default()).with_action("/x/execute", |_| ended(0, "", ""));
+    let guard = Arc::new(Guard::new(Policy {
+        start_armed: true,
+        ..Policy::default()
+    }));
+    let kept = rules::Rules::new(crate::memory::store::Store::in_memory().unwrap()).unwrap();
+    let first = json!({"form": "before", "first": {"does": "TuckForTravel"},
+                       "then": {"does": "go", "place": "dock"}});
+    kept.add(
+        "Fold your arms before you go to the dock",
+        &serde_json::from_value(first).unwrap(),
+    )
+    .unwrap();
+    let missions = Missions::new(&profile(), Places::new(&profile(), None), Arc::new(robot))
+        .unwrap()
+        .with_guard(Arc::clone(&guard))
+        .with_rules(kept);
+    let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+    let (events, _rx) = tokio::sync::broadcast::channel(256);
+    let handle = SessionHandle::for_tests(&tx, events);
+    missions.attach(handle.clone());
+    let jobs = Jobs::new(guard);
+    jobs.attach(handle);
+    let approval = Approval {
+        envelope: Envelope::new(["GoToPlace".to_owned(), "TuckForTravel".to_owned()], 5),
+        moves: true,
+        text: String::new(),
+    };
+    let m = Arc::clone(&missions);
+    let job = jobs
+        .spawn(JobKind::Program, "round", approval, move |ctx| async move {
+            let walk = json!([{"skill": "GoToPlace", "args": {"place": "dock"}}]);
+            let Err(refused) = m.run_for_job(&ctx, "walk", walk.clone()).await else {
+                return Err("it went with its arms out".to_owned());
+            };
+            let tuck = json!([{"skill": "TuckForTravel", "args": {}}]);
+            m.run_for_job(&ctx, "fold the arms", tuck).await?;
+            let end = m.run_for_job(&ctx, "walk", walk).await?;
+            Ok(format!("{refused} | {}", end.outcome))
+        })
+        .unwrap();
+    let ended = || {
+        let all = jobs.list().into_iter();
+        all.into_iter()
+            .find(|j| j.id == job.id && j.state != JobState::Running)
+    };
+    eventually(|| ended().is_some()).await;
+    let done = ended().unwrap();
+    assert_eq!(done.state, JobState::Done, "{}", done.summary);
+    assert!(
+        done.summary.contains("Fold your arms") && done.summary.ends_with("| success"),
+        "{}",
+        done.summary
+    );
 }
 
 #[tokio::test]
@@ -2186,6 +2406,61 @@ async fn every_plan_that_breaks_a_rule_is_stopped_and_no_other_is_refused_for_on
         }
     }
     assert_eq!((plans.len(), stopped), (155, 108));
+}
+
+#[tokio::test]
+async fn the_operator_approves_what_is_checked_and_only_what_they_meant_to_hold() {
+    use crate::memory::journal::{Entry, Journal, Who};
+    use crate::memory::store::Store;
+    let rules = rules::Rules::new(Store::in_memory().unwrap()).unwrap();
+    let journal = Journal::new(Store::in_memory().unwrap()).unwrap();
+    let robot = Arc::new(robot(ScriptedRun::default()));
+    let missions = Missions::new(&profile(), Places::new(&profile(), None), robot).unwrap();
+    let say = |text: &str| {
+        journal
+            .write(&Entry {
+                at_s: crate::now_s(),
+                who: Who::Operator,
+                text: text.to_owned(),
+            })
+            .unwrap();
+    };
+    let tool = rules::RuleTool::new(Arc::clone(&rules), Arc::clone(&journal), missions);
+    let add = json!({"action": "add", "said": "Never pick anything up at night",
+        "form": "not_at", "what": {"does": "pick"}, "hours": "night"});
+    say("Do not pick anything up now.");
+    let refused = tool.assess(&add).await.unwrap().unwrap_err();
+    assert!(
+        refused.message.contains("did not say"),
+        "{}",
+        refused.message
+    );
+    say("Never pick anything up at night, please.");
+    let asked = tool.assess(&add).await.unwrap().unwrap();
+    assert!(
+        asked.reason.contains("never pick from 22:00 to 06:00")
+            && asked.reason.contains("until you remove it"),
+        "{}",
+        asked.reason
+    );
+    assert_eq!(tool.call(add.clone()).await.status, Status::Succeeded);
+    assert_eq!(tool.call(add).await.status, Status::Failed, "kept already");
+    let list = json!({"action": "list"});
+    let listed = tool.assess(&list).await.unwrap().unwrap();
+    assert_eq!(listed.risk, Risk::Observe, "nobody is asked");
+    assert!(tool.call(list).await.message.contains("geofence"));
+    let empty = json!({"action": "add", "said": "Never do anything", "form": "not_at",
+        "what": {}, "hours": "night"});
+    assert!(tool.assess(&empty).await.unwrap().is_err());
+    say("Never go to the attic at night.");
+    let nowhere = json!({"action": "add", "said": "Never go to the attic at night",
+        "form": "not_at", "what": {"does": "go", "place": "attic"}, "hours": "night"});
+    let refused = tool.assess(&nowhere).await.unwrap().unwrap_err();
+    assert!(refused.message.contains("`attic`"), "{}", refused.message);
+    let remove = json!({"action": "remove", "id": 1});
+    assert!(tool.always_asks(&remove));
+    assert_eq!(tool.call(remove).await.status, Status::Succeeded);
+    assert!(rules.all().is_empty());
 }
 
 #[tokio::test]

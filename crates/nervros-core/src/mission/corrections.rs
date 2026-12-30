@@ -10,10 +10,12 @@ use super::rules::{Doing, Form};
 use super::{Missions, catalog::Catalog, tool};
 use crate::asks::{Choice, Question, Why};
 use crate::lock;
-use crate::session::{Event, NotApproved};
+use crate::session::{Command, Event, NotApproved};
 
 /// How often a correction is made before it is offered as a rule.
 const OFTEN: u32 = 2;
+/// The answer that makes no rule of one.
+const NOT_ALWAYS: &str = "No, only when I say so";
 
 /// An argument of a skill that the operator had done another way.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,15 +80,19 @@ fn between(
         step.args.iter().find_map(|a| known(a.value.trim()))
     };
     let mut found = Vec::new();
+    // Each step has one before it at most: of two walks, the first is the first.
+    let mut left: Vec<&PlannedStep> = before.iter().collect();
     for step in after {
         let Some(skill) = catalog.skill(&step.skill) else {
             continue;
         };
         let thing = handled(step);
-        let was = before
-            .iter()
-            .find(|b| b.skill == step.skill && handled(b).map(|o| &o.id) == thing.map(|o| &o.id));
-        let Some(was) = was else { continue };
+        let was = left.iter().position(|b| {
+            b.skill == step.skill && handled(b).map(|o| &o.id) == thing.map(|o| &o.id)
+        });
+        let Some(was) = was.map(|at| left.remove(at)) else {
+            continue;
+        };
         for arg in skill.args.iter().filter(|a| !a.choices.is_empty()) {
             if let (Some(old), Some(new)) = (was.arg(&arg.name), step.arg(&arg.name))
                 && !old.eq_ignore_ascii_case(new)
@@ -138,7 +144,7 @@ impl Missions {
             } = &correction;
             let on = if thing.is_empty() { skill } else { thing };
             let only_it = format!("Always for a {thing}");
-            let mut choices = vec!["Always", "No, only when I say so"];
+            let mut choices = vec!["Always", NOT_ALWAYS];
             if !thing.is_empty() {
                 choices.insert(0, &only_it);
             }
@@ -160,11 +166,18 @@ impl Missions {
             let thing = match answer.as_str() {
                 "Always" => String::new(),
                 answer if answer == only_it => thing.clone(),
-                // Asked again only once they have made it as often again.
-                _ => {
+                other => {
+                    // Asked again only once they have made it as often again.
                     let (store, done) = (Arc::clone(rules), correction.clone());
                     let _ = tokio::task::spawn_blocking(move || store.settled(&done)).await;
-                    continue;
+                    if other.is_empty() || other == NOT_ALWAYS {
+                        continue;
+                    }
+                    // No word on this: what they typed is what they want now.
+                    if let Some(session) = self.session.get() {
+                        session.send(Command::Begin(answer));
+                    }
+                    return;
                 }
             };
             let said = format!("{answer}: {arg} {value}");
@@ -177,7 +190,9 @@ impl Missions {
                 arg: arg.clone(),
                 value: value.clone(),
             };
-            let text = match rules.add(&said, &form) {
+            let store = Arc::clone(rules);
+            let kept = crate::contain::blocking(move || store.add(&said, &form)).await;
+            let text = match kept.and_then(|kept| kept) {
                 Ok(rule) => format!(
                     "Kept as rule {}: {}. The Agent tab lists it.",
                     rule.id,
@@ -242,6 +257,12 @@ mod tests {
             made(&right, &[pick("O2", "left")]).is_empty(),
             "another thing is another request"
         );
+        // Of two picks of one mug, the first is held against the first and the second against the
+        // second.
+        let both = [pick("O1", "left"), pick("O1", "right")];
+        assert!(made(&both, &both).is_empty());
+        let second = made(&both, &[pick("O1", "left"), pick("O1", "left")]);
+        assert_eq!((second.len(), second[0].value.as_str()), (1, "left"));
     }
 
     #[test]

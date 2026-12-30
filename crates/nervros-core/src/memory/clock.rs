@@ -7,6 +7,8 @@ use jiff::tz::TimeZone;
 use jiff::{Span, Timestamp, ToSpan as _, Zoned};
 use serde::{Deserialize, Serialize};
 
+use crate::mission::amounts;
+
 /// How far either way of a single time its period reaches, minutes: "at three" is not a second.
 const AROUND_MIN: i64 = 30;
 /// "3 h ago" reaches this share of itself either way, and at most this many seconds.
@@ -37,17 +39,12 @@ impl Period {
     pub fn holds(&self, at_s: f64) -> bool {
         (self.from_s..=self.to_s).contains(&at_s)
     }
-
-    /// Whether it and the stretch from `from_s` to `to_s` share a moment.
-    #[must_use]
-    pub fn meets(&self, from_s: f64, to_s: f64) -> bool {
-        self.from_s <= to_s && from_s <= self.to_s
-    }
 }
 
-/// `at_s` on the local clock.
+/// `at_s` on the local clock; 1970 for what is no time.
 fn local(at_s: f64) -> Zoned {
-    Timestamp::from_duration(jiff::SignedDuration::from_secs_f64(at_s))
+    jiff::SignedDuration::try_from_secs_f64(at_s)
+        .and_then(Timestamp::from_duration)
         .unwrap_or(Timestamp::UNIX_EPOCH)
         .to_zoned(TimeZone::system())
 }
@@ -81,8 +78,8 @@ pub fn written(at_s: f64) -> String {
 
 /// Reads the period `text` names, seen from `now_s`: a day ("today", "yesterday", "monday",
 /// "28 Dec", "2026-12-28"), a part of one ("yesterday afternoon", "this morning", "last night"), a
-/// time or two on one ("14:00", "yesterday from 14:00 to 16:00", "since 9:00"), or a stretch up to
-/// now ("last 3 h", "2 days ago", "this week").
+/// time or two on one ("14:00", "yesterday from 14:00 to 16:00"), a stretch up to now ("last 3 h",
+/// "2 days ago", "this week", "since yesterday 18:00"), or all until one ("before monday").
 ///
 /// # Errors
 ///
@@ -91,17 +88,37 @@ pub fn period(text: &str, now_s: f64) -> Result<Period, String> {
     let now = local(now_s);
     let lower = text.trim().to_lowercase();
     let words = words(&lower);
-    stretch(&words, &now, now_s)
-        .or_else(|| {
-            let (date, rest) = day(&lower, &words, &now, Way::Back);
-            part_of(date, &rest, &now)
+    // A single time of day is that moment where it is an edge, and else the time around it.
+    let named = |words: &[&str], edge: bool| {
+        stretch(words, &now, now_s).or_else(|| {
+            let (date, rest) = day(words, &now, Way::Back);
+            part_of(date, &rest, &now, edge)
         })
-        .ok_or_else(|| {
-            format!(
-                "\"{text}\" names no time: say it as \"today\", \"yesterday afternoon\", \"last 3 \
-                 h\", \"monday 14:00 to 16:00\" or \"2026-12-28\""
-            )
-        })
+    };
+    let before = |to_s: f64| Period {
+        from_s: Period::ALWAYS.from_s,
+        to_s,
+    };
+    let found = match words.as_slice() {
+        ["since" | "after", rest @ ..] => named(rest, true).map(|p| Period {
+            to_s: now_s.max(p.from_s),
+            ..p
+        }),
+        // "Before 12" is today's morning, "before yesterday" everything until then.
+        ["before", rest @ ..] if times(rest).is_none() => {
+            named(rest, true).map(|p| before(p.from_s))
+        }
+        ["until" | "till", rest @ ..] if times(rest).is_none() => {
+            named(rest, true).map(|p| before(p.to_s))
+        }
+        all => named(all, false),
+    };
+    found.ok_or_else(|| {
+        format!(
+            "\"{text}\" names no time: say it as \"today\", \"yesterday afternoon\", \"last 3 h\", \
+             \"since monday 14:00\", \"monday 14:00 to 16:00\" or \"2026-12-28\""
+        )
+    })
 }
 
 /// Reads when what `text` names began, seen from `now_s`: a time of day to the minute, as "since
@@ -134,7 +151,7 @@ pub fn deadline(text: &str, now_s: f64) -> Result<f64, String> {
         .filter(|(_, left)| left.is_empty() || *left == ["from", "now"])
         .map(|(length, _)| now_s + length.seconds);
     after
-        .or_else(|| day_ends(&lower, words, &now).map(|until| seconds(&until)))
+        .or_else(|| day_ends(words, &now).map(|until| seconds(&until)))
         .filter(|until| *until > now_s)
         .ok_or_else(|| {
             format!(
@@ -145,8 +162,8 @@ pub fn deadline(text: &str, now_s: f64) -> Result<f64, String> {
 }
 
 /// When the day, the part of one or the time that `words` name next is over.
-fn day_ends(lower: &str, words: &[&str], now: &Zoned) -> Option<Zoned> {
-    let (date, rest) = day(lower, words, now, Way::Ahead);
+fn day_ends(words: &[&str], now: &Zoned) -> Option<Zoned> {
+    let (date, rest) = day(words, now, Way::Ahead);
     let on = date.unwrap_or_else(|| now.date());
     let next = on.checked_add(1.day()).ok()?;
     let rest: Vec<&str> = rest.into_iter().filter(|w| *w != "at").collect();
@@ -189,19 +206,38 @@ impl Hours {
     ///
     /// `text` names none; the message says what can be said.
     pub fn read(text: &str) -> Result<Self, String> {
-        let lower = text.trim().to_lowercase();
+        let lower = text.trim().to_lowercase().replace(['-', '–'], " to ");
+        // "sundays" too.
+        let one = |word: &'_ str| word.strip_suffix('s').unwrap_or(word).to_owned();
+        let on = |word: &str| {
+            let day = weekday(word).or_else(|| weekday(&one(word)))?;
+            u8::try_from(day.to_monday_zero_offset()).ok()
+        };
         let mut days: Vec<u8> = Vec::new();
         let mut rest: Vec<&str> = Vec::new();
-        for word in words(&lower) {
-            // "sundays" too.
-            let day = word.strip_suffix('s').unwrap_or(word);
-            match (weekday(word).or_else(|| weekday(day)), day) {
-                (Some(d), _) => days.extend(u8::try_from(d.to_monday_zero_offset())),
+        let all = words(&lower);
+        let mut i = 0;
+        while i < all.len() {
+            // "Monday to Friday", and over the end of the week.
+            if let [from, "to" | "through" | "until" | "till", to, ..] = &all[i..]
+                && let (Some(from), Some(to)) = (on(from), on(to))
+            {
+                days.extend((0..=(to + 7 - from) % 7).map(|n| (from + n) % 7));
+                i += 3;
+                continue;
+            }
+            match (on(all[i]), one(all[i]).as_str()) {
+                (Some(day), _) => days.push(day),
                 (None, "weekend") => days.extend([5, 6]),
                 (None, "weekday" | "workday") => days.extend(0..5),
-                (None, "at" | "every" | "and" | "during" | "daily") => {}
-                _ => rest.push(word),
+                (None, "at" | "every" | "each" | "day" | "and" | "during" | "daily") => {}
+                (None, "night") => rest.push("night"),
+                (None, "morning") => rest.push("morning"),
+                (None, "afternoon") => rest.push("afternoon"),
+                (None, "evening") => rest.push("evening"),
+                _ => rest.push(all[i]),
             }
+            i += 1;
         }
         let minutes = |t: Time| {
             u16::try_from(t.hour()).unwrap_or(0) * 60 + u16::try_from(t.minute()).unwrap_or(0)
@@ -212,6 +248,8 @@ impl Hours {
             ["morning"] => (5 * 60, 12 * 60),
             ["afternoon"] => (12 * 60, 18 * 60),
             ["evening"] => (17 * 60, 23 * 60),
+            // The rest of the night.
+            ["after", "midnight"] => (0, 6 * 60),
             rest => match times(rest) {
                 Some((Some(from), Some(to))) => (minutes(from), minutes(to)),
                 Some((Some(from), None)) if matches!(rest[0], "after" | "since" | "from") => {
@@ -278,20 +316,33 @@ enum Way {
     Ahead,
 }
 
-/// The words of a time that carry it.
+/// The words of a time that carry it, an ISO date whole.
 fn words(lower: &str) -> Vec<&str> {
+    let is_date = |w: &str| w.parse::<Date>().is_ok();
     lower
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '-' | '–'))
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .flat_map(|w| match w.split_once('t') {
+            Some((date, time)) if is_date(date) => vec![date, time],
+            _ if is_date(w) => vec![w],
+            _ => w.split(['-', '–']).collect(),
+        })
         .filter(|w| !w.is_empty() && !matches!(*w, "the" | "on" | "in" | "of" | "o'clock" | "uhr"))
         .collect()
 }
 
 /// "last 3 h", "past two days", "3 h ago", "this week": what runs up to now, or lies a length
-/// before it.
+/// before it; "about an hour ago" and "over the last hour" are the same.
 fn stretch(words: &[&str], now: &Zoned, now_s: f64) -> Option<Period> {
     let until_now = |from_s: f64| Period {
         from_s,
         to_s: now_s,
+    };
+    let words = match words {
+        [
+            "about" | "around" | "roughly" | "over" | "within" | "during",
+            rest @ ..,
+        ] => rest,
+        all => all,
     };
     match words {
         ["last" | "past" | "previous", rest @ ..] if !rest.is_empty() => {
@@ -376,10 +427,6 @@ impl Length {
 /// The length `words` begin with, and the words after it: "3 h", "90 min", "an hour", "two days",
 /// "3h", "a few hours"; a unit by itself is one of it.
 fn length<'w, 'a>(words: &'w [&'a str]) -> Option<(Length, &'w [&'a str])> {
-    const NUMBERS: [&str; 13] = [
-        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-        "eleven", "twelve",
-    ];
     let unit = |w: &str| -> Option<f64> {
         Some(match w.trim_end_matches('.').trim_end_matches('s') {
             "" | "sec" | "second" => 1.0,
@@ -408,17 +455,13 @@ fn length<'w, 'a>(words: &'w [&'a str]) -> Option<(Length, &'w [&'a str])> {
         };
         return Some((vague, &rest[1..]));
     }
-    #[expect(clippy::cast_precision_loss, reason = "at most twelve")]
-    let number = match *first {
-        "a" | "an" => Some(1.0),
-        "half" => Some(0.5),
-        w => w
-            .parse::<f64>()
-            .ok()
-            .or_else(|| NUMBERS.iter().position(|n| *n == w).map(|n| n as f64)),
+    let number = if *first == "half" {
+        Some((0.5, 1))
+    } else {
+        amounts::number(words, 0)
     };
-    if let Some(n) = number {
-        let rest = match rest {
+    if let Some((n, next)) = number {
+        let rest = match &words[next..] {
             ["a" | "an", r @ ..] | r => r,
         };
         return Some((of(n, unit(rest.first()?)?), &rest[1..]));
@@ -434,23 +477,8 @@ fn length<'w, 'a>(words: &'w [&'a str]) -> Option<(Length, &'w [&'a str])> {
 }
 
 /// The day `words` name, the nearest one that `way`, and the other words; none named leaves them
-/// all. An ISO date is read from `lower`, whole.
-fn day<'a>(
-    lower: &'a str,
-    words: &[&'a str],
-    now: &Zoned,
-    way: Way,
-) -> (Option<Date>, Vec<&'a str>) {
-    let iso = lower
-        .split_whitespace()
-        .find_map(|w| w.split('t').next()?.parse::<Date>().ok());
-    if let Some(date) = iso {
-        let after = lower
-            .split_once(&date.to_string())
-            .map_or("", |(_, rest)| rest);
-        let rest = after.trim_start_matches('t');
-        return (Some(date), rest.split_whitespace().collect());
-    }
+/// all.
+fn day<'a>(words: &[&'a str], now: &Zoned, way: Way) -> (Option<Date>, Vec<&'a str>) {
     let today = now.date();
     let without = |used: &[usize]| {
         words
@@ -462,10 +490,12 @@ fn day<'a>(
     };
     let off = |days: i64| today.checked_add(days.days()).ok();
     for (i, w) in words.iter().enumerate() {
+        if let Ok(date) = w.parse::<Date>() {
+            return (Some(date), without(&[i]));
+        }
         match *w {
             "today" => return (Some(today), without(&[i])),
             "tomorrow" => return (off(1), without(&[i])),
-            // "last night" keeps its words: a night has two days.
             "yesterday" if i >= 2 && words[i - 2..i] == ["day", "before"] => {
                 return (off(-2), without(&[i - 2, i - 1, i]));
             }
@@ -574,8 +604,9 @@ fn at(date: Date, hour: i8) -> Zoned {
 }
 
 /// The part of `date` that `rest` names: all of it when it names nothing. With no date, today, or
-/// yesterday for a time that has not come yet.
-fn part_of(date: Option<Date>, rest: &[&str], now: &Zoned) -> Option<Period> {
+/// yesterday for a time that has not come yet. A single time is that moment for an `edge`, and else
+/// the time around it.
+fn part_of(date: Option<Date>, rest: &[&str], now: &Zoned, edge: bool) -> Option<Period> {
     let on = date.unwrap_or_else(|| now.date());
     let between = |from: &Zoned, to: &Zoned| Period {
         from_s: seconds(from),
@@ -610,7 +641,8 @@ fn part_of(date: Option<Date>, rest: &[&str], now: &Zoned) -> Option<Period> {
         // Nothing but a day, which must have been named.
         [] => return date.map(|d| between(&start(d), &start(next))),
         ["morning"] => return part(5, 12),
-        ["noon" | "midday" | "lunchtime"] => return part(11, 14),
+        ["lunchtime"] => return part(11, 14),
+        ["noon" | "midday"] if !edge => return part(11, 14),
         ["afternoon"] => return part(12, 18),
         ["evening"] => return part(17, 23),
         // The night a day ends with: "last night" is yesterday's.
@@ -630,10 +662,12 @@ fn part_of(date: Option<Date>, rest: &[&str], now: &Zoned) -> Option<Period> {
             &on_clock(on.checked_add(1.day()).ok()?, to),
         ),
         (Some(from), Some(to)) => between(&on_clock(on, from), &on_clock(on, to)),
-        (Some(from), None) if matches!(rest[0], "since" | "after" | "from") => {
+        (Some(from), None) if rest[0] == "since" => between(&on_clock(on, from), now),
+        (Some(from), None) if matches!(rest[0], "after" | "from") => {
             let end = start(on.checked_add(1.day()).ok()?);
             between(&on_clock(on, from), &end.min(now.clone()))
         }
+        (Some(at), None) if edge => between(&on_clock(on, at), &on_clock(on, at)),
         (Some(at), None) => {
             let at = on_clock(on, at);
             between(&at.checked_sub(around).ok()?, &at.checked_add(around).ok()?)
@@ -644,9 +678,10 @@ fn part_of(date: Option<Date>, rest: &[&str], now: &Zoned) -> Option<Period> {
 }
 
 /// The one or two times of day in `words`, "14:00", "2 pm", "9", with the words that join them;
-/// none when a word is no part of that. After "until" or "before" a single time is the end.
+/// none when a word is no part of that. After "until" or "before" a single time is the end, and the
+/// first of two is on the clock's side the second's says: "2 to 4 pm", "11 to 2 pm".
 fn times(words: &[&str]) -> Option<(Option<Time>, Option<Time>)> {
-    let mut found: Vec<Time> = Vec::new();
+    let mut found: Vec<(Time, Option<i8>)> = Vec::new();
     let mut ends = false;
     let mut i = 0;
     while i < words.len() {
@@ -655,26 +690,34 @@ fn times(words: &[&str]) -> Option<(Option<Time>, Option<Time>)> {
             "until" | "till" | "before" => ends = found.is_empty(),
             "from" | "between" | "since" | "after" | "to" | "and" => {}
             w => {
-                let (time, both) = clock_time(w, next)?;
-                found.push(time);
+                let (time, half, both) = clock_time(w, next)?;
+                found.push((time, half));
                 i += usize::from(both);
             }
         }
         i += 1;
     }
     match found.as_slice() {
-        [at] if ends => Some((None, Some(*at))),
-        [at] => Some((Some(*at), None)),
-        [from, to] => Some((Some(*from), Some(*to))),
+        [(at, _)] if ends => Some((None, Some(*at))),
+        [(at, _)] => Some((Some(*at), None)),
+        [(from, None), (to, Some(half))] if (1..=12).contains(&from.hour()) => {
+            let on = |half: i8| Time::new(from.hour() % 12 + half, from.minute(), 0, 0).ok();
+            let from = on(*half)
+                .filter(|from| from < to)
+                .or_else(|| on(12 - half))?;
+            Some((Some(from), Some(*to)))
+        }
+        [(from, _), (to, _)] => Some((Some(*from), Some(*to))),
         _ => None,
     }
 }
 
-/// `word` as a time of day, with `next` when that is its "am" or "pm"; and whether it was.
-fn clock_time(word: &str, next: &str) -> Option<(Time, bool)> {
+/// `word` as a time of day, the hours its "am" or "pm" adds (0 or 12) when it has one, and whether
+/// that was `next`.
+fn clock_time(word: &str, next: &str) -> Option<(Time, Option<i8>, bool)> {
     match word {
-        "noon" | "midday" => return Some((Time::constant(12, 0, 0, 0), false)),
-        "midnight" => return Some((Time::midnight(), false)),
+        "noon" | "midday" => return Some((Time::constant(12, 0, 0, 0), Some(12), false)),
+        "midnight" => return Some((Time::midnight(), Some(0), false)),
         _ => {}
     }
     let digits = word
@@ -699,7 +742,7 @@ fn clock_time(word: &str, next: &str) -> Option<(Time, bool)> {
         Some(h) => hour % 12 + h,
         None => hour,
     };
-    Some((Time::new(hour, minute, 0, 0).ok()?, both))
+    Some((Time::new(hour, minute, 0, 0).ok()?, adds, both))
 }
 
 #[cfg(test)]
@@ -748,8 +791,27 @@ mod tests {
             ("December 24th", "24 00:00 > 25 00:00"),
             ("2026-12-24", "24 00:00 > 25 00:00"),
             ("this week", "28 00:00 > 29 15:20"),
+            ("since yesterday", "28 00:00 > 29 15:20"),
+            ("since yesterday 18:00", "28 18:00 > 29 15:20"),
+            ("since this morning", "29 05:00 > 29 15:20"),
+            ("since 18:00", "28 18:00 > 29 15:20"),
+            ("since 2026-12-20", "20 00:00 > 29 15:20"),
+            ("yesterday after 18:00", "28 18:00 > 29 00:00"),
         ] {
             assert_eq!(reads(text), means, "{text}");
+        }
+        for (text, until) in [
+            ("before 2026-12-24", "24 00:00"),
+            ("before yesterday 18:00", "28 18:00"),
+            ("until yesterday", "29 00:00"),
+        ] {
+            let read = period(text, now()).unwrap();
+            assert!(read.from_s <= 0.0, "{text}");
+            assert_eq!(
+                local(read.to_s).strftime("%-d %H:%M").to_string(),
+                until,
+                "{text}"
+            );
         }
         assert!(
             period("30 dec", now()).unwrap().to_s < now(),
@@ -785,6 +847,9 @@ mod tests {
             ("since 9:00", "29 09:00 > 29 15:20"),
             ("today before 12", "29 00:00 > 29 12:00"),
             ("yesterday 22:00 to 2:00", "28 22:00 > 29 02:00"),
+            ("from 2 to 4 pm", "29 14:00 > 29 16:00"),
+            ("yesterday 11 to 2 pm", "28 11:00 > 28 14:00"),
+            ("yesterday 9 to 11 am", "28 09:00 > 28 11:00"),
             ("2026-12-24T14:00", "24 13:30 > 24 14:30"),
             ("2026-12-24 14:00 to 15:00", "24 14:00 > 24 15:00"),
         ] {
@@ -806,9 +871,17 @@ mod tests {
             ("the last few days", "21 15:20 > 29 15:20"),
             ("a couple of minutes ago", "29 15:12 > 29 15:19"),
             ("two days ago", "27 00:00 > 28 00:00"),
+            ("about an hour ago", "29 14:11 > 29 14:29"),
+            ("over the last hour", "29 14:20 > 29 15:20"),
+            ("the last fifteen minutes", "29 15:05 > 29 15:20"),
+            ("the last forty five minutes", "29 14:35 > 29 15:20"),
         ] {
             assert_eq!(reads(text), means, "{text}");
         }
+        for text in ["nan days ago", "last inf h"] {
+            assert!(period(text, now()).is_err(), "{text}");
+        }
+        assert!(period("last 1e20 h", now()).is_ok(), "long, and no crash");
     }
 
     #[test]
@@ -881,6 +954,21 @@ mod tests {
         assert!(!holds("sunday 22:00 to 7:00", "today 6:00"));
         assert!(holds("on sundays", "sunday 12:00") && !holds("sundays", "today 12:00"));
         assert!(holds("weekdays after 20:00", "yesterday 21:00"));
+        // Today is a Tuesday.
+        for days in [
+            "Monday to Friday, 9 to 17",
+            "mon-fri 9-17",
+            "sat to tue 9 to 5 pm",
+        ] {
+            assert!(
+                holds(days, "today 12:00") && !holds(days, "today 8:00"),
+                "{days}"
+            );
+        }
+        assert!(!holds("wednesday to friday", "today 12:00"));
+        assert!(holds("every day from 22:00 to 6:00", "today 3:00"));
+        assert!(holds("mornings", "today 9:00") && !holds("mornings", "today 14:00"));
+        assert!(holds("after midnight", "today 3:00") && !holds("after midnight", "today 14:00"));
         assert_eq!(Hours::read("night").unwrap().said(), "from 22:00 to 06:00");
         assert_eq!(
             Hours::read("weekend 9 to 11").unwrap().said(),

@@ -108,7 +108,7 @@ fn ago(at: f64, now_s: f64) -> String {
 }
 
 /// The operator's words without the article or owner they start with: "my keys" is "keys".
-pub(super) fn bare(words: &str) -> String {
+pub(crate) fn bare(words: &str) -> String {
     const LEADING: [&str; 9] = ["the", "a", "an", "my", "our", "your", "his", "her", "some"];
     let mut rest: Vec<&str> = words.split_whitespace().collect();
     while rest
@@ -254,11 +254,18 @@ fn expected(seen: &Seen<'_>) -> Vec<Lookout> {
         .filter(|(_, place)| !is_guess(place))
         .filter_map(|(name, place)| {
             let share = place["share"].as_f64().unwrap_or(0.0);
-            // What it would stand on is walked to, or else the room it is in.
-            let target = [text(place, "support_id"), text(place, "room_id")]
-                .into_iter()
-                .find(|id| !id.is_empty())?;
             let p = &place["pose"]["position"];
+            // What it would stand on is walked to, or what the map has where a picture shows it, or
+            // else the room it is in.
+            let pictured = || {
+                let at = p["x"].as_f64().zip(p["y"].as_f64());
+                let at = at.filter(|_| text(place, "why") == "seen_then")?;
+                Some(text(crate::mission::thing_at(seen.objects, at)?, "id"))
+            };
+            let target = Some(text(place, "support_id"))
+                .filter(|id| !id.is_empty())
+                .or_else(pictured)
+                .or_else(|| Some(text(place, "room_id")).filter(|id| !id.is_empty()))?;
             let first = if text(place, "why") == "told" {
                 2.0
             } else {
@@ -276,13 +283,15 @@ fn expected(seen: &Seen<'_>) -> Vec<Lookout> {
         .collect()
 }
 
-/// Whether every word of `needle` is one of `text`'s, whatever the case.
+/// Whether every word of `needle` is one of `text`'s, whatever the case, and one or many.
 fn holds_words(text: &str, needle: &str) -> bool {
-    let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+    let (text, needle) = (text.to_lowercase(), needle.to_lowercase());
+    let singular = crate::mission::check::singular;
+    let words: Vec<&str> = text.split_whitespace().map(singular).collect();
     !needle.is_empty()
         && needle
             .split_whitespace()
-            .all(|w| words.contains(&w.to_lowercase()))
+            .all(|w| words.contains(&singular(w)))
 }
 
 /// Where the world model saw it go, or a robot put it: the room of each move, newest counting
@@ -603,6 +612,56 @@ mod tests {
         assert_eq!(ranked[0].target, "R3");
         assert_eq!(ranked[0].why, "mug was moved there 60 s ago");
         assert_eq!(ranked.iter().filter(|l| l.target == "R3").count(), 1);
+    }
+
+    #[test]
+    fn what_an_old_picture_shows_is_looked_for_at_what_stands_there() {
+        let object = |id: &str, label: &str, x: f64, side: f64| {
+            json!({"id": id, "label": label, "room_id": "R1", "state": 0,
+                   "size": {"x": side, "y": side, "z": 0.7},
+                   "pose": {"position": {"x": x, "y": 0.0, "z": 0.4},
+                            "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}}})
+        };
+        let mut told = vec![
+            object("O5", "table", 3.3, 1.2),
+            object("O6", "bowl", 3.0, 0.2),
+        ];
+        let rooms = rooms();
+        let target = |objects: Vec<Value>| {
+            let objects = json!({"objects": objects, "told": [{"words": "tablecloth",
+                "places": [place("seen_then", 0.4, "R1", "", 600.0, "v7")]}]});
+            let ranked = rank(&Seen {
+                words: "tablecloth",
+                objects: &objects,
+                rooms: &rooms,
+                events: &[],
+                robot: None,
+                now_s: NOW,
+                places: &[],
+            });
+            let pictured = ranked.iter().find(|l| l.why.contains("old picture"));
+            pictured.map(|l| l.target.clone())
+        };
+        assert_eq!(
+            target(told.clone()).as_deref(),
+            Some("O5"),
+            "not the bowl on it"
+        );
+        told[0]["state"] = json!(2);
+        told.pop();
+        assert_eq!(
+            target(told).as_deref(),
+            Some("R1"),
+            "the table is gone: its room"
+        );
+    }
+
+    #[test]
+    fn a_word_is_held_in_one_or_many() {
+        assert!(holds_words("my keys", "key"));
+        assert!(holds_words("Red Mug", "mugs"));
+        assert!(!holds_words("keyboard", "key"));
+        assert!(!holds_words("red mug", ""));
     }
 
     /// An `ExpectedPlace` as canopy publishes it.

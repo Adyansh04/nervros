@@ -48,6 +48,21 @@ pub fn unix_secs(at: std::time::SystemTime) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// The text argument `key`, trimmed; none for one left out or empty.
+pub(crate) fn given<'v>(args: &'v serde_json::Value, key: &str) -> Option<&'v str> {
+    Some(text(args, key).trim()).filter(|t| !t.is_empty())
+}
+
+/// `parts` as a sentence lists them: "a, b and c"; empty for none.
+pub(crate) fn listed<S: AsRef<str>>(parts: &[S]) -> String {
+    let parts: Vec<&str> = parts.iter().map(AsRef::as_ref).collect();
+    match parts.split_last() {
+        None => String::new(),
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// The string at `key` of a JSON object, empty when there is none.
 pub(crate) fn text<'v>(v: &'v serde_json::Value, key: &str) -> &'v str {
     v[key].as_str().unwrap_or_default()

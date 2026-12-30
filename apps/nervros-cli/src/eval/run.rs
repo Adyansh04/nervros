@@ -123,7 +123,12 @@ impl Args {
                  --live, or on a scripted robot with --robot"
             );
         }
-        if let Some(part) = self.without.iter().find(|p| is_given(p)) {
+        if let Some(part) = self
+            .without
+            .iter()
+            .flat_map(|text| parts(text))
+            .find(|p| is_given(p))
+        {
             anyhow::bail!("{part}: a run starts with nothing the robot keeps; `worth` tries that");
         }
         Ok(())
@@ -147,16 +152,13 @@ impl Args {
         } else {
             self.models.iter().cloned().map(Some).collect()
         };
-        let parts = |text: &String| -> Vec<String> {
-            text.split(',').map(|p| p.trim().to_owned()).collect()
-        };
         let sets: Vec<Vec<String>> = match pairing {
             None => std::iter::once(Vec::new())
-                .chain(self.without.iter().map(parts))
+                .chain(self.without.iter().map(|text| parts(text)))
                 .collect(),
             Some(pairing) => {
                 let mut with = pairing.neither.clone();
-                with.extend(self.without.iter().flat_map(parts));
+                with.extend(self.without.iter().flat_map(|text| parts(text)));
                 let mut without = with.clone();
                 without.push(pairing.part.clone());
                 vec![with, without]
@@ -210,12 +212,14 @@ pub(super) async fn run(
     if let Some(m) = args.models.iter().find(|m| models.model(m).is_none()) {
         anyhow::bail!("models.toml has no model {m}");
     }
-    let mut cases = chosen(&suite, &args.only)
-        .with_context(|| format!("the suite {}", suite_path.display()))?;
-    if let Some(pairing) = pairing {
-        cases.retain(|case| !pairing.not.contains(&case.id));
+    let asks = |only: &[String]| -> Result<Vec<&Case>> {
+        let mut cases =
+            chosen(&suite, only).with_context(|| format!("the suite {}", suite_path.display()))?;
+        cases.retain(|case| pairing.is_none_or(|p| !p.not.contains(&case.id)));
         anyhow::ensure!(!cases.is_empty(), "every case asks what it was made from");
-    }
+        Ok(cases)
+    };
+    let mut cases = asks(&args.only)?;
     let robot = robot_for(&profile, &args.robot, &suite).await?;
     prepare(out)?;
     let ledger = nervros_core::app::state_dir().join("quota.json");
@@ -237,13 +241,8 @@ pub(super) async fn run(
     };
     // Every arm starts once first: parts it cannot do without end the run before it costs any.
     for arm in &arms {
-        start(
-            profile_path,
-            &robot,
-            &ledger,
-            arm,
-            &out.join("state").join("try"),
-        )?;
+        let state = out.join("state").join("try");
+        can_do_without(&start(profile_path, &robot, &ledger, arm, &state)?).await?;
     }
     for round in 1..=repeat.max(settle) {
         if round == repeat + 1 {
@@ -253,7 +252,7 @@ pub(super) async fn run(
                 break;
             }
             eprintln!("== to settle: {}", more.join(", "));
-            cases = suite.chosen(&more).map_err(anyhow::Error::msg)?;
+            cases = asks(&more)?;
         }
         for arm in &arms {
             let robot = if args.robot.is_empty() {
@@ -512,6 +511,28 @@ pub(super) fn state_of(out: &Path, arm: &Arm, round: usize) -> PathBuf {
     out.join("state").join(lane(arm, round))
 }
 
+/// Refuses an agent that is to do without a skill the robot never had: it is the whole one.
+async fn can_do_without(agent: &nervros_core::app::Agent) -> Result<()> {
+    let Some(missions) = &agent.missions else {
+        return Ok(());
+    };
+    let in_vain = missions
+        .left_out_in_vain()
+        .await
+        .map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        in_vain.is_empty(),
+        "the robot has no skill {} to do without",
+        in_vain.join(", ")
+    );
+    Ok(())
+}
+
+/// The parts one `--without` names.
+fn parts(text: &str) -> Vec<String> {
+    text.split(',').map(|p| p.trim().to_owned()).collect()
+}
+
 /// Whether `part` is something a run starts with rather than a part of the agent.
 fn is_given(part: &str) -> bool {
     part.starts_with("note:") || part.starts_with("program:")
@@ -651,7 +672,8 @@ async fn case_run(run: &Run<'_>, case: &Case) -> Result<Seen> {
         &run.state(),
     )?;
     let name = format!("case-{}-{lane}", case.id);
-    let (_path, _log) = nervros_core::log::spawn(run.out, &name, agent.session.subscribe())
+    let whose = (name.as_str(), agent.profile.robot.name.as_str());
+    let (_path, _log) = nervros_core::log::spawn(run.out, whose, agent.session.subscribe())
         .context("opening the case log")?;
     let mut events = agent.session.subscribe();
     agent.session.send(Command::Arm);

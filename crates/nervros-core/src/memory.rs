@@ -3,7 +3,9 @@
 //! Each fact has one owner and is kept once: missions in the ledger, incidents in their file,
 //! where things were and what was seen of them in the world model, the rest here: what was said,
 //! what a camera's model saw, where the robot stood and what the operator had it keep. `recall`
-//! joins them all by time, place and thing; `forget` deletes a time or a place from every one.
+//! joins them all by time, place and thing. `forget` deletes a time from what was said, run, noted
+//! and photographed, and a place from the pictures; what the operator set up to last, as rules,
+//! saved plans and zones, goes only by its own tool, and so does where the world model has things.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,6 +60,9 @@ pub struct Kept {
     pub rules: Arc<Rules>,
     /// What trials said of the skills, programs and notes kept.
     pub trials: Arc<worth::Trials>,
+    /// Why the robot's own memory did not open, when this one stands in for it: the operator's rules
+    /// and notes are not in it.
+    pub instead: Option<String>,
 }
 
 impl Kept {
@@ -91,6 +96,7 @@ impl Kept {
             trials,
             journal,
             store,
+            instead: None,
         })
     }
 
@@ -122,6 +128,8 @@ pub struct Records {
     pub keyframes: Option<Arc<Keyframes>>,
     /// The folder of the sessions' logs.
     pub logs: Option<PathBuf>,
+    /// The robot, by its profile's name: the logs' folder holds those of others too.
+    pub robot: String,
 }
 
 impl Records {
@@ -144,15 +152,5 @@ impl Records {
         crate::contain::blocking(move || journal.operator_said(&text, SAID_S))
             .await?
             .map_err(|e| e.to_string())
-    }
-
-    /// How many incidents a period has, deleted when told to.
-    fn forget_incidents(&self, period: Period, delete: bool) -> usize {
-        let opened = self.incidents.list();
-        let count = opened.iter().filter(|i| period.holds(i.opened_s)).count();
-        if delete && count > 0 {
-            self.incidents.forget(period);
-        }
-        count
     }
 }

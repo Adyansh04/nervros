@@ -3,6 +3,7 @@
 //! in another of the robot's records, happened where the robot stood at that time.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -107,6 +108,9 @@ pub struct Stand {
 #[derive(Debug)]
 pub struct Journal {
     store: Arc<Store>,
+    /// Stands were forgotten: the one the robot stands at begins anew, or it would be written
+    /// again as it began.
+    begin_anew: AtomicBool,
 }
 
 impl Journal {
@@ -117,7 +121,10 @@ impl Journal {
     /// The tables cannot be made.
     pub fn new(store: Arc<Store>) -> rusqlite::Result<Arc<Self>> {
         store.db().execute_batch(SCHEMA)?;
-        Ok(Arc::new(Self { store }))
+        Ok(Arc::new(Self {
+            store,
+            begin_anew: AtomicBool::new(false),
+        }))
     }
 
     /// Writes an entry.
@@ -177,9 +184,10 @@ impl Journal {
             from_s: now_s - within_s,
             to_s: now_s + 1.0,
         })?;
+        // A question says nothing of what it asks.
         let said: std::collections::BTreeSet<String> = lately
             .iter()
-            .filter(|e| e.who == Who::Operator)
+            .filter(|e| e.who == Who::Operator && !e.text.trim_end().ends_with('?'))
             .flat_map(|e| content_words(&e.text))
             .collect();
         let words = content_words(text);
@@ -281,16 +289,29 @@ impl Journal {
         Ok(ids.len())
     }
 
-    /// Deletes where the robot stood in a period.
+    /// Deletes where the robot stood in a period; a stand that reaches out of it is cut there, for
+    /// the rest of it says where everything else of that day was.
     ///
     /// # Errors
     ///
     /// The write failed.
-    pub fn forget_stands(&self, period: Period) -> rusqlite::Result<usize> {
-        self.store.db().execute(
-            "DELETE FROM stands WHERE since <= ?2 AND until >= ?1",
-            [period.from_s, period.to_s],
-        )
+    pub fn forget_stands(&self, period: Period) -> rusqlite::Result<()> {
+        let ends = [period.from_s, period.to_s];
+        let mut db = self.store.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO stands SELECT ?2, until, x, y, room, name FROM stands
+             WHERE since <= ?2 AND until > ?2 AND until >= ?1",
+            ends,
+        )?;
+        tx.execute(
+            "UPDATE stands SET until = ?1 WHERE since < ?1 AND until >= ?1",
+            [period.from_s],
+        )?;
+        tx.execute("DELETE FROM stands WHERE since >= ?1 AND since < ?2", ends)?;
+        tx.commit()?;
+        self.begin_anew.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Writes what is said and seen in a session as it happens, until the session ends.
@@ -355,7 +376,7 @@ impl Listener {
                 let question = self.asked.remove(&id)?;
                 Some((
                     Who::Operator,
-                    format!("{} (asked: {question})", answer?.trim()),
+                    crate::asks::in_answer(&question, answer?.trim()),
                 ))
             }
             Event::ToolStarted {
@@ -445,6 +466,9 @@ async fn track(
             continue;
         };
         let [x, y, _] = pose.translation;
+        if me.begin_anew.swap(false, Ordering::SeqCst) {
+            now_at = None;
+        }
         if let Some(stand) = &mut now_at
             && (x - stand.x).hypot(y - stand.y) < STEP_M
         {
@@ -572,6 +596,42 @@ mod tests {
         assert_eq!(place(180.0), Some("office"), "not written up to now yet");
         assert_eq!(place(1000.0), None);
         assert_eq!(place(-1.0), None);
+    }
+
+    #[test]
+    fn a_stand_that_reaches_out_of_a_forgotten_time_is_cut_there() {
+        let journal = journal();
+        for (since_s, until_s, name) in [
+            (0.0, 100.0, "kitchen"),
+            (100.0, 160.0, "office"),
+            (200.0, 900.0, "hallway"),
+        ] {
+            journal
+                .stood(&Stand {
+                    since_s,
+                    until_s,
+                    name: name.to_owned(),
+                    ..Stand::default()
+                })
+                .unwrap();
+        }
+        for (from_s, to_s) in [(50.0, 120.0), (300.0, 400.0)] {
+            journal.forget_stands(Period { from_s, to_s }).unwrap();
+        }
+        let stands = journal.stands(Period::ALWAYS).unwrap();
+        let left: Vec<_> = stands
+            .iter()
+            .map(|s| (s.since_s, s.until_s, s.name.as_str()))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                (0.0, 50.0, "kitchen"),
+                (120.0, 160.0, "office"),
+                (200.0, 300.0, "hallway"),
+                (400.0, 900.0, "hallway")
+            ]
+        );
     }
 
     #[test]

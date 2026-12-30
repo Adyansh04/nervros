@@ -1,6 +1,7 @@
 //! Planning: the catalog and the world a plan compiles against, the checks a plan passes, and what
 //! the model is told when it fails.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ use super::{
 use crate::integrations::spots;
 use crate::lock;
 use crate::session::Event;
+use crate::text;
 use crate::tools::{Status, ToolOutcome};
 
 impl Missions {
@@ -115,20 +117,9 @@ impl Missions {
         {
             return Ok(c);
         }
-        let fetched = self
-            .robot
-            .call(
-                &self.config.catalog,
-                "nervros_interfaces/srv/GetCatalog",
-                json!({}),
-                SERVICE_TIMEOUT,
-            )
-            .await
-            .map_err(|e| format!("the robot's skill catalog is not available: {e}"))
-            .and_then(|reply| self.read_catalog(&reply));
-        match fetched {
+        match self.fetch_catalog().await {
             Ok(catalog) => {
-                let catalog = Arc::new(catalog);
+                let catalog = Arc::new(self.fitted(catalog));
                 *lock(&self.catalog) = Some(Arc::clone(&catalog));
                 *lock(&self.catalog_boot) = boot;
                 Ok(catalog)
@@ -140,19 +131,47 @@ impl Missions {
         }
     }
 
-    /// The catalog in a `GetCatalog` reply. Where a skill does not say whether a mission can wait
-    /// after it, it can when the executor takes the answers.
-    fn read_catalog(&self, reply: &Value) -> Result<Catalog, String> {
+    /// The catalog as the executor has it now.
+    async fn fetch_catalog(&self) -> Result<Catalog, String> {
+        let reply = self
+            .robot
+            .call(
+                &self.config.catalog,
+                "nervros_interfaces/srv/GetCatalog",
+                json!({}),
+                SERVICE_TIMEOUT,
+            )
+            .await
+            .map_err(|e| format!("the robot's skill catalog is not available: {e}"))?;
         let text = reply["catalog_json"].as_str().unwrap_or_default();
-        let mut catalog =
-            Catalog::parse(text).map_err(|e| format!("the skill catalog is malformed: {e}"))?;
+        Catalog::parse(text).map_err(|e| format!("the skill catalog is malformed: {e}"))
+    }
+
+    /// `catalog` as these missions plan with it: without the skills left out, and waiting after a
+    /// skill only where something takes the verdict; a skill that does not say can be waited after.
+    fn fitted(&self, mut catalog: Catalog) -> Catalog {
         let left_out = lock(&self.left_out);
         catalog.skills.retain(|s| !left_out.contains(&s.name));
+        let judged = self.config.checkpoint.is_some();
         for skill in &mut catalog.skills {
-            let answers = self.config.checkpoint.is_some();
-            skill.checkpoint.get_or_insert(answers);
+            skill.checkpoint = Some(judged && skill.checkpoint.unwrap_or(true));
         }
-        Ok(catalog)
+        catalog
+    }
+
+    /// Of the skills left out, those the robot does not have: planning without one changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The robot's catalog cannot be had.
+    pub async fn left_out_in_vain(&self) -> Result<Vec<String>, String> {
+        let left_out = lock(&self.left_out).clone();
+        if left_out.is_empty() {
+            return Ok(left_out);
+        }
+        let catalog = self.fetch_catalog().await?;
+        let unknown = |name: &String| catalog.skill(name).is_none();
+        Ok(left_out.into_iter().filter(unknown).collect())
     }
 
     /// Waits for the catalog before a turn, unless it is in hand or failed lately.
@@ -208,6 +227,7 @@ impl Missions {
                             Thing {
                                 id: o["id"].as_str().unwrap_or_default().to_owned(),
                                 name: name(o).to_owned(),
+                                called: format!("{} {}", text(o, "name"), text(o, "label")),
                                 xy,
                                 room: o["room_id"].as_str().unwrap_or_default().to_owned(),
                             }
@@ -221,8 +241,14 @@ impl Missions {
             .all(&seen.state)
             .map(|(hand, held)| (hand.to_owned(), held))
             .collect();
+        let places = self.places.all();
+        let place_rooms = places.iter().filter_map(|p| {
+            let room = super::check::room_at(seen, (p.pose.x, p.pose.y))?;
+            Some((p.name.clone(), room.to_owned()))
+        });
         World {
-            places: self.places.all(),
+            place_rooms: place_rooms.collect(),
+            places,
             rooms: things(&seen.rooms, "rooms", room_name, "/centroid"),
             objects: things(&seen.objects, "objects", object_name, "/pose/position"),
             robot: seen.pose,
@@ -234,6 +260,16 @@ impl Missions {
 
     /// Compiles a plan, has the executor check it, and holds it for the operator's approval.
     pub(super) async fn plan(&self, args: Value, by: By) -> ToolOutcome {
+        self.plan_after(args, by, Vec::new()).await
+    }
+
+    /// The same for a plan of a job that has done the steps `after` before.
+    pub(super) async fn plan_after(
+        &self,
+        args: Value,
+        by: By,
+        after: Vec<PlannedStep>,
+    ) -> ToolOutcome {
         if by == By::Model
             && let Some(refusal) = self.may_plan()
         {
@@ -242,8 +278,10 @@ impl Missions {
         // As sent, for the advisor: the plan below loses what did not parse.
         let sent = args.clone();
         let mut args = args;
-        // A plan saved by name runs as its steps.
+        // A plan saved by name runs as its steps, which nobody made up now.
+        let mut asks = by == By::Model;
         if let Some(name) = args["template"].as_str().map(str::to_owned) {
+            asks = false;
             match self.template(&name).await {
                 Ok(saved) => args = json!({"intent": saved.intent, "steps": saved.steps}),
                 Err(e) => return ToolOutcome::refused(e),
@@ -279,12 +317,13 @@ impl Missions {
         let mut world = self.world_of(&seen);
         world.reach = self.reach(&seen).await;
         let mut compiled = match self
-            .sound(plan, &catalog, (&seen, &world), (by, &sent))
+            .sound(plan, &catalog, (&seen, &world), (by, asks, &sent), after)
             .await
         {
             Ok(compiled) => compiled,
             Err(answer) => return answer,
         };
+        let answers = compiled.answers.clone();
         let reply = match self
             .robot
             .call(
@@ -305,7 +344,7 @@ impl Missions {
                 .as_str()
                 .and_then(|d| serde_json::from_str::<Value>(d).ok())
                 .unwrap_or_else(|| json!([{"message": "the executor rejected the plan"}]));
-            return self.rejected(&diagnostics, &sent, by).await;
+            return with_answers(self.rejected(&diagnostics, &sent, by).await, &answers);
         }
         if by == By::Model {
             self.plan_failures.store(0, Ordering::SeqCst);
@@ -321,7 +360,7 @@ impl Missions {
         }
         let (blocking, concerns) = self.concerns(&compiled, &catalog, found, by).await;
         if blocking && by == By::Model && !self.questioned.swap(true, Ordering::SeqCst) {
-            return questioned(&concerns);
+            return with_answers(questioned(&concerns), &answers);
         }
         self.add_tracks(&mut compiled.steps).await;
         let mut concerns = concerns;
@@ -335,30 +374,39 @@ impl Missions {
         self.checked(compiled, worst, concerns, by)
     }
 
-    /// `plan` compiled and clear of every zone, with what only the operator knows asked of them; the
-    /// model's answer when it cannot be.
+    /// `plan` compiled and clear of every zone and rule, `after` what its job has done, with what
+    /// only the operator knows asked of them when it `asks`; the model's answer when it cannot be.
     async fn sound(
         &self,
         mut plan: Plan,
         catalog: &Catalog,
         (seen, world): (&Observed, &World),
-        (by, sent): (By, &Value),
+        (by, asks, sent): (By, bool, &Value),
+        after: Vec<PlannedStep>,
     ) -> Result<Compiled, ToolOutcome> {
         let mut answers = Vec::new();
-        if by == By::Model {
+        if asks {
             self.name_things(&mut plan, catalog, seen, &mut answers)
                 .await?;
         }
-        let mut settled = by != By::Model;
+        if by == By::Job {
+            self.as_always(&mut plan, catalog, world);
+        }
+        let mut settled = !asks;
         loop {
             let mut compiled = match plan::compile(&plan, catalog, world, by) {
                 Ok(c) => c,
-                Err(problems) => return Err(self.rejected(&json!(problems), sent, by).await),
+                Err(problems) => {
+                    let back = self.rejected(&json!(problems), sent, by).await;
+                    return Err(with_answers(back, &answers));
+                }
             };
+            compiled.after.clone_from(&after);
             let mut broken = self.fenced(&compiled, world, catalog);
-            broken.extend(self.against_rules(&compiled.steps, world, catalog));
+            broken.extend(self.against_rules(&compiled, world, catalog));
             if !broken.is_empty() {
-                return Err(self.rejected(&json!(broken), sent, by).await);
+                let back = self.rejected(&json!(broken), sent, by).await;
+                return Err(with_answers(back, &answers));
             }
             // Asked only about a sound plan, and once: with the answers in it, it is checked again.
             if std::mem::replace(&mut settled, true)
@@ -376,6 +424,31 @@ impl Missions {
         }
     }
 
+    /// Puts into a job's `plan` how the operator always wants its steps done: there is no model
+    /// to send it back to. A wish that leaves the plan unsound is let go.
+    fn as_always(&self, plan: &mut Plan, catalog: &Catalog, world: &World) {
+        let Some(rules) = self.rules.get().filter(|r| !r.all().is_empty()) else {
+            return;
+        };
+        let Ok(compiled) = plan::compile(plan, catalog, world, By::Job) else {
+            return;
+        };
+        let mut wished = plan.clone();
+        let own = compiled.steps.iter().filter(|s| !s.added);
+        let unlike = rules.unlike(&compiled.steps, &self.request(), world, catalog);
+        for (step, planned) in wished.steps.iter_mut().zip(own) {
+            for fix in unlike.iter().filter(|c| c.step == planned.id) {
+                let Some(fix) = &fix.fix else { continue };
+                for arg in step.args.iter_mut().filter(|a| a.name == fix.name) {
+                    arg.value.clone_from(&fix.value);
+                }
+            }
+        }
+        if plan::compile(&wished, catalog, world, By::Job).is_ok() {
+            *plan = wished;
+        }
+    }
+
     /// Why a plan checked earlier may not run now, if it may not: a zone or a rule added since, a
     /// rule's hours, or a straight walk that now starts somewhere else. For one that may, when a
     /// rule forbids each of its steps.
@@ -387,7 +460,7 @@ impl Missions {
         let catalog = self.catalog().await?;
         let world = self.world_of(&self.observe().await);
         let mut broken = self.fenced(compiled, &world, &catalog);
-        broken.extend(self.against_rules(&compiled.steps, &world, &catalog));
+        broken.extend(self.against_rules(compiled, &world, &catalog));
         match broken.first() {
             Some(problem) => Err(problem.message.clone()),
             None => Ok(rules
@@ -397,12 +470,8 @@ impl Missions {
     }
 
     /// The steps that break one of the operator's rules now.
-    fn against_rules(
-        &self,
-        steps: &[PlannedStep],
-        world: &World,
-        catalog: &Catalog,
-    ) -> Vec<Problem> {
+    fn against_rules(&self, compiled: &Compiled, world: &World, catalog: &Catalog) -> Vec<Problem> {
+        let steps = (compiled.after.as_slice(), compiled.steps.as_slice());
         self.rules
             .get()
             .map(|r| r.broken(steps, world, catalog, crate::now_s()))
@@ -412,17 +481,7 @@ impl Missions {
     /// Why a plan may not run on the robot's skills as they are now: a taught skill defined again
     /// since the plan was made would run a body the operator never approved, under its hash.
     pub(super) async fn same_skills(&self, compiled: &Compiled) -> Result<(), String> {
-        let reply = self
-            .robot
-            .call(
-                &self.config.catalog,
-                "nervros_interfaces/srv/GetCatalog",
-                json!({}),
-                SERVICE_TIMEOUT,
-            )
-            .await
-            .map_err(|e| format!("the robot's skill catalog is not available: {e}"))?;
-        let now = self.read_catalog(&reply)?;
+        let now = self.fitted(self.fetch_catalog().await?);
         if now.catalog_version == compiled.catalog_version {
             return Ok(());
         }
@@ -902,6 +961,19 @@ impl Missions {
             ..Observed::default()
         }
     }
+}
+
+/// `outcome` with what the operator was asked on the way to it, which the next plan is to keep.
+fn with_answers(mut outcome: ToolOutcome, answers: &[String]) -> ToolOutcome {
+    if !answers.is_empty() {
+        let _ = write!(
+            outcome.message,
+            ". Settled already ({}): keep to that",
+            answers.join("; ")
+        );
+        outcome.data["answers"] = json!(answers);
+    }
+    outcome
 }
 
 /// A room canopy only numbered ("room D") goes by what it is, so "the office" finds it.

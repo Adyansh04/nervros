@@ -59,8 +59,8 @@ impl Missions {
             .map(|s| format!("{} {}", s.id, s.summary))
             .collect();
         let message = if by == By::Operator {
-            // An edit in the window keeps the plan's name, and the model told what it had planned:
-            // the steps that run name the mission, here and in its report.
+            // An edit in the window keeps the model's name for the plan, so the mission is named by
+            // the steps that run, here and in its report.
             let steps = steps.join("; ");
             compiled.plan.intent = format!("the operator's steps: {steps}");
             format!(
@@ -73,9 +73,9 @@ impl Missions {
                 .to_owned()
         } else {
             format!(
-                "the operator was asked first ({}), and the plan was changed to that: what runs is \
-                 in `steps`. A report follows when it ends. Tell the operator it started, by those \
-                 steps.",
+                "what nobody had said was settled first ({}), and the plan was changed to that: \
+                 what runs is in `steps`. A report follows when it ends. Tell the operator it \
+                 started, by those steps.",
                 compiled.answers.join("; ")
             )
         };
@@ -253,7 +253,7 @@ impl Missions {
             return Err(format!("mission {} was still running", r.id));
         }
         compiled.plan.intent = label.to_owned();
-        self.launch(compiled, Reported::ToModel, None).await
+        self.launch(compiled, Reported::OfSchedule, None).await
     }
 
     /// Checks a plan for a schedule: its hash, and its steps as the operator reads them.
@@ -296,7 +296,11 @@ impl Missions {
         (started_s, began_s, launched): (f64, f64, Option<tokio::task::JoinHandle<()>>),
     ) {
         let started = Instant::now();
-        let corrected = self.corrected(&compiled).await;
+        // What the operator corrects is corrected in a plan of their request.
+        let corrected = match reported {
+            Reported::ToModel => self.corrected(&compiled).await,
+            Reported::OfSchedule | Reported::ToJob => Vec::new(),
+        };
         let mut times = StepTimes::default();
         let mut measuring = Measuring::default();
         let result = self
@@ -304,8 +308,16 @@ impl Missions {
             .await;
         let unjudged = times.unjudged(&compiled);
         let outputs = outputs_of(&result);
-        let found = said_found(&outputs);
         let ended = summarise(result, started.elapsed().as_secs_f64());
+        let cut = ended.outcome == Outcome::Canceled;
+        let steps: Vec<StepRecord> = compiled
+            .steps
+            .iter()
+            .map(|s| times.record(s, &ended.step, &ended.reason, cut))
+            .collect();
+        let passed_over = passed_over(&compiled, &steps, &ended.step);
+        let failed = failed_ids(&compiled, &steps);
+        let found = said_found(&outputs, &failed);
         let measured = self.measured_at(&compiled, &ended, measuring).await;
         drop(held);
         self.release(&id);
@@ -315,7 +327,7 @@ impl Missions {
         if reported == Reported::ToModel {
             *lock(&self.last) = Some((compiled.sha256.clone(), ended.how()));
             if ended.outcome == Outcome::Success {
-                self.end_once();
+                self.succeeded.store(true, Ordering::SeqCst);
             }
         }
         self.emit(Event::MissionFinished {
@@ -329,14 +341,6 @@ impl Missions {
             by_job: reported == Reported::ToJob,
             fault: ended.fault,
         });
-        let cut = ended.outcome == Outcome::Canceled;
-        let steps: Vec<StepRecord> = compiled
-            .steps
-            .iter()
-            .map(|s| times.record(s, &ended.step, &ended.reason, cut))
-            .collect();
-        let passed_over = passed_over(&compiled, &steps, &ended.step);
-        let failed = failed_ids(&compiled, &steps);
         if let Some(launched) = launched {
             let _ = launched.await;
         }
@@ -364,11 +368,11 @@ impl Missions {
             self.settle_taught(&compiled, ended.outcome, (&ended.step, &failed), &drafts)
                 .await;
         }
-        // A job hears its mission end from the event; the report, and the failures it counts
-        // against the model's request, are the model's.
-        if reported == Reported::ToModel {
+        // A job hears its mission end from the event; only the model is sent a report.
+        if reported != Reported::ToJob {
             let evidence = (before, found, passed_over, unjudged, measured, began_s);
-            self.tell_model(&id, &compiled, &ended, evidence, for_goal)
+            let asked = reported == Reported::ToModel;
+            self.tell_model(&id, &compiled, &ended, evidence, (for_goal, asked))
                 .await;
         }
         if ended.outcome == Outcome::Success && !corrected.is_empty() {
@@ -412,7 +416,7 @@ impl Missions {
             Vec<String>,
             f64,
         ),
-        for_goal: Option<u32>,
+        (for_goal, asked): (Option<u32>, bool),
     ) {
         let seen = self.observe_for(&compiled.goal).await;
         // What happened to what the failed step was about: often it was moved, not missed. The
@@ -463,6 +467,7 @@ impl Missions {
             measured: &measured,
             changes: &changes,
             began_s,
+            asked,
         };
         let mut report = self.report(id, compiled, ended, &evidence);
         report.push_str(&self.settle_goals(id, ended, &seen, for_goal).await);
@@ -472,7 +477,7 @@ impl Missions {
         self.propose_fix(id, compiled, ended, &seen);
         let failed =
             ended.fault.is_none() && matches!(ended.outcome, Outcome::Failure | Outcome::Timeout);
-        if failed && lock(&self.run_failures).len() > self.config.max_replans as usize {
+        if asked && failed && lock(&self.run_failures).len() > self.config.max_replans as usize {
             self.ask_what_now(ended);
         }
     }
@@ -722,8 +727,12 @@ impl Missions {
         times: &StepTimes,
         judging: &mut tokio::task::JoinSet<(String, Judged)>,
     ) {
+        let catalog = lock(&self.catalog).clone();
         for step in asked_about(fb, compiled) {
-            let next = super::reach::used_from(&compiled.steps, &step.id).cloned();
+            let next = catalog
+                .as_deref()
+                .and_then(|c| super::reach::used_from(&compiled.steps, &step.id, c))
+                .cloned();
             judging.spawn(Arc::clone(self).answer_checkpoint(
                 id.to_owned(),
                 (step.clone(), next),
@@ -922,6 +931,9 @@ pub(super) fn boot_of(state: &Value) -> Option<String> {
 pub(super) enum Reported {
     /// The model, which answers the report.
     ToModel,
+    /// The model too, of a mission a schedule ran: it is not what the operator asked for now, so
+    /// neither its success nor its failure counts for that.
+    OfSchedule,
     /// The job that ran it, which reports once it ends: a model answering each of a search's
     /// missions would spend its calls on what the job's own report says.
     ToJob,
@@ -936,14 +948,23 @@ fn outputs_of(result: &Result<GoalResult, RosError>) -> serde_json::Map<String, 
         .unwrap_or_default()
 }
 
-/// What the steps handed on as the model reads it, `s1_target_id = O17` each.
-fn said_found(outputs: &serde_json::Map<String, Value>) -> Vec<String> {
+/// What the steps handed on as the model reads it, `s1_target_id = O17` each. A step that `failed`
+/// found nothing, whatever it had written by then.
+fn said_found(outputs: &serde_json::Map<String, Value>, failed: &[String]) -> Vec<String> {
+    let of_failed = |key: &str| {
+        let mut rests = failed.iter().filter_map(|id| key.strip_prefix(id.as_str()));
+        rests.any(|rest| rest.starts_with('_'))
+    };
     let said = |(key, value): (&String, &Value)| {
         value
             .as_str()
             .map(|v| format!("{key} = {}", crate::tools::world_label(v)))
     };
-    outputs.iter().filter_map(said).collect()
+    outputs
+        .iter()
+        .filter(|(key, _)| !of_failed(key))
+        .filter_map(said)
+        .collect()
 }
 
 /// The keys and values in an `outputs_json`; none where it holds none.
@@ -1140,6 +1161,12 @@ impl StepTimes {
         self.steps.get(step).map_or(0.0, |t| t.began_s)
     }
 
+    /// What `step` left undone, when its checkpoint found that it had not done its work.
+    fn not_done(&self, step: &str) -> Option<&str> {
+        let judged = self.judged.get(step)?;
+        (judged.work == Work::NotDone).then_some(judged.detail.as_str())
+    }
+
     /// The steps that went on with nobody able to say whether they did their work, and why.
     fn unjudged(&self, compiled: &Compiled) -> Vec<String> {
         compiled
@@ -1188,8 +1215,8 @@ impl StepTimes {
                 Some(end - start),
                 match status {
                     _ if stopped => "stopped",
-                    // Its skill succeeded and its checkpoint did not.
-                    _ if step.id == failed => "failure",
+                    // Its skill succeeded and its checkpoint did not, also in one that may fail.
+                    _ if step.id == failed || self.not_done(&step.id).is_some() => "failure",
                     status => status,
                 },
             ),
@@ -1213,7 +1240,10 @@ impl StepTimes {
             // has none of its own.
             reason: match outcome {
                 "failure" | "stopped" if step.id == failed => reason.to_owned(),
-                "failure" => "failed; the mission went on".to_owned(),
+                "failure" => self.not_done(&step.id).map_or_else(
+                    || "failed; the mission went on".to_owned(),
+                    |why| format!("did not do its work: {why}; the mission went on"),
+                ),
                 _ => String::new(),
             },
         }
@@ -1246,6 +1276,31 @@ mod tests {
         let s1 = &times.steps["s1"];
         let end = s1.end.map_or(f64::NAN, |(at, _)| at);
         assert!((end - s1.start - 3.0).abs() < 1e-9, "{s1:?}");
+    }
+
+    #[test]
+    fn a_step_that_may_fail_and_did_not_do_its_work_is_not_called_done() {
+        let step = PlannedStep {
+            id: "s2".to_owned(),
+            optional: true,
+            ..PlannedStep::default()
+        };
+        let mut times = StepTimes::default();
+        times.note("s2", "running", 1.0, 0.0);
+        times.note("s2", "success", 2.0, 0.0);
+        assert_eq!(times.record(&step, "", "", false).outcome, "success");
+        let not_done = Judged {
+            work: Work::NotDone,
+            detail: "the left hand holds nothing".to_owned(),
+            unseen: false,
+        };
+        times.judged.insert("s2".to_owned(), not_done);
+        let record = times.record(&step, "", "", false);
+        assert_eq!(record.outcome, "failure");
+        assert_eq!(
+            record.reason,
+            "did not do its work: the left hand holds nothing; the mission went on"
+        );
     }
 
     #[test]

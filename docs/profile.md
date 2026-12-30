@@ -258,8 +258,10 @@ Each camera's frames kept on disk as its view changes, for `when` and `recall`. 
 `period_s` each camera's newest frame is compared with that camera's last kept one, by a small grey
 thumbnail, and kept when it differs: a still robot in a still room keeps almost nothing. Frames go
 under the state directory, `keyframes/<robot>/<camera>/<kept>_<stamp>_<facing>.jpg`: when the frame
-was kept and its own stamp, in milliseconds, and which way the camera looked on the map, in degrees,
-when TF says so. `forget` deletes those of a time or of a room.
+was kept and its own stamp, in milliseconds, and which way the camera looked on the map, in degrees.
+That is read from TF and needs images stamped with an optical frame, whose z points along the view; a
+camera that looks almost straight up or down has none. `forget` deletes the frames of a time or of a
+room.
 
 | Key | Default | |
 |---|---|---|
@@ -267,7 +269,7 @@ when TF says so. `forget` deletes those of a time or of a room.
 | `keep_h` | `24.0` | How long frames are kept, and how far back `when` looks at most. |
 | `max_mb` | `2000` | The most disk they take together; the oldest go first. |
 | `edge_px` | `640` | The longest side of a kept frame. |
-| `blur` | none | What is blurred past recognition in a frame before it is kept: a label the cameras' detectors use, such as `"person"`. Only frames a detector has looked through are kept then: with one that reads still frames, none from a walk. |
+| `blur` | none | What is blurred past recognition in a frame before it is kept: a label the cameras' detectors use, in any case, such as `"person"`. Only frames a detector has looked through are kept then: with one that reads still frames, none from a walk. |
 
 ### `[segment]`
 
@@ -488,8 +490,9 @@ means = [{ below = 1.1, says = "stopped on something" }, { from = 1.1, says = "c
 Missions are kept in a ledger in the robot's memory. The card shows how each step went before, and
 `recall`, the Library tab and `nervros-cli missions` read the ledger. The memory is one SQLite file
 per robot in the state directory, `memory/<robot>.sqlite3`: the ledger, what was said, what a
-camera's model saw, where the robot stood, and the operator's notes. It keeps 180 days. What the
-world model knows of the past stays there and is asked for when it is needed.
+camera's model saw, where the robot stood, and the operator's rules and notes. Rules and notes stay
+until they are removed or run out, the rest for 180 days. What the world model knows of the past
+stays there and is asked for when it is needed.
 
 A run the robot or the executor ended, rather than the plan, is kept with its fault: the robot could
 not move, the deadman stopped it, the executor shut down or restarted, a skill's server was not up,
@@ -687,8 +690,9 @@ is asked, so it says what the arm's lengths and limits allow, not what stands in
   front of work surfaces, and "from the desk's corner" is a plan.
 - When a walk ends where the next step's hand does not get to its thing, its checkpoint fails, and the
   model plans the rest from there.
-- It needs `[mission.checks] arm`, the argument that names a skill's hand. A robot without MoveIt, and
-  things the world model does not hold, are not judged.
+- It needs `[mission.checks] arm`, the argument that names a skill's hand, and an SRDF arm group with
+  the hand's name in its own, or the only one that `[mission] hands` leaves for it. A robot without
+  MoveIt, and things the world model does not hold, are not judged.
 
 | Key | Default | |
 |---|---|---|

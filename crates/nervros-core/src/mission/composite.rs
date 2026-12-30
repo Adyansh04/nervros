@@ -8,12 +8,14 @@
 //! process, inside their `Timeout`, `RetryUntilSuccessful` and `ForceSuccess`. What a step hands on
 //! goes into the arguments of the steps after it before they are sent.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use nervros_ros::{
     CancelFn, Frame, Goal, GoalResult, GoalStatus, Graph, GraphDetail, NodeEntities, Publisher,
@@ -24,7 +26,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::builtins::triple;
-use crate::integrations::{Control, Failed, NativeSkill};
+use crate::integrations::{Control, Failed, Goals, NativeSkill};
 use crate::profile::{MissionConfig, PlanChecks, TurnSkill, WalkSkill};
 
 /// The composite's own services, in place of the executor's.
@@ -276,6 +278,8 @@ pub(crate) struct Composite {
     inner: Arc<dyn RobotPort>,
     real: Option<MissionConfig>,
     natives: BTreeMap<String, Arc<dyn NativeSkill>>,
+    /// The goals the natives have open.
+    goals: Arc<Goals>,
     running: Arc<Mutex<Option<Running>>>,
     boot: String,
 }
@@ -296,9 +300,16 @@ impl Composite {
             inner,
             real,
             natives,
+            goals: Arc::default(),
             running: Arc::default(),
             boot: uuid::Uuid::new_v4().to_string(),
         }
+    }
+
+    /// With `goals`, where the natives keep the goals they have open.
+    pub(crate) fn with_goals(mut self, goals: Arc<Goals>) -> Self {
+        self.goals = goals;
+        self
     }
 
     /// The executor's catalog and the natives it does not have, as `GetCatalog` answers.
@@ -335,7 +346,9 @@ impl Composite {
         if let Some(skills) = catalog["skills"].as_array_mut() {
             let answers = self.real.as_ref().is_some_and(|r| r.checkpoint.is_some());
             for skill in skills.iter_mut() {
-                skill["checkpoint"] = json!(answers);
+                // One the executor says needs none gets none.
+                let wanted = skill["checkpoint"].as_bool().unwrap_or(true);
+                skill["checkpoint"] = json!(answers && wanted);
             }
             for (name, native) in &self.natives {
                 if !has.contains(name) {
@@ -771,6 +784,7 @@ impl Composite {
             inner: Arc::clone(&self.inner),
             real: self.real.clone(),
             running: Arc::clone(&self.running),
+            goals: Arc::clone(&self.goals),
             feedback: feedback_tx,
             ctl: Control {
                 stop: stop_rx,
@@ -853,19 +867,51 @@ fn unbind(xml: &str, inside: &BTreeSet<&str>) -> String {
     out
 }
 
+/// The executor's feedback on its stretch as the whole mission's, which began `offset` s before it
+/// and has handed on `outputs` so far.
+fn passed_on(mut fb: Value, offset: f64, outputs: &Map<String, Value>) -> Value {
+    fb["elapsed_s"] = json!(offset + fb["elapsed_s"].as_f64().unwrap_or(0.0));
+    if !outputs.is_empty() {
+        let own = fb["outputs_json"].as_str().unwrap_or("{}");
+        let mut all = outputs.clone();
+        if let Ok(Value::Object(own)) = serde_json::from_str(own) {
+            all.extend(own);
+        }
+        fb["outputs_json"] = json!(Value::Object(all).to_string());
+    }
+    fb
+}
+
 fn diagnostics(message: &str) -> String {
     json!([{"code": "BAD_STRUCTURE", "line": 0, "node": "", "message": message}]).to_string()
 }
 
-/// One mission the composite runs.
-/// The base a native walk borrowed, given back when it drops: however the step ends, a stop and
-/// a timeout included.
+/// The base a native walk borrowed.
 struct LentBase {
     robot: Arc<dyn RobotPort>,
     service: String,
-    /// The requests that keep it and give it back.
+    /// The requests that keep it and give it back; the second is null once it was sent.
     again: Value,
     back: Value,
+    goals: Arc<Goals>,
+    /// The goals that were open before the walk sent any.
+    others: HashSet<uuid::Uuid>,
+}
+
+impl LentBase {
+    /// Gives it back once no goal of the walk drives it any more, and ends with the answer: one
+    /// that ran out of time moves the robot until its server has taken the cancel.
+    fn give_back(&mut self) -> impl Future<Output = ()> + Send + use<> {
+        let (robot, goals) = (Arc::clone(&self.robot), Arc::clone(&self.goals));
+        let (service, back) = (self.service.clone(), self.back.take());
+        let others = std::mem::take(&mut self.others);
+        async move {
+            goals.settled(&others).await;
+            if let Err(e) = robot.call(&service, LEND_TYPE, back, CALL_WAIT).await {
+                tracing::warn!(error = %e, "the base was not given back");
+            }
+        }
+    }
 }
 
 /// Asks an executor to lend or take back what `request` names: why it did not, none when it did.
@@ -882,25 +928,28 @@ async fn lend(
 
 impl Drop for LentBase {
     fn drop(&mut self) {
-        let (robot, service, back) = (
-            Arc::clone(&self.robot),
-            std::mem::take(&mut self.service),
-            self.back.take(),
-        );
-        // Detached: the step has ended, and the executor takes the base back by itself once
-        // NervROS's heartbeat or the lend's limit runs out.
-        tokio::spawn(async move {
-            if let Err(e) = robot.call(&service, LEND_TYPE, back, CALL_WAIT).await {
-                tracing::warn!(error = %e, "the base was not given back");
-            }
-        });
+        // A walk that panicked has not given it back.
+        if !self.back.is_null() {
+            tokio::spawn(self.give_back());
+        }
     }
 }
 
+/// A native step as it runs.
+struct Motion<'m> {
+    native: &'m Arc<dyn NativeSkill>,
+    /// Its arguments, what earlier steps handed on filled in.
+    args: BTreeMap<String, String>,
+    /// The key each of its outputs is handed on under.
+    keys: BTreeMap<String, String>,
+}
+
+/// One mission the composite runs.
 struct Run {
     inner: Arc<dyn RobotPort>,
     real: Option<MissionConfig>,
     running: Arc<Mutex<Option<Running>>>,
+    goals: Arc<Goals>,
     feedback: mpsc::Sender<Value>,
     ctl: Control,
     goal: Value,
@@ -1067,9 +1116,8 @@ impl Run {
         let mut cancelled = false;
         let done = loop {
             tokio::select! {
-                Some(mut fb) = feedback.recv() => {
-                    fb["elapsed_s"] = json!(offset + fb["elapsed_s"].as_f64().unwrap_or(0.0));
-                    let _ = self.feedback.send(fb).await;
+                Some(fb) = feedback.recv() => {
+                    let _ = self.feedback.send(passed_on(fb, offset, outputs)).await;
                 }
                 r = &mut result => break r,
                 // At once for a stop that came while the goal was being sent.
@@ -1080,11 +1128,10 @@ impl Run {
                 }
             }
         };
-        while let Ok(Some(mut fb)) =
+        while let Ok(Some(fb)) =
             tokio::time::timeout(Duration::from_millis(50), feedback.recv()).await
         {
-            fb["elapsed_s"] = json!(offset + fb["elapsed_s"].as_f64().unwrap_or(0.0));
-            let _ = self.feedback.send(fb).await;
+            let _ = self.feedback.send(passed_on(fb, offset, outputs)).await;
         }
         if let Some(r) = crate::lock(&self.running).as_mut() {
             r.executor = None;
@@ -1178,6 +1225,32 @@ impl Run {
             Ok(lent) => lent,
             Err(why) => return Some(self.result(OUTCOME_FAILURE, &step.name, why, outputs)),
         };
+        let motion = Motion { native, args, keys };
+        let ended = self
+            .tries(step, &motion, timeout, base.as_ref(), outputs)
+            .await;
+        if let Some(mut base) = base {
+            // Detached, since the executor takes it back by itself once NervROS's heartbeat or the
+            // lend's limit runs out; but its next steps have to find it free. A stop waits for
+            // nothing.
+            let back = tokio::spawn(base.give_back());
+            if !self.ctl.stopped() {
+                let _ = tokio::time::timeout(CALL_WAIT, back).await;
+            }
+        }
+        ended
+    }
+
+    /// The runs of a native step, each within `timeout`, until one succeeds: the mission's result
+    /// when it ends on the step. What it hands on goes into `outputs`.
+    async fn tries(
+        &self,
+        step: &TreeStep,
+        motion: &Motion<'_>,
+        timeout: Duration,
+        base: Option<&LentBase>,
+        outputs: &mut Map<String, Value>,
+    ) -> Option<Value> {
         let mut last = Failed::default();
         let mut timed_out = false;
         for attempt in 0..step.attempts.max(1) {
@@ -1185,14 +1258,12 @@ impl Run {
                 break;
             }
             self.event(&step.name, 0, RUNNING).await;
-            let ran = self
-                .attempt(step, (native, &args), timeout, base.as_ref())
-                .await;
+            let ran = self.attempt(step, motion, timeout, base).await;
             timed_out = ran.is_err();
             match ran {
                 Ok(Ok(handed)) => {
                     for (port, value) in handed {
-                        if let Some(key) = keys.get(&port) {
+                        if let Some(key) = motion.keys.get(&port) {
                             outputs.insert(key.clone(), json!(value));
                         }
                     }
@@ -1260,7 +1331,7 @@ impl Run {
 
     /// The base, borrowed from the executor for a native step that moves it, when the executor
     /// lends: it then refuses teleop and a mission of its own, and ends the lend once the robot
-    /// can no longer walk. Given back when the guard drops.
+    /// can no longer walk.
     async fn lend_base(&self, skill: &Value, runs: Duration) -> Result<Option<LentBase>, String> {
         let walks = skill["resources"]
             .as_array()
@@ -1286,6 +1357,8 @@ impl Run {
             service,
             again: ask(true),
             back: ask(false),
+            goals: Arc::clone(&self.goals),
+            others: self.goals.ids(),
         }))
     }
 
@@ -1307,11 +1380,11 @@ impl Run {
     async fn attempt(
         &self,
         step: &TreeStep,
-        (native, args): (&Arc<dyn NativeSkill>, &BTreeMap<String, String>),
+        motion: &Motion<'_>,
         timeout: Duration,
         base: Option<&LentBase>,
     ) -> Result<Result<BTreeMap<String, String>, Failed>, ()> {
-        let run = native.run(args, &self.ctl);
+        let run = motion.native.run(&motion.args, &self.ctl);
         tokio::pin!(run);
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
@@ -1321,6 +1394,8 @@ impl Run {
         tick.tick().await;
         let mut again = tokio::time::interval(LEND_AGAIN);
         again.tick().await;
+        // Asked beside the step: a service that does not answer must not keep it from a pause.
+        let mut asking: Option<BoxFuture<'_, ()>> = None;
         loop {
             let too_long = paused_at.map_or_else(tokio::time::Instant::now, |at| at + MAX_PAUSE);
             tokio::select! {
@@ -1346,11 +1421,15 @@ impl Run {
                     self.still(&step.name).await;
                     self.stop_unless_free().await;
                 }
-                _ = again.tick() => {
-                    if let Some(base) = base {
-                        self.keep(base).await;
-                    }
+                _ = again.tick(), if asking.is_none() => {
+                    asking = base.map(|base| self.keep(base).boxed());
                 }
+                () = async {
+                    match asking.as_mut() {
+                        Some(asked) => asked.await,
+                        None => std::future::pending().await,
+                    }
+                } => asking = None,
             }
         }
     }

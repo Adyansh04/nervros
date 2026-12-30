@@ -3,7 +3,7 @@
 //! A skill's success says that its goal was reached, not that the world agrees: a hand closes on
 //! nothing, and a cup misses the table. After a step that should leave something behind, the tree
 //! waits at a `Checkpoint` (`super::plan` puts it there), and what is asked here is whether it did.
-//! What holds goes on, what plainly does not ends the mission there, for the model to plan the rest,
+//! What holds goes on, what plainly does not fails the step there, as a skill's own failure does,
 //! and what nobody can tell goes on and is said.
 
 use std::sync::Arc;

@@ -579,7 +579,7 @@ impl InspectObject {
                     object["label"].as_str().unwrap_or("thing")
                 )
             });
-            self.show(&mut out, jpeg, ask);
+            self.show(&mut out, jpeg, ask).await;
             out.message = format!("O{id}; the user sees the camera's view of it");
         } else {
             out.data["view"] = json!("canopy kept no view of it");
@@ -594,7 +594,7 @@ impl InspectObject {
         let jpeg = self.kept.as_ref()?.picture(&id).await?;
         let mut out = ToolOutcome::ok(json!({"id": id}));
         let ask = question.map(|q| format!("{q}\n\nThis is the camera's best view of {id}."));
-        self.show(&mut out, jpeg, ask);
+        self.show(&mut out, jpeg, ask).await;
         out.message = format!(
             "{id}; the user sees the camera's best view of it. find_objects has its label, size \
              and place"
@@ -603,14 +603,15 @@ impl InspectObject {
     }
 
     /// Puts a view into `out`: for the operator, and for the model with what to `ask` about it.
-    fn show(&self, out: &mut ToolOutcome, jpeg: Vec<u8>, ask: Option<String>) {
-        let size = image::ImageReader::new(std::io::Cursor::new(&jpeg))
-            .with_guessed_format()
-            .ok()
-            .and_then(|r| r.into_dimensions().ok())
-            .unwrap_or((0, 0));
-        // A view canopy kept from some earlier moment: no frame stamp to give it.
-        let snapshot = self.snapshots.store(jpeg.clone(), size, 0.0, Vec::new());
+    async fn show(&self, out: &mut ToolOutcome, jpeg: Vec<u8>, ask: Option<String>) {
+        // A view the world model kept from some earlier moment: no frame stamp to give it.
+        let snapshot = match self.snapshots.keep(jpeg.clone(), 0.0, Vec::new()).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                tracing::warn!(error = %e, "a kept view is no picture");
+                return;
+            }
+        };
         out.data["snapshot"] = json!(snapshot.id);
         out.images.push(snapshot.image.clone());
         out.sight = Some(Sight {
@@ -968,7 +969,8 @@ mod tests {
     #[async_trait]
     impl Pictures for OnlyO7 {
         async fn picture(&self, id: &str) -> Option<Vec<u8>> {
-            (id == "O7").then(|| vec![0xff, 0xd8, 0xff])
+            let view = image::RgbImage::new(16, 12);
+            (id == "O7").then(|| crate::vision::jpeg(&view).unwrap())
         }
     }
 

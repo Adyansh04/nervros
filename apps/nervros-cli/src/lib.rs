@@ -330,9 +330,10 @@ pub async fn run(cli: Cli) -> Result<()> {
             .await
         }
         #[cfg(feature = "ros")]
-        Command::Eval(args) => eval::run::eval(&cli.profile, args).await,
+        // On the heap: a run holds a whole suite with its agents.
+        Command::Eval(args) => Box::pin(eval::run::eval(&cli.profile, args)).await,
         #[cfg(feature = "ros")]
-        Command::Worth(args) => eval::worth::worth(&cli.profile, args).await,
+        Command::Worth(args) => Box::pin(eval::worth::worth(&cli.profile, args)).await,
         Command::Compare {
             before,
             after,

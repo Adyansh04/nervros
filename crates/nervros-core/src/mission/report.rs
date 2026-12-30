@@ -35,6 +35,8 @@ pub(super) struct Evidence<'a> {
     pub(super) changes: &'a [String],
     /// When the mission began, seconds on the robot's clock.
     pub(super) began_s: f64,
+    /// Whether it was for what the operator asked, whose failed missions are counted.
+    pub(super) asked: bool,
 }
 
 /// The history's newest events a world diff reads: room for the moves among what was only seen.
@@ -100,7 +102,7 @@ pub(super) fn should_have_left<'c>(
 
 impl Missions {
     /// Adds to `report` what failed, why, and what happened to its object; how many missions of the
-    /// request have failed, this one among them.
+    /// request have failed, this one among them, or 1 for one the operator did not ask for.
     fn say_failure(
         &self,
         report: &mut String,
@@ -110,10 +112,12 @@ impl Missions {
     ) -> usize {
         let (step, reason) = (ended.step.as_str(), ended.reason.as_str());
         let failed = compiled.steps.iter().find(|s| s.id == step);
-        let n = {
+        let n = if evidence.asked {
             let mut failures = lock(&self.run_failures);
             failures.push(failed.map_or_else(String::new, |s| failed_as(s, ended)));
             failures.len()
+        } else {
+            1
         };
         let what = failed.map_or_else(String::new, |s| format!(" {}", s.summary));
         // With no step named, the failure is the mission's as a whole.
@@ -204,7 +208,7 @@ impl Missions {
             next = if n > self.config.max_replans as usize {
                 "This request has failed too often: do not retry. Tell the operator what went \
                  wrong and what would help."
-            } else if n > self.replans() {
+            } else if evidence.asked && n > self.replans() {
                 if let Some(guard) = self.guard.get() {
                     guard.end_request(
                         "the operator said that a failure ends this, and it failed: tell them what \

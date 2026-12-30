@@ -121,13 +121,31 @@ impl WorldMemory {
         json!({"sec": sec, "nanosec": 0})
     }
 
-    /// The stamps of a period, zero for an end that is open.
-    fn stamps(&self, period: Period) -> (Value, Value) {
-        let end = |open: bool, at_s: f64| if open { json!({}) } else { self.stamp(at_s) };
-        (
-            end(period.from_s <= 0.0, period.from_s),
-            end(period.to_s >= Period::ALWAYS.to_s, period.to_s),
-        )
+    /// `at_s`, Unix seconds, on the robot's clock.
+    pub(crate) fn robot_s(&self, at_s: f64) -> f64 {
+        at_s + self.clock_ahead()
+    }
+
+    /// The stamps of a period, zero for an end that is open; none for one that was over before the
+    /// robot's clock began, as yesterday is to a simulator started today.
+    fn stamps(&self, period: Period) -> Option<(Value, Value)> {
+        let open = period.to_s >= Period::ALWAYS.to_s;
+        if !open && self.robot_s(period.to_s) < 1.0 {
+            return None;
+        }
+        let from = if self.robot_s(period.from_s) < 1.0 || period.from_s <= 0.0 {
+            json!({})
+        } else {
+            self.stamp(period.from_s)
+        };
+        Some((
+            from,
+            if open {
+                json!({})
+            } else {
+                self.stamp(period.to_s)
+            },
+        ))
     }
 
     /// A stamp of the robot's clock as Unix seconds.
@@ -215,7 +233,9 @@ impl WorldMemory {
     ///
     /// The profile names no such service, it did not answer, or it kept none.
     pub(crate) async fn view_of(&self, object: &str, period: Period) -> Result<View, String> {
-        let (since, until) = self.stamps(period);
+        let (since, until) = self
+            .stamps(period)
+            .ok_or("that was before the robot's clock began")?;
         self.view(json!({"object_id": object, "since": since, "until": until}))
             .await
     }
@@ -261,7 +281,9 @@ impl WorldMemory {
         period: Period,
     ) -> Result<Value, String> {
         let service = self.service(|w| w.search_views.as_ref(), "searches no pictures")?;
-        let (since, until) = self.stamps(period);
+        let (since, until) = self
+            .stamps(period)
+            .ok_or("that was before the robot's clock began, so it has no pictures of it")?;
         let request = json!({"query": query, "room": room, "since": since, "until": until,
                              "max_views": 0, "keep": true});
         let service = (service, WorldConfig::SEARCH_TYPE);
@@ -330,7 +352,9 @@ impl WorldMemory {
     pub(crate) async fn forget(&self, period: Period, room: &str) -> Result<u64, String> {
         let service = self.service(|w| w.forget_views.as_ref(), "forgets no pictures")?;
         let everything = period == Period::ALWAYS && room.is_empty();
-        let (since, until) = self.stamps(period);
+        let Some((since, until)) = self.stamps(period) else {
+            return Ok(0);
+        };
         let request = json!({"room": room, "since": since, "until": until,
                              "everything": everything});
         let service = (service, WorldConfig::FORGET_TYPE);

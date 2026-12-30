@@ -15,13 +15,14 @@ use super::clock::{self, Period};
 use super::recall::{room_name, rooms_of};
 use super::world::{SEARCH_WAIT, Verdict, View};
 use crate::mission::check::{Observed, object};
-use crate::text;
+use crate::mission::thing_at;
 use crate::tools::{Assessment, Risk, Tool, ToolOutcome, ToolSpec, world_label};
 use crate::vision::{Instance, SnapshotStore};
+use crate::{given, text};
 
 /// What a find in an old picture is worth.
-const SEEN_THEN: &str =
-    "it stood there when the picture was taken; only a look says whether it still does";
+const SEEN_THEN: &str = "it stood there when the picture was taken; only a look says whether it \
+                         still does, from where `walk_to` takes the robot";
 /// The most finds and changes one answer names.
 const MOST_LINES: usize = 12;
 /// The most finds or changes that come with pictures.
@@ -54,11 +55,6 @@ pub(crate) fn tools(records: &Arc<Records>, snapshots: &Arc<SnapshotStore>) -> V
     tools
 }
 
-/// The given text argument, or none for an empty one.
-fn given<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    Some(text(args, key).trim()).filter(|t| !t.is_empty())
-}
-
 /// The one room `place` names, by its id.
 fn one_room(place: &str, records: &Records, seen: &Observed) -> Result<String, String> {
     let mut ids = rooms_of(place, records, seen)?.into_iter();
@@ -82,6 +78,29 @@ fn place_said(seen: &Observed, room: &str, support: &str) -> String {
         let _ = write!(said, "{comma}on {} {support}", text(on, "label"));
     }
     said
+}
+
+/// Where a find in an old picture stood, and what to walk to for a look at it: what it stood on, else
+/// the thing the map has there, else the room.
+fn stood_at<'s>(seen: &'s Observed, find: &'s Value) -> (String, &'s str) {
+    let (room, support) = (text(find, "room_id"), text(find, "support_id"));
+    let mut said = place_said(seen, room, support);
+    if !support.is_empty() {
+        return (said, support);
+    }
+    let (x, y) = (&find["position"]["x"], &find["position"]["y"]);
+    let point = x.as_f64().zip(y.as_f64());
+    let Some(thing) = point.and_then(|at| thing_at(&seen.objects, at)) else {
+        return (said, room);
+    };
+    let comma = if said.is_empty() { "" } else { ", " };
+    let _ = write!(
+        said,
+        "{comma}at {} {}",
+        text(thing, "label"),
+        text(thing, "id")
+    );
+    (said, text(thing, "id"))
 }
 
 /// Shows a kept view with `label` marked at `roi` on it, to the operator and the model.
@@ -161,8 +180,10 @@ impl SearchViews {
         let mut lines = Vec::new();
         for (i, find) in finds.iter().take(MOST_LINES).enumerate() {
             let at_s = world.unix_s(&find["view"]["stamp"]);
+            let (stood, walk_to) = stood_at(&seen, find);
             let mut line = json!({
-                "stood": place_said(&seen, text(find, "room_id"), text(find, "support_id")),
+                "stood": stood,
+                "walk_to": walk_to,
                 "seen": clock::said(at_s, crate::now_s()),
                 "in_pictures": find["views"],
                 "sure": rounded(&find["score"]),
@@ -495,10 +516,21 @@ impl TellPlace {
         // An id the model found for the operator's words is as good as the words.
         let label = object(&seen.objects, thing).map(|o| text(o, "label"));
         let said = label.map_or_else(|| thing.to_owned(), |label| format!("{label} {thing}"));
-        if !self.records.operator_said(&said).await? {
-            return Err(format!(
-                "the operator has said nothing of \"{said}\": only their own word is passed on"
-            ));
+        // Where it is must be their word too: a question about it, or a guess, is none.
+        let rooms = seen.rooms["rooms"].as_array().into_iter().flatten();
+        let mut there: Vec<String> = rooms
+            .filter(|r| !room.is_empty() && text(r, "id") == room)
+            .map(|r| format!("{room} {}", crate::room_label(r).unwrap_or_default()))
+            .collect();
+        if let Some(on) = object(&seen.objects, &support) {
+            there.push(format!("{support} {}", text(on, "label")));
+        }
+        for said in std::iter::once(said).chain(there) {
+            if !self.records.operator_said(&said).await? {
+                return Err(format!(
+                    "the operator has said nothing of \"{said}\": only their own word is passed on"
+                ));
+            }
         }
         let told = json!({
             "object_id": if label.is_some() { thing } else { "" },

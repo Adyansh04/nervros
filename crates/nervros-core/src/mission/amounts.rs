@@ -106,7 +106,7 @@ impl Unit {
     }
 
     /// `value` as the operator reads it.
-    fn said(self, value: f64) -> String {
+    pub(super) fn said(self, value: f64) -> String {
         let value = (value.abs() * 100.0).round() / 100.0;
         match self {
             Self::Metres => format!("{value} m"),
@@ -224,7 +224,7 @@ fn amounts(words: &[String]) -> Vec<(f64, Unit)> {
 }
 
 /// The number at word `i`, a compound such as "forty five" read whole, and the word after it.
-fn number(words: &[String], i: usize) -> Option<(f64, usize)> {
+pub(crate) fn number<W: AsRef<str>>(words: &[W], i: usize) -> Option<(f64, usize)> {
     const TENS: [(&str, f64); 8] = [
         ("twenty", 20.0),
         ("thirty", 30.0),
@@ -235,24 +235,31 @@ fn number(words: &[String], i: usize) -> Option<(f64, usize)> {
         ("eighty", 80.0),
         ("ninety", 90.0),
     ];
-    const MORE: [(&str, f64); 8] = [
+    const MORE: [(&str, f64); 15] = [
+        ("zero", 0.0),
         ("six", 6.0),
         ("seven", 7.0),
         ("eight", 8.0),
         ("nine", 9.0),
         ("eleven", 11.0),
         ("twelve", 12.0),
+        ("thirteen", 13.0),
+        ("fourteen", 14.0),
         ("fifteen", 15.0),
+        ("sixteen", 16.0),
+        ("seventeen", 17.0),
+        ("eighteen", 18.0),
+        ("nineteen", 19.0),
         ("hundred", 100.0),
     ];
     let read = |table: &[(&str, f64)], i: usize| {
-        let word = words.get(i)?;
-        table.iter().find(|(w, _)| w == word).map(|(_, n)| *n)
+        let word = words.get(i)?.as_ref();
+        table.iter().find(|(w, _)| *w == word).map(|(_, n)| *n)
     };
-    let small = |i: usize| read(&MORE, i).or_else(|| amount(words.get(i)?));
+    let small = |i: usize| read(&MORE, i).or_else(|| amount(words.get(i)?.as_ref()));
     if let Some(tens) = read(&TENS, i) {
         return Some(match small(i + 1).filter(|n| (1.0..10.0).contains(n)) {
-            Some(ones) if !matches!(words[i + 1].as_str(), "a" | "an") => (tens + ones, i + 2),
+            Some(ones) if !matches!(words[i + 1].as_ref(), "a" | "an") => (tens + ones, i + 2),
             _ => (tens, i + 1),
         });
     }
@@ -261,30 +268,36 @@ fn number(words: &[String], i: usize) -> Option<(f64, usize)> {
 
 /// The amounts a plan may use: what the operator said, and what tools measured for the request.
 pub(super) struct Given {
+    /// The request's words.
     words: Vec<String>,
     said: Vec<(f64, Unit)>,
+    /// What they said before it, for "again" and "now the same to the left".
+    earlier: Vec<(f64, Unit)>,
     measured: Vec<(f64, Unit)>,
 }
 
 impl Given {
-    /// All the operator `said` in this session, and the `results` of the request's tool calls.
-    pub(super) fn new(said: &str, results: &[Arc<Value>]) -> Self {
-        let words = words(said);
+    /// What the operator's `request` says, all they were `heard` to say in this session, and the
+    /// `results` of the request's tool calls.
+    pub(super) fn new(request: &str, heard: &str, results: &[Arc<Value>]) -> Self {
+        let earlier = amounts(&words(heard));
+        let words = words(request);
         let mut measured = Vec::new();
         for result in results {
             measures(result, Unit::Plain, &mut measured);
         }
         Self {
             said: amounts(&words),
+            earlier,
             words,
             measured,
         }
     }
 
-    /// Whether `value` for argument `arg` was given: an amount the operator said, a part of it (a
-    /// long walk takes several steps) or a few times it; what a tool measured, give or take an
-    /// amount they said ("half a metre before the wall"). Words that leave it to the robot, as "a
-    /// little" or "until you see it", give it too.
+    /// Whether `value` for argument `arg` was given: an amount the request says, a part of it (a
+    /// long walk takes several steps) or a few times it; the very amount said before; what a tool
+    /// measured, give or take an amount they said ("half a metre before the wall"). Words that
+    /// leave it to the robot, as "a little" or "until you see it", give it too.
     pub(super) fn covers(&self, arg: &Arg, value: f64) -> bool {
         let value = value.abs();
         let is = |amount: f64| (value - amount).abs() <= 0.02 * amount.abs().max(0.05);
@@ -308,7 +321,11 @@ impl Given {
                     .clone()
                     .any(|(amount, _)| is(measure.abs() - amount) || is(measure.abs() + amount))
         });
-        from_words || from_tools || left_to_the_robot(&self.words, unit, value)
+        let mut earlier = self.earlier.iter().filter(|(_, u)| *u == unit);
+        from_words
+            || from_tools
+            || earlier.any(|(amount, _)| is(*amount))
+            || left_to_the_robot(&self.words, unit, value)
     }
 }
 
@@ -368,6 +385,11 @@ fn left_to_the_robot(words: &[String], unit: Unit, value: f64) -> bool {
         || (LITTLE.iter().any(|w| has(w)) && value <= unit.a_little())
 }
 
+/// Whether `text` says an amount of anything.
+pub(super) fn any(text: &str) -> bool {
+    !amounts(&words(text)).is_empty()
+}
+
 /// The one amount for `arg` in an answer such as "half a metre" or "2", if it is one.
 pub(super) fn answered(answer: &str, arg: &str) -> Option<f64> {
     let unit = Unit::of(arg);
@@ -405,7 +427,7 @@ mod tests {
 
     #[test]
     fn an_amount_nobody_gave_is_told_from_one_somebody_did() {
-        let gave = |said: &str, arg: &Arg, value: f64| Given::new(said, &[]).covers(arg, value);
+        let gave = |said: &str, arg: &Arg, value: f64| Given::new(said, "", &[]).covers(arg, value);
         let metres = |said: &str, value: f64| gave(said, &arg("distance_m"), value);
         assert!(!metres("Walk forward", 1.0));
         assert!(!metres("Walk to the kitchen, then a metre", 3.5));
@@ -426,12 +448,25 @@ mod tests {
     }
 
     #[test]
+    fn what_was_said_before_gives_the_very_amount_and_no_more() {
+        let given = |request: &str, heard: &str, value: f64| {
+            Given::new(request, heard, &[]).covers(&arg("distance_m"), value)
+        };
+        let before = "Walk two metres forward";
+        assert!(given("And the same back", before, -2.0));
+        assert!(!given("Walk back", before, -1.0), "a part of it");
+        assert!(!given("Walk back", before, -4.0), "twice it");
+        let left = "step back until you see the table";
+        assert!(given(left, "", 0.7) && !given("Walk forward", left, 0.7));
+    }
+
+    #[test]
     fn what_a_tool_measured_is_given_too() {
         let scan = Arc::new(serde_json::json!({
             "message": "0.41 m from the desk",
             "data": {"ahead_m": 1.8, "x": 2.6, "doors": [{"bearing_deg": -37.0}]},
         }));
-        let given = Given::new("stop half a metre before the wall", &[scan]);
+        let given = Given::new("stop half a metre before the wall", "", &[scan]);
         let metres = |value: f64| given.covers(&arg("distance_m"), value);
         assert!(metres(1.8) && metres(1.3) && metres(0.41));
         assert!(!metres(2.6), "a coordinate is no distance");

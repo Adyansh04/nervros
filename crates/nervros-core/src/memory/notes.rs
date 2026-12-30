@@ -109,8 +109,12 @@ impl Notebook {
             let mut db = store.db();
             let tx = db.transaction()?;
             for n in &old {
+                // Another note may have its number by now: then it gets one of its own.
                 tx.execute(
-                    "INSERT OR IGNORE INTO notes (id, at, text, applies) VALUES (?1, ?2, ?3, '')",
+                    "INSERT INTO notes (id, at, text, applies)
+                     SELECT CASE WHEN EXISTS (SELECT 1 FROM notes WHERE id = ?1) THEN NULL ELSE ?1 END,
+                            ?2, ?3, ''
+                     WHERE NOT EXISTS (SELECT 1 FROM notes WHERE id = ?1 AND text = ?3)",
                     params![n.id, n.at, n.text],
                 )?;
             }
@@ -386,8 +390,17 @@ impl MemoryTool {
         };
         let replaces = number(&args["replaces"]);
         let note = self.notebook.check(&note, replaces)?;
-        // What takes another's place holds as long as that one did.
-        let ends = note.until.is_some() || replaces.is_some();
+        // The operator's own click is their word.
+        if args["by"] == "operator" {
+            return Ok((note, replaces));
+        }
+        // What takes another's place holds as long as that one did, and what the operator gave an
+        // end holds until then.
+        let theirs = match args["until"].as_str().filter(|_| note.until.is_some()) {
+            Some(until) => self.journal.operator_said(until, super::SAID_S),
+            None => Ok(false),
+        };
+        let ends = replaces.is_some() || theirs.map_err(|e| e.to_string())?;
         self.journal
             .may_keep(&note.text, ends)
             .map_err(|e| e.to_string())??;
@@ -403,6 +416,16 @@ fn number(value: &Value) -> Option<u32> {
 impl Tool for MemoryTool {
     fn spec(&self) -> Cow<'_, ToolSpec> {
         Cow::Borrowed(&self.spec)
+    }
+
+    /// What the operator keeps themselves, as a fix they accept, need not be in their words.
+    async fn assess_operator(&self, mut args: Value) -> Option<Result<Assessment, ToolOutcome>> {
+        args["by"] = json!("operator");
+        let assessed = self.assess(&args).await?;
+        Some(assessed.map(|a| Assessment {
+            args: Some(args),
+            ..a
+        }))
     }
 
     async fn assess(&self, args: &Value) -> Option<Result<Assessment, ToolOutcome>> {
@@ -488,6 +511,7 @@ impl Tool for MemoryTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::Status;
 
     fn note(text: &str) -> Note {
         Note {
@@ -584,6 +608,37 @@ mod tests {
         assert!(!file.exists());
         let next = notebook.remember(&note("Another."), None).unwrap();
         assert_eq!(next.id, 4);
+
+        // Its number may be another's by now, and what is there already is not taken twice.
+        let store = Store::in_memory().unwrap();
+        let there = in_store(Arc::clone(&store), None);
+        there.remember(&note("The lift is slow."), None).unwrap();
+        let old = r#"[{"id": 1, "text": "The door sticks.", "at": 1700000000},
+                      {"id": 1, "text": "The lift is slow.", "at": 1700000000}]"#;
+        std::fs::write(&file, old).unwrap();
+        let notebook = in_store(store, Some(&file));
+        let kept: Vec<(u32, String)> = notebook
+            .current()
+            .into_iter()
+            .map(|n| (n.id, n.text))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (1, "The lift is slow.".to_owned()),
+                (2, "The door sticks.".to_owned())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn what_the_operator_keeps_by_a_click_need_not_be_in_their_words() {
+        let tool = tool(notebook(), "Why did the pick fail?");
+        let fix = json!({"action": "remember", "text": "The red mug slips: use the left hand."});
+        assert!(tool.assess(&fix).await.unwrap().is_err(), "the model's");
+        let accepted = tool.assess_operator(fix).await.unwrap().unwrap();
+        let kept = tool.call(accepted.args.unwrap()).await;
+        assert_eq!(kept.status, Status::Succeeded, "{}", kept.message);
     }
 
     #[tokio::test]

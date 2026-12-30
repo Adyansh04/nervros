@@ -1,7 +1,7 @@
 //! Whether the operator means something to be kept: in their own words, and for more than this
 //! once. "With the left hand" corrects what is being done; "always with the left hand" is a rule;
-//! "just this time" is neither. A model asked to tell these apart keeps what it should not in a
-//! quarter of cases, so code reads the words.
+//! "just this time" is neither. A model asked to tell these apart keeps too much, so code reads
+//! the words.
 
 use super::journal::{Entry, Who};
 use crate::mission::check::content_words;
@@ -67,14 +67,18 @@ fn holds(said: &str, phrases: &[&str]) -> bool {
 /// What the operator says yes to in answering a question, and their answer; a no takes the
 /// question's words with it. None for what answers no question.
 fn agreed(text: &str) -> Option<&str> {
-    const NO: [&str; 6] = ["no", "nope", "not", "don't", "never mind", "rather not"];
+    const NO: [&str; 7] = [
+        "no",
+        "nope",
+        "not",
+        "don't",
+        "do not",
+        "never mind",
+        "rather not",
+    ];
     let (answer, _) = text.split_once(" (asked: ")?;
-    let first = answer
-        .split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .next()
-        .unwrap_or_default()
-        .to_lowercase();
-    Some(if NO.contains(&first.as_str()) {
+    // "Just this once" is no yes to "should I always".
+    Some(if holds(answer, &NO) || holds(answer, &ONCE) {
         answer
     } else {
         text
@@ -205,6 +209,8 @@ mod tests {
         };
         assert!(answered("Yes, please"));
         assert!(!answered("No, only now"));
+        assert!(!answered("Just this once"));
+        assert!(!answered("Rather not, please"));
         let after = said(&["Mugs go on the tray.", "Remember that."]);
         assert!(to_keep(&after, "Mugs go on the tray.", false).is_ok());
         let which = |message: &str| {

@@ -50,7 +50,7 @@ a Unitree G1 stack on ROS 2 Lyrical. It is in early development.
 | "Tell me if the camera drops below 5 Hz" | Runs watches, live plots and schedules in the background. It also reads topics, TF, parameters and logs, as `ros2` does. | [Keeping an eye on it](docs/guide.md#keeping-an-eye-on-it) |
 | "Tell me when the camera shows a red mug", "When did the mug leave the table?" | Watches a camera with a vision model, and finds the moment in the frames the cameras kept. | [Waiting for what a camera shows](docs/guide.md#waiting-for-what-a-camera-shows) |
 | "Check on the living room and the bedroom", "How did today go?" | Makes a round of rooms, looks around in each, and reports what it saw and what moved; sums up the day. | [A patrol and the digest](docs/guide.md#a-patrol-and-the-digest) |
-| "What did I tell you about the plumber?", "What happened in the kitchen yesterday afternoon?", "Forget today" | Remembers what was said, done and seen, with time, place and pictures, across restarts; answers in order and tells what is no longer so; deletes a time or a room for good. | [Asking about the past](docs/guide.md#asking-about-the-past) |
+| "What did I tell you about the plumber?", "What happened in the kitchen yesterday afternoon?", "Forget today" | Remembers what was said, done and seen, with time, place and pictures, across restarts; answers in order and tells what is no longer so; deletes a time, or the pictures of a room, for good. | [Asking about the past](docs/guide.md#asking-about-the-past) |
 | "Why did that fail?" | A failed mission, a quiet camera or a stopped node opens an incident by itself. NervROS checks the robot's last minutes against playbooks of known faults and names the likely cause and the fix. "Remember this" keeps a new finding as a playbook. | [When something goes wrong](docs/guide.md#when-something-goes-wrong) |
 | A step that keeps failing | Proposes a lasting fix, a note, a keep-out zone or a parameter, for you to accept or dismiss. | [Proposed fixes](docs/guide.md#proposed-fixes) |
 | "Explore the building" | Explores until the camera has seen every room, mapping as it goes. You fix mistakes by chat or in the world editor. | [Mapping a new building](docs/guide.md#mapping-a-new-building) |
@@ -114,10 +114,10 @@ plotted. Waits and walks are sped up.*
 3. **Anything that moves the robot is a mission.** The agent plans with the robot's own skills,
    NervROS compiles the plan to a behaviour tree, the robot's executor checks it, and you approve
    it. Where only you know, which of two mugs or how far, it asks before it plans on.
-4. **The executor runs it**, and each step is checked as it ends: a hand that closed on nothing ends
-   the mission there, with what the robot measured. Standard Nav2 and MoveIt motions the executor
-   has no skill for, NervROS runs itself in the same mission. The agent then tells you how it went,
-   checked against the world model and the camera.
+4. **The executor runs it.** One that can wait after a step has each checked as it ends: a hand that
+   closed on nothing ends the mission there, with what the robot measured. Standard Nav2 and MoveIt
+   motions the executor has no skill for, NervROS runs itself in the same mission. The agent then
+   tells you how it went, checked against the world model and the camera.
 
 Nothing in NervROS is robot-specific. One [profile](docs/profile.md) names the robot's topics,
 services, cameras, skills and limits, and the robot runs missions through a short

@@ -931,6 +931,7 @@ impl Profile {
             sent.extend([m.execute.as_str(), &m.validate, &m.catalog, &m.stop]);
             let optional = [
                 &m.pause,
+                &m.checkpoint,
                 &m.preview,
                 &m.define_skill,
                 &m.forget_skill,
@@ -1035,6 +1036,16 @@ impl Profile {
                  it hears no heartbeat from"
                     .to_owned(),
             ));
+        }
+        for signal in self.mission.iter().flat_map(|m| &m.signals) {
+            let bounds = signal.means.iter().flat_map(|m| [m.from, m.below]);
+            let mut numbers = bounds.flatten().chain([signal.scale]);
+            if !numbers.all(f64::is_finite) {
+                return Err(ProfileError::Invalid(format!(
+                    "[[mission.signal]] `{}`: scale, from and below are finite numbers",
+                    signal.name
+                )));
+            }
         }
         Ok(())
     }

@@ -5,6 +5,7 @@
 //! plan waits for them. Their answer goes into the plan without another model call where it can.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use serde_json::Value;
 
@@ -42,6 +43,18 @@ impl Unsaid {
     fn total(&self) -> f64 {
         self.steps.iter().map(|(_, value)| value).sum()
     }
+}
+
+/// An amount of a request's plans that the operator was asked for.
+#[derive(Debug, Clone)]
+pub(super) struct Settled {
+    arg: String,
+    /// The steps with it, in words.
+    said: String,
+    /// How far they go in all.
+    amount: f64,
+    /// The question and its answer.
+    answer: String,
 }
 
 /// What the operator's words make of a thing a plan names, by its id or by what it is.
@@ -104,6 +117,12 @@ impl Missions {
             let thing = match meant {
                 Meant::This(thing) => thing,
                 Meant::OneOf(called, things) => {
+                    // They have said which in words of their own: it is the one the model took.
+                    let took = things.iter().find(|t| text(t, "id") == chosen);
+                    if let Some(thing) = took.filter(|_| lock(&self.told).contains(&called)) {
+                        lock(&self.meant).insert(text(thing, "id").to_owned());
+                        continue;
+                    }
                     let labels = told_apart(&things, seen);
                     let choices = labels.iter().zip(&things).map(|(label, thing)| Choice {
                         label: label.clone(),
@@ -120,11 +139,15 @@ impl Missions {
                     let answered = labels.iter().zip(&things).find(|(label, thing)| {
                         **label == answer || text(thing, "id") == answer.trim()
                     });
-                    answered.ok_or_else(|| said_instead(&answer))?.1
+                    let Some((_, thing)) = answered else {
+                        lock(&self.told).insert(called);
+                        return Err(said_instead(&answer));
+                    };
+                    thing
                 }
             };
             lock(&self.meant).insert(text(thing, "id").to_owned());
-            swap(&mut plan.steps, seen, &chosen, thing);
+            swap(&mut plan.steps, catalog, seen, (&chosen, thing));
         }
         Ok(())
     }
@@ -152,10 +175,19 @@ impl Missions {
         let mut changed = false;
         for unsaid in self.amounts_unsaid(plan, catalog) {
             let total = unsaid.total();
-            let amount = if let Some(usual) = unsaid.usual {
+            let unit = Unit::of(&unsaid.arg);
+            let known = self.answered(&unsaid.arg, &unsaid.said);
+            let amount = if let Some(known) = known {
+                answers.push(known.answer);
+                known.amount
+            } else if let Some(usual) = unsaid.usual {
+                answers.push(format!(
+                    "{} nobody said, so the usual {}",
+                    unit.question(&unsaid.arg, &unsaid.said),
+                    unit.said(usual)
+                ));
                 usual
             } else {
-                let unit = Unit::of(&unsaid.arg);
                 let choices = unit.choices(total).into_iter().map(|label| Choice {
                     label,
                     ..Choice::default()
@@ -168,7 +200,15 @@ impl Missions {
                 };
                 let answer = asks.ask(question).await.ok_or_else(unanswered)?;
                 answers.push(format!("{text} {answer}"));
-                amounts::answered(&answer, &unsaid.arg).ok_or_else(|| said_instead(&answer))?
+                let amount =
+                    amounts::answered(&answer, &unsaid.arg).ok_or_else(|| said_instead(&answer))?;
+                lock(&self.settled).push(Settled {
+                    arg: unsaid.arg.clone(),
+                    said: unsaid.said.clone(),
+                    amount,
+                    answer: format!("{text} {answer}"),
+                });
+                amount
             };
             for (at, value) in &unsaid.steps {
                 // Several moves share the amount as the plan had them share it.
@@ -192,10 +232,17 @@ impl Missions {
         lock(&self.meant).extend(named);
     }
 
-    /// The amounts of `plan` that no operator, tool, catalog default or earlier step gave, moves of
-    /// one kind the same way together.
+    /// What the operator answered for this amount of the request's plans, when they were asked.
+    fn answered(&self, arg: &str, said: &str) -> Option<Settled> {
+        let settled = lock(&self.settled);
+        let known = settled.iter().find(|s| s.arg == arg && s.said == said);
+        known.cloned()
+    }
+
+    /// The amounts of `plan` that no operator, tool, catalog default or earlier step gave, or that
+    /// the operator was asked for, moves of one kind the same way together.
     fn amounts_unsaid(&self, plan: &Plan, catalog: &Catalog) -> Vec<Unsaid> {
-        let given = Given::new(&lock(&self.heard), &lock(&self.results));
+        let given = Given::new(&self.request(), &lock(&self.heard), &lock(&self.results));
         let mut out: Vec<Unsaid> = Vec::new();
         for (at, step) in plan.steps.iter().enumerate() {
             let Some(skill) = catalog.skill(&step.skill) else {
@@ -206,10 +253,11 @@ impl Missions {
                 let Some(value) = in_plan.and_then(number) else {
                     continue;
                 };
-                if given.covers(arg, value) {
+                let said = in_words(step, &arg.name);
+                // Their answer stands, whatever the next plan says.
+                if given.covers(arg, value) && self.answered(&arg.name, &said).is_none() {
                     continue;
                 }
-                let said = in_words(step, &arg.name);
                 let alike = out.iter_mut().find(|u| {
                     u.arg == arg.name
                         && u.said == said
@@ -244,16 +292,11 @@ impl Missions {
         for step in &plan.steps {
             for arg in &step.args {
                 let named = arg.value.trim();
-                let names_a_thing = step.skill == super::catalog::GO_TO_PLACE
-                    || catalog
-                        .skill(&step.skill)
-                        .and_then(|s| s.args.iter().find(|a| a.name == arg.name))
-                        .is_some_and(|a| a.is_world_id() || a.format == "id");
                 let told = known.contains(named) || out.iter().any(|(n, _)| n == named);
                 // A place or a room goes by its own name before any object does.
                 let elsewhere = crate::places::find(&seen.places, named).is_some()
                     || check::room_named(seen, named);
-                if !names_a_thing || told || elsewhere {
+                if !names_a_thing(&step.skill, &arg.name, catalog) || told || elsewhere {
                     continue;
                 }
                 if let Some(meant) = meant(&request, named, seen) {
@@ -264,13 +307,14 @@ impl Missions {
         out
     }
 
-    /// After a request has failed as often as it may: asks the operator what now, and says their
-    /// answer as if they had typed it.
+    /// After a request has failed as often as it may: asks the operator what now, and gives their
+    /// answer to the session as their own words.
     pub(super) fn ask_what_now(self: &Arc<Self>, ended: &Ended) {
         let (Some(asks), Some(session)) = (self.asks.get().cloned(), self.session.get().cloned())
         else {
             return;
         };
+        let me = Arc::clone(self);
         let question = Question {
             text: format!(
                 "It has failed {} times, last because {}. What now?",
@@ -285,9 +329,12 @@ impl Missions {
                 .to_vec(),
             why: Why::RetriesUsed,
         };
+        // On its own: the question outlives the mission it follows, and ends with its answer or
+        // the time an answer has.
         tokio::spawn(async move {
             if let Some(answer) = asks.ask(question).await {
-                session.send(Command::User(answer));
+                me.goes_on.store(true, Ordering::SeqCst);
+                session.send(Command::Begin(answer));
             }
         });
     }
@@ -330,8 +377,18 @@ fn in_words(step: &Step, but: &str) -> String {
     words
 }
 
-/// Puts `meant` where the steps have `chosen`, its label in place of the other's too.
-fn swap(steps: &mut [Step], seen: &Observed, chosen: &str, meant: &Value) {
+/// Whether an argument of a step names a thing by its id, rather than words to look for.
+fn names_a_thing(skill: &str, arg: &str, catalog: &Catalog) -> bool {
+    skill == super::catalog::GO_TO_PLACE
+        || catalog
+            .skill(skill)
+            .and_then(|s| s.args.iter().find(|a| a.name == arg))
+            .is_some_and(|a| a.is_world_id() || a.format == "id")
+}
+
+/// Puts `meant` where the steps have `chosen`: its id where they name a thing, and what it is
+/// called in place of what the other is, as in the words a detector looks for.
+fn swap(steps: &mut [Step], catalog: &Catalog, seen: &Observed, (chosen, meant): (&str, &Value)) {
     let was = check::object(&seen.objects, chosen);
     let called = |thing: &Value| {
         let name = text(thing, "name");
@@ -341,16 +398,19 @@ fn swap(steps: &mut [Step], seen: &Observed, chosen: &str, meant: &Value) {
             name.to_owned()
         }
     };
-    for arg in steps.iter_mut().flat_map(|s| &mut s.args) {
-        let value = arg.value.trim();
-        if value == chosen {
-            text(meant, "id").clone_into(&mut arg.value);
-        } else if was.is_some_and(|w| {
-            [text(w, "name"), text(w, "label")]
-                .iter()
-                .any(|n| !n.is_empty() && value.eq_ignore_ascii_case(n))
-        }) {
-            arg.value = called(meant);
+    for step in steps {
+        for arg in &mut step.args {
+            let value = arg.value.trim();
+            let words_for_it = was.is_some_and(|w| {
+                [text(w, "name"), text(w, "label")]
+                    .iter()
+                    .any(|n| !n.is_empty() && value.eq_ignore_ascii_case(n))
+            });
+            if value == chosen && names_a_thing(&step.skill, &arg.name, catalog) {
+                text(meant, "id").clone_into(&mut arg.value);
+            } else if value == chosen || words_for_it {
+                arg.value = called(meant);
+            }
         }
     }
 }
@@ -679,6 +739,25 @@ mod tests {
             2,
             "where it goes, not where it is"
         );
+    }
+
+    #[test]
+    fn the_thing_meant_goes_in_by_its_id_and_a_phrase_by_what_it_is() {
+        let catalog: Catalog = serde_json::from_value(json!({"catalog_version": "t", "skills": [
+            {"name": "PickObject", "max_duration_s": 60, "template": "PickObject", "args": [
+                {"name": "object_id", "type": "world_id"},
+                {"name": "phrase", "type": "string", "format": "phrase"}]}]}))
+        .unwrap();
+        let seen = seen();
+        let blue = check::object(&seen.objects, "O3").unwrap();
+        for chosen in ["red mug", "O1"] {
+            let step = json!({"skill": "PickObject", "args": [
+                {"name": "object_id", "value": chosen}, {"name": "phrase", "value": "red mug"}]});
+            let mut steps: Vec<Step> = vec![serde_json::from_value(step).unwrap()];
+            swap(&mut steps, &catalog, &seen, (chosen, blue));
+            let values: Vec<&str> = steps[0].args.iter().map(|a| a.value.as_str()).collect();
+            assert_eq!(values, ["O3", "blue mug"], "in place of {chosen}");
+        }
     }
 
     #[test]

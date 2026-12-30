@@ -24,9 +24,9 @@ use crate::mission::check::{
 use crate::mission::history::step_text;
 use crate::mission::ledger::MissionRecord;
 use crate::places::same_words;
-use crate::text;
 use crate::tools::{Risk, Tool, ToolOutcome, ToolSpec, from_world};
 use crate::vision::{Instance, Keyframe, SnapshotStore, millis};
+use crate::{given, text};
 
 /// What the operator said within this time may be what is being answered, s.
 const TURN_S: f64 = 600.0;
@@ -56,6 +56,8 @@ struct Moment {
     line: String,
     /// The objects it is about, by id.
     things: Vec<String>,
+    /// Words it is found by beside the line: a mission's request.
+    also: String,
     /// The agent's own words, which are worth less than what they were drawn from.
     own: bool,
 }
@@ -170,6 +172,7 @@ fn spoken(entry: &Entry) -> Moment {
         room: None,
         line,
         things: Vec::new(),
+        also: String::new(),
         own: entry.who == Who::Agent,
     }
 }
@@ -199,6 +202,7 @@ fn ran(m: &MissionRecord) -> Moment {
         room: None,
         line,
         things,
+        also: m.request.clone(),
         own: false,
     }
 }
@@ -209,6 +213,7 @@ fn went_wrong(i: &Incident) -> Moment {
         room: None,
         line: format!("incident {}: {}", i.id, i.headline()),
         things: Vec::new(),
+        also: String::new(),
         own: false,
     }
 }
@@ -229,6 +234,7 @@ fn noted(note: &Note, now_s: f64) -> Moment {
         room: None,
         line,
         things: Vec::new(),
+        also: String::new(),
         own: false,
     }
 }
@@ -256,6 +262,7 @@ fn happened(event: &Value, at_s: f64, seen: &Observed) -> Moment {
         room: (!room.is_empty()).then(|| room.to_owned()),
         line,
         things: vec![id.to_owned()],
+        also: String::new(),
         own: false,
     }
 }
@@ -304,15 +311,14 @@ fn place_of(moment: &Moment, stands: &[Stand], seen: &Observed) -> String {
 /// The rooms the robot was in, in turn, each from when to when: the newest [`MOST_ROOMS`].
 fn rooms_in_turn(stands: &[Stand], question: &Question<'_>, now_s: f64) -> Vec<String> {
     let mut turns: Vec<(&Stand, f64)> = Vec::new();
-    let there = stands
-        .iter()
-        .filter(|s| question.rooms.as_ref().is_none_or(|r| r.contains(&s.room)));
-    for stand in there {
+    for stand in stands {
         match turns.last_mut() {
             Some((first, until_s)) if first.room == stand.room => *until_s = stand.until_s,
             _ => turns.push((stand, stand.until_s)),
         }
     }
+    // Filtered after merging: two visits stay apart when another room lies between them.
+    turns.retain(|(s, _)| question.rooms.as_ref().is_none_or(|r| r.contains(&s.room)));
     let left_out = turns.len().saturating_sub(MOST_ROOMS);
     turns[left_out..]
         .iter()
@@ -378,7 +384,8 @@ impl Recall {
              words, `place` (a room). `then` lists it oldest first, each with its time and place: \
              that is the past, and a later line replaces an earlier one about the same. `now` is \
              how the things asked about stand now, and `you_were` the rooms the robot was in. \
-             Pictures from then come with it; to ask more of one, `look` with its snapshot.",
+             Pictures from then come with it; to ask more of one, `look` with its snapshot. With \
+             neither words, time nor place it is the last day.",
             json!({"type": "object", "properties": {
                 "query": {"type": "string", "description": "What it is about, such as \"red mug\", \"O12\" or \"plumber\". Leave it out for everything."},
                 "when": {"type": "string", "description": "Such as \"yesterday afternoon\", \"last 3 h\", \"monday\", \"today 14:00 to 16:00\". Leave it out for any time."},
@@ -397,8 +404,11 @@ impl Recall {
 
     async fn answer(&self, args: &Value) -> Result<ToolOutcome, String> {
         let now_s = crate::now_s();
-        let given = |key: &str| Some(text(args, key).trim()).filter(|t| !t.is_empty());
-        let (query, when, place) = (given("query"), given("when"), given("place"));
+        let (query, when, place) = (
+            given(args, "query"),
+            given(args, "when"),
+            given(args, "place"),
+        );
         let period = match when {
             Some(when) => clock::period(when, now_s)?,
             None if query.is_none() && place.is_none() => Period {
@@ -419,6 +429,8 @@ impl Recall {
             seen: &seen,
         };
         let events = self.world_events(query, &mut question).await;
+        let unheard = events.is_none() && self.records.world.has(|w| w.history.as_ref());
+        let events = events.unwrap_or_default();
         let stands = self
             .records
             .read(move |kept| kept.journal.stands(period))
@@ -444,6 +456,10 @@ impl Recall {
         }
         if left_out > 0 {
             out.data["left_out"] = json!(left_out);
+        }
+        if unheard {
+            out.data["not_asked"] =
+                json!("the world model did not answer: when things moved is missing here");
         }
         // Asked by the time alone, where the robot was is part of the answer.
         if when.is_some() && query.is_none() {
@@ -476,7 +492,12 @@ impl Recall {
     /// What the world model saw happen to the things asked about, or to anything in the place or
     /// time; the things `query` names go into the question. Of something asked about by time,
     /// where it was before then too.
-    async fn world_events(&self, query: Option<&str>, question: &mut Question<'_>) -> Vec<Moment> {
+    /// None when the world model did not answer.
+    async fn world_events(
+        &self,
+        query: Option<&str>,
+        question: &mut Question<'_>,
+    ) -> Option<Vec<Moment>> {
         let world = &self.records.world;
         if let Some(found) = query.and_then(|q| find_object(question.seen, &[q], Some(q))) {
             question.things.insert(text(found, "id").to_owned());
@@ -484,15 +505,13 @@ impl Recall {
         let since = if query.is_some() {
             0.0
         } else {
-            question.period.from_s.max(0.0)
+            world.robot_s(question.period.from_s).max(0.0)
         };
         let events = world
             .events(query.unwrap_or_default(), since, MOST_EVENTS)
             .await
-            .unwrap_or_else(|e| {
-                tracing::info!(error = %e, "no object history");
-                Vec::new()
-            });
+            .inspect_err(|e| tracing::info!(error = %e, "no object history"))
+            .ok()?;
         if query.is_some() {
             let ids = events.iter().map(|e| text(e, "id").to_owned());
             question.things.extend(ids);
@@ -510,7 +529,7 @@ impl Recall {
             }
         }
         before.append(&mut within);
-        before
+        Some(before)
     }
 
     /// What NervROS keeps itself of the question's time and thing.
@@ -538,7 +557,10 @@ impl Recall {
         all.extend(self.records.incidents.list().iter().map(went_wrong));
         let notes = self.records.kept.notebook.all();
         all.extend(notes.iter().map(|n| noted(n, now_s)));
-        all.retain(|m| period.holds(m.at_s) && question.is_about(&m.line, &m.things));
+        all.retain(|m| {
+            let said = format!("{} {}", m.line, m.also);
+            period.holds(m.at_s) && question.is_about(&said, &m.things)
+        });
         Ok(all)
     }
 

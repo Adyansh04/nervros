@@ -45,6 +45,9 @@ impl Store {
             tracing::warn!(error = %e, file = %old.display(), "the mission ledger stays where it was");
             return Self::with(Connection::open(old)?);
         }
+        if let Err(e) = keep_private(path) {
+            tracing::warn!(error = %e, file = %path.display(), "others may read the robot's memory");
+        }
         Self::with(Connection::open(path)?)
     }
 
@@ -79,6 +82,21 @@ impl Store {
                 Ok(r.get::<_, i64>(0)? == 0)
             })
     }
+}
+
+/// Makes the file at `path`, creating it when missing, one that only its owner reads: it holds what
+/// was said and where the robot was. SQLite gives what it writes beside it the same mode.
+fn keep_private(path: &Path) -> std::io::Result<()> {
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let file = open.mode(0o600).open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    open.open(path).map(|_| ())
 }
 
 /// Moves the database `from`, with what SQLite last wrote beside it, to `to`.
@@ -134,6 +152,24 @@ mod tests {
                 .is_ok()
         );
         assert!(old.exists(), "a memory of its own is never replaced");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_its_owner_reads_the_memory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.sqlite3");
+        // One of an earlier version, which everybody could read.
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let store = Store::open(&path, None).unwrap();
+        store.db().execute_batch("CREATE TABLE t (x)").unwrap();
+        for file in std::fs::read_dir(dir.path()).unwrap() {
+            let file = file.unwrap();
+            let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", file.path().display());
+        }
     }
 
     #[test]

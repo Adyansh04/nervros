@@ -250,10 +250,19 @@ pub struct Thing {
     pub id: String,
     /// Its name or label.
     pub name: String,
+    /// Everything the world model calls it, its name and its label, to find it by in words.
+    pub called: String,
     /// Where it is on the map, when known.
     pub xy: Option<(f64, f64)>,
     /// The room an object is in, by its id; empty when unknown, and for a room.
     pub room: String,
+}
+
+impl Thing {
+    /// Every word for it.
+    pub(super) fn words(&self) -> String {
+        format!("{} {}", self.name, self.called)
+    }
 }
 
 /// What exists when a plan is compiled, and the robot as it starts.
@@ -263,6 +272,8 @@ pub struct World {
     pub places: Vec<PlaceConfig>,
     /// Rooms, placed at their centroids.
     pub rooms: Vec<Thing>,
+    /// The room each named place is in, by the place's name and the room's id.
+    pub place_rooms: BTreeMap<String, String>,
     /// Objects.
     pub objects: Vec<Thing>,
     /// The robot on the map, when known.
@@ -290,7 +301,7 @@ impl World {
                     .objects
                     .iter()
                     .find(|o| o.id == *id)
-                    .map(|o| o.name.clone())
+                    .map(Thing::words)
                     .unwrap_or_default(),
             })
             .collect()
@@ -748,6 +759,8 @@ pub struct Compiled {
     pub concerns: Vec<String>,
     /// What the harness asked the operator about it, each with their answer, which is in it.
     pub answers: Vec<String>,
+    /// What the job that runs it has done before: a rule may want one thing before another.
+    pub(super) after: Vec<PlannedStep>,
     /// The hours at which a rule of the operator's forbids a step, by the step's id: read as the
     /// mission starts, for steps that begin while it runs.
     pub(super) forbidden: super::rules::Forbidden,
@@ -787,6 +800,16 @@ pub enum Author {
     /// A job the operator approved once, such as a program the model wrote: held to the model's
     /// rules, but a failed check is the job's to handle, not one of the model's attempts.
     Job,
+}
+
+/// The behaviour tree of a mission whose steps are `body`. No Timeout around the whole: the
+/// executor's watchdog is the mission's limit, and it does not count a pause, which a Timeout would.
+fn tree(body: &str) -> String {
+    format!(
+        "<root BTCPP_format=\"4\" main_tree_to_execute=\"Mission\">\n  \
+         <BehaviorTree ID=\"Mission\">\n    <Sequence name=\"mission\">\n\
+         {body}    </Sequence>\n  </BehaviorTree>\n</root>\n",
+    )
 }
 
 /// Compiles a plan.
@@ -882,13 +905,7 @@ pub fn compile(
     if !problems.is_empty() {
         return Err(problems);
     }
-    // No Timeout around the whole: the executor's watchdog is the mission's limit, and it does
-    // not count a pause, which a Timeout would.
-    let xml = format!(
-        "<root BTCPP_format=\"4\" main_tree_to_execute=\"Mission\">\n  \
-         <BehaviorTree ID=\"Mission\">\n    <Sequence name=\"mission\">\n\
-         {body}    </Sequence>\n  </BehaviorTree>\n</root>\n",
-    );
+    let xml = tree(&body);
     let sha256 = format!("{:x}", Sha256::digest(xml.as_bytes()));
     Ok(Compiled {
         plan: plan.clone(),
@@ -900,6 +917,7 @@ pub fn compile(
         goal: sim.end_state(),
         concerns: Vec::new(),
         answers: Vec::new(),
+        after: Vec::new(),
         forbidden: super::rules::Forbidden::new(),
     })
 }

@@ -13,6 +13,7 @@
 //! every check and Nav2's masks read that.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -25,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::memory::clock::Hours;
-use crate::mission::hands::Hands;
+use crate::mission::hands::{Hands, UNKNOWN_HELD};
 use crate::places::Places;
 use crate::profile::{Profile, TopicRef, ZoneConfig};
 use crate::tools::{Assessment, KEPT, Risk, Tool, ToolOutcome, ToolSpec};
@@ -133,6 +134,9 @@ pub struct Zone {
     /// Only for what the robot is asked for now, as "slowly, this once".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
+    /// The room it is over now, by its id, as one of every room of a kind.
+    #[serde(skip)]
+    pub room: String,
 }
 
 /// Something the robot has in a hand.
@@ -145,11 +149,12 @@ pub struct Held {
 }
 
 impl Held {
-    /// Whether `words`, an id, words of its name or "anything", mean it.
+    /// Whether `words`, an id, words of its name or "anything", mean it. What nobody can name may
+    /// be any of them.
     #[must_use]
     pub fn is(&self, words: &str) -> bool {
         const ANY: [&str; 3] = ["anything", "something", "any object"];
-        let words = words.trim().to_lowercase();
+        let words = crate::search::bare(words).to_lowercase();
         let plain = |text: &str| -> Vec<String> {
             text.to_lowercase()
                 .split(|c: char| !c.is_alphanumeric())
@@ -158,7 +163,8 @@ impl Held {
                 .collect()
         };
         let known = plain(&format!("{} {}", self.id, self.name));
-        ANY.contains(&words.as_str())
+        self.id == UNKNOWN_HELD
+            || ANY.contains(&words.as_str())
             || self.id.eq_ignore_ascii_case(&words)
             || (!words.is_empty() && plain(&words).iter().all(|w| known.contains(w)))
     }
@@ -187,7 +193,8 @@ impl Room {
 /// What decides which zones are in force, beside the clock.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Given {
-    held: Vec<Held>,
+    /// What the hands hold; none until somebody has said, which may be anything.
+    held: Option<Vec<Held>>,
     rooms: Vec<Room>,
     /// The robot on the map.
     at: Option<(f64, f64)>,
@@ -220,6 +227,7 @@ impl Default for Zone {
             hours: None,
             carrying: String::new(),
             once: false,
+            room: String::new(),
         }
     }
 }
@@ -249,10 +257,15 @@ impl Zone {
         self.hours.is_some() || !self.carrying.is_empty() || !self.rooms.is_empty()
     }
 
-    /// Whether its conditions hold at `at_s` with this in the robot's hands.
-    fn holds(&self, at_s: f64, held: &[Held]) -> bool {
-        self.hours.as_ref().is_none_or(|h| h.hold(at_s))
-            && (self.carrying.is_empty() || held.iter().any(|h| h.is(&self.carrying)))
+    /// Whether its conditions hold at `at_s` with this in the robot's hands, none for not known.
+    fn holds(&self, at_s: f64, held: Option<&[Held]>) -> bool {
+        let carried = || held.is_none_or(|held| held.iter().any(|h| h.is(&self.carrying)));
+        self.hours.as_ref().is_none_or(|h| h.hold(at_s)) && (self.carrying.is_empty() || carried())
+    }
+
+    /// What tells it from every other zone in force: its name, and the room of its kind it is over.
+    fn key(&self) -> (String, String) {
+        (self.name.clone(), self.room.clone())
     }
 
     /// The zone over each polygon it stands for now: its own, or one for each room of its kind.
@@ -263,6 +276,7 @@ impl Zone {
         self.of_its_kind(rooms)
             .map(|r| Self {
                 polygon: r.outline.clone(),
+                room: r.id.clone(),
                 ..self.clone()
             })
             .collect()
@@ -468,13 +482,19 @@ async fn what_is_held(
     )
 }
 
-/// The world model's rooms with their outlines; none when it does not say.
-async fn rooms_of(robot: &dyn RobotPort, topic: Option<&TopicRef>) -> Option<Vec<Room>> {
-    let topic = topic?;
-    let said = robot
-        .latest_shared(&topic.topic, &topic.msg_type, FOLLOW_EVERY)
-        .await
-        .ok()?;
+/// Refuses a message whose coordinates are in another frame than `map`; one that names none is taken
+/// to be in it.
+pub(crate) fn in_map_frame(message: &Value, map: &str) -> Result<(), String> {
+    match message["header"]["frame_id"].as_str() {
+        Some(frame) if !frame.is_empty() && frame.trim_start_matches('/') != map => Err(format!(
+            "the world model gives it in `{frame}`, not in the map's frame `{map}`"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The rooms with their outlines in the world model's message `said`; none when it holds no list.
+fn rooms_in(said: &Value) -> Option<Vec<Room>> {
     let corner = |p: &Value| Some([p["x"].as_f64()?, p["y"].as_f64()?]);
     Some(
         said["rooms"]
@@ -496,6 +516,17 @@ async fn rooms_of(robot: &dyn RobotPort, topic: Option<&TopicRef>) -> Option<Vec
             })
             .collect(),
     )
+}
+
+/// The world model's rooms on `map`; none when it does not say, or not in that frame.
+async fn rooms_of(robot: &dyn RobotPort, topic: Option<&TopicRef>, map: &str) -> Option<Vec<Room>> {
+    let topic = topic?;
+    let said = robot
+        .latest_shared(&topic.topic, &topic.msg_type, FOLLOW_EVERY)
+        .await
+        .ok()?;
+    in_map_frame(&said, map).ok()?;
+    rooms_in(&said)
 }
 
 /// The first keep-in zone, when keep-in zones are set and none of them holds `(x, y)`.
@@ -555,9 +586,17 @@ pub struct Zones {
     given: Mutex<Given>,
     /// The zones in force, over the polygons they stand for now.
     now: Mutex<Arc<[Zone]>>,
-    /// Keep-out zones that began while the robot stood in them: not in force until it has left,
-    /// or it could not leave.
-    waiting: Mutex<std::collections::BTreeSet<String>>,
+    waiting: Mutex<Waiting>,
+}
+
+/// Keep-out zones that began while the robot stood in them: not in force until it has left, or it
+/// could not leave.
+#[derive(Debug, Default)]
+struct Waiting {
+    /// Each by its [`Zone::key`].
+    zones: BTreeSet<(String, String)>,
+    /// Whether anybody knew where the robot stands when they were last worked out.
+    placed: bool,
 }
 
 impl Zones {
@@ -590,7 +629,7 @@ impl Zones {
     #[must_use]
     pub fn with_held(&self, held: Vec<Held>) -> Self {
         let given = Given {
-            held,
+            held: Some(held),
             at: None,
             ..crate::lock(&self.given).clone()
         };
@@ -616,9 +655,13 @@ impl Zones {
         self.all().iter().any(|z| !z.carrying.is_empty())
     }
 
-    /// Takes the world model's rooms as they are now.
-    fn know(&self, rooms: Vec<Room>) {
-        crate::lock(&self.given).rooms = rooms;
+    /// Takes where the robot stands and, when given, the world model's rooms, as they are now.
+    fn know(&self, at: Option<(f64, f64)>, rooms: Option<Vec<Room>>) {
+        let mut given = crate::lock(&self.given);
+        given.at = at.or(given.at);
+        if let Some(rooms) = rooms {
+            given.rooms = rooms;
+        }
     }
 
     /// The rooms that `zone`, for every room of a kind, covers by the map as last known; none for
@@ -659,24 +702,29 @@ impl Zones {
         let holding: Vec<Zone> = self
             .all()
             .iter()
-            .filter(|z| z.holds(at_s, &given.held))
+            .filter(|z| z.holds(at_s, given.held.as_deref()))
             .flat_map(|z| z.over(&given.rooms))
             .collect();
         let inside = |z: &Zone| given.at.is_some_and(|(x, y)| z.contains(x, y));
         let before = self.in_force();
         let mut waiting = crate::lock(&self.waiting);
-        // One that begins round the robot waits; one that ended, or that the robot left, does not.
-        let begins = |z: &Zone| !before.iter().any(|b| b.name == z.name);
-        *waiting = holding
+        // One that begins round the robot waits, or that turns out to be round it once its place is
+        // known; one that ended, or that the robot left, does not.
+        let begins = |z: &Zone| !waiting.placed || !before.iter().any(|b| b.key() == z.key());
+        let zones: BTreeSet<_> = holding
             .iter()
             .filter(|z| z.keeps_out() && z.comes_and_goes() && inside(z))
-            .filter(|z| begins(z) || waiting.contains(&z.name))
-            .map(|z| z.name.clone())
+            .filter(|z| begins(z) || waiting.zones.contains(&z.key()))
+            .map(Zone::key)
             .collect();
         let next: Arc<[Zone]> = holding
             .into_iter()
-            .filter(|z| !waiting.contains(&z.name))
+            .filter(|z| !zones.contains(&z.key()))
             .collect();
+        *waiting = Waiting {
+            zones,
+            placed: given.at.is_some(),
+        };
         drop(waiting);
         if *next != *before {
             *crate::lock(&self.now) = next;
@@ -685,7 +733,8 @@ impl Zones {
     }
 
     /// Follows what decides which zones are in force, until they are gone: the clock, the robot's
-    /// place, what `hands` hold by the executor's `state` topic, and the world model's rooms.
+    /// place, what `hands` hold by the executor's `state` topic, and the world model's rooms. With
+    /// no hands to read, a zone for something carried holds always.
     pub fn follow(
         self: &Arc<Self>,
         robot: Arc<dyn RobotPort>,
@@ -713,20 +762,14 @@ impl Zones {
                     Some((topic, hands)) => {
                         what_is_held(robot.as_ref(), (topic, hands), objects).await
                     }
-                    None => Some(Vec::new()),
+                    None => None,
                 };
-                let rooms = rooms_of(robot.as_ref(), rooms).await;
-                {
-                    // What does not answer stays as it was known.
-                    let mut given = crate::lock(&me.given);
-                    given.at = at.or(given.at);
-                    if let Some(held) = held {
-                        given.held = held;
-                    }
-                    if let Some(rooms) = rooms {
-                        given.rooms = rooms;
-                    }
+                let rooms = rooms_of(robot.as_ref(), rooms, &me.frame).await;
+                // What does not answer stays as it was known.
+                if held.is_some() {
+                    crate::lock(&me.given).held = held;
                 }
+                me.know(at, rooms);
                 me.work_out();
             }
         });
@@ -912,19 +955,20 @@ impl Zones {
         Ok(())
     }
 
-    /// Lets go of the zones that were for what the robot was asked, now that it is done.
-    pub fn end_once(&self) {
+    /// Lets go of the zones that were for what the robot was asked, now that it is done; their
+    /// names.
+    pub fn end_once(&self) -> Vec<String> {
         let mut added = self.lock();
-        let before = added.len();
-        added.retain(|z| !z.once);
-        if added.len() == before {
-            return;
+        let ended: Vec<String> = added.extract_if(.., |z| z.once).map(|z| z.name).collect();
+        if ended.is_empty() {
+            return ended;
         }
         if let Err(e) = self.save(&added) {
             tracing::warn!(error = %e, "the zones file keeps a zone that has ended; the next start drops it");
         }
         drop(added);
         self.changed();
+        ended
     }
 
     /// Sets a slow zone of the operator's to `limit`; the speed it had.
@@ -1075,15 +1119,11 @@ impl GeofenceTool {
         }
     }
 
-    /// Refuses a world-model message in another frame than the map's, which zones are drawn in.
-    fn in_map_frame(&self, message: &Value) -> Result<(), String> {
-        let map = &self.profile.ros.map_frame;
-        match message["header"]["frame_id"].as_str() {
-            Some(frame) if !frame.is_empty() && frame.trim_start_matches('/') != map => Err(
-                format!("the world model gives it in `{frame}`, and zones are drawn in `{map}`"),
-            ),
-            _ => Ok(()),
-        }
+    /// Where the robot stands on the map; none when that is not known now.
+    fn stands(&self) -> Option<(f64, f64)> {
+        let (map, base) = (&self.profile.ros.map_frame, &self.profile.ros.base_frame);
+        let t = self.robot.transform(map, base).ok()?;
+        Some((t.translation[0], t.translation[1]))
     }
 
     /// Draws a keep-in zone round the mapped space the robot stands in, from `[world] map`, and
@@ -1094,21 +1134,20 @@ impl GeofenceTool {
         if map.is_null() {
             return ToolOutcome::failed("no map yet on the profile's [world] map".to_owned());
         }
-        if let Err(why) = self.in_map_frame(&map) {
+        if let Err(why) = in_map_frame(&map, &self.profile.ros.map_frame) {
             return ToolOutcome::failed(why);
         }
         let grid = match super::boundary::Grid::read(&map) {
             Ok(grid) => grid,
             Err(why) => return ToolOutcome::failed(why),
         };
-        let (frame, base) = (&self.profile.ros.map_frame, &self.profile.ros.base_frame);
-        let Ok(t) = self.robot.transform(frame, base) else {
+        let Some((x, y)) = self.stands() else {
             return ToolOutcome::refused(
                 "where the robot stands is not known now: the outline starts from it".to_owned(),
             );
         };
         let rule = super::boundary::OutlineRule::default();
-        match super::boundary::outline(&grid, [t.translation[0], t.translation[1]], &rule) {
+        match super::boundary::outline(&grid, [x, y], &rule) {
             Ok(polygon) => {
                 let area = crate::builtins::area(&polygon);
                 let message = format!(
@@ -1133,7 +1172,7 @@ impl GeofenceTool {
     async fn room(&self, room: &str) -> Result<(String, Vec<[f64; 2]>), String> {
         let topic = self.profile.world.as_ref().and_then(|w| w.rooms.as_ref());
         let rooms = self.latest(topic).await;
-        self.in_map_frame(&rooms)?;
+        in_map_frame(&rooms, &self.profile.ros.map_frame)?;
         let rooms: Vec<&Value> = rooms["rooms"].as_array().into_iter().flatten().collect();
         // By id, else name, else type; a type several rooms share must not fence only one.
         let tier = ["id", "name", "type"].iter().find_map(|key| {
@@ -1184,7 +1223,7 @@ impl GeofenceTool {
     async fn object(&self, id: &str, margin: f64) -> Result<(String, Vec<[f64; 2]>), String> {
         let topic = self.profile.world.as_ref().and_then(|w| w.objects.as_ref());
         let objects = self.latest(topic).await;
-        self.in_map_frame(&objects)?;
+        in_map_frame(&objects, &self.profile.ros.map_frame)?;
         let found = objects["objects"]
             .as_array()
             .into_iter()
@@ -1273,6 +1312,7 @@ impl GeofenceTool {
             hours: text("hours").map(Hours::read).transpose()?,
             carrying: text("carrying").unwrap_or_default().to_owned(),
             once: args["once"].as_bool() == Some(true),
+            room: String::new(),
         })
     }
 
@@ -1281,23 +1321,30 @@ impl GeofenceTool {
             Ok(z) => z,
             Err(why) => return ToolOutcome::failed(why),
         };
-        if !zone.rooms.is_empty() {
-            // It holds from now on, not from the next look at the map, and the answer says where.
-            let topic = self.profile.world.as_ref().and_then(|w| w.rooms.as_ref());
-            if let Some(rooms) = rooms_of(self.robot.as_ref(), topic).await {
-                self.zones.know(rooms);
-            }
+        if !zone.carrying.is_empty() && self.profile.mission.is_none() {
+            return ToolOutcome::refused(
+                "nothing tells what this robot's hands hold (its profile has no `[mission]`), so \
+                 no zone can hold only while it carries something"
+                    .to_owned(),
+            );
         }
-        // A keep-out zone around the robot would leave it nowhere to plan a way out; a slow one
-        // only slows it on its way.
-        let (map, base) = (&self.profile.ros.map_frame, &self.profile.ros.base_frame);
+        // It holds from now on, not from the next look at the robot and the map, and the answer
+        // says where.
+        let stands = self.stands();
+        let rooms = if zone.rooms.is_empty() {
+            None
+        } else {
+            let topic = self.profile.world.as_ref().and_then(|w| w.rooms.as_ref());
+            let said = self.latest(topic).await;
+            if let Err(why) = in_map_frame(&said, &self.profile.ros.map_frame) {
+                return ToolOutcome::failed(why);
+            }
+            rooms_in(&said)
+        };
+        self.zones.know(stands, rooms);
         if zone.keeps_in() {
             // Outside a keep-in zone the robot could be sent nowhere but back in.
-            let inside = self
-                .robot
-                .transform(map, base)
-                .is_ok_and(|t| zone.contains(t.translation[0], t.translation[1]));
-            if !inside {
+            if !stands.is_some_and(|(x, y)| zone.contains(x, y)) {
                 return ToolOutcome::refused(format!(
                     "the robot does not stand inside `{}` (or where it stands is not known): a \
                      keep-in zone goes round where the robot is",
@@ -1305,17 +1352,18 @@ impl GeofenceTool {
                 ));
             }
         }
-        // One that comes and goes waits until the robot has left it.
+        // A keep-out zone around the robot would leave it no way out, so it is refused, unless it
+        // comes and goes: that one waits until the robot has left it.
         if zone.keeps_out() && !zone.comes_and_goes() {
             // Not knowing where the robot stands is no proof it stands outside.
-            let Ok(t) = self.robot.transform(map, base) else {
+            let Some((x, y)) = stands else {
                 return ToolOutcome::refused(format!(
                     "where the robot stands is not known now, so `{}` cannot be checked against \
                      it: try again once it is placed on the map",
                     zone.name
                 ));
             };
-            if zone.contains(t.translation[0], t.translation[1]) {
+            if zone.contains(x, y) {
                 return ToolOutcome::refused(format!(
                     "the robot stands inside `{}`: move it out first, or it could not move at \
                      all",
@@ -1605,14 +1653,12 @@ mod tests {
 
     /// The zones in force of a robot at `at` with `held` in its hands and these rooms on its map.
     fn given(zones: &Zones, at: (f64, f64), held: &[&str], rooms: Vec<Room>) -> Vec<String> {
+        let held = held.iter().map(|name| Held {
+            id: "O1".to_owned(),
+            name: (*name).to_owned(),
+        });
         *crate::lock(&zones.given) = Given {
-            held: held
-                .iter()
-                .map(|name| Held {
-                    id: "O1".to_owned(),
-                    name: (*name).to_owned(),
-                })
-                .collect(),
+            held: Some(held.collect()),
             rooms,
             at: Some(at),
         };
@@ -1656,9 +1702,9 @@ mod tests {
             })
             .unwrap();
         let changes = zones.changes();
-        let before = *changes.borrow();
         let (inside, outside) = ((0.5, 0.5), (3.0, 0.5));
         assert!(given(&zones, inside, &[], Vec::new()).is_empty());
+        let before = *changes.borrow();
         assert!(
             given(&zones, inside, &["old kettle"], Vec::new()).is_empty(),
             "picked up in there: it has to get out"
@@ -1672,6 +1718,78 @@ mod tests {
         assert!(zones.at(0.5, 0.5).is_some());
         assert!(given(&zones, outside, &["mug"], Vec::new()).is_empty());
         assert_eq!(zones.all().len(), 1, "listed, whether it holds now or not");
+    }
+
+    #[test]
+    fn a_zone_for_something_carried_holds_while_nobody_knows_what_is() {
+        let zones = Zones::new(&bare_profile(), None);
+        let kettle = Zone {
+            carrying: "the kettles".into(),
+            ..zone("bedroom", &UNIT)
+        };
+        zones.add(kettle).unwrap();
+        let away = (3.0, 0.5);
+        assert!(zones.at(0.5, 0.5).is_some(), "nobody has said yet");
+        assert!(given(&zones, away, &["mug"], Vec::new()).is_empty());
+        assert_eq!(
+            given(&zones, away, &["old kettle"], Vec::new()),
+            ["bedroom"]
+        );
+        crate::lock(&zones.given).held = Some(vec![Held {
+            id: UNKNOWN_HELD.to_owned(),
+            name: String::new(),
+        }]);
+        zones.work_out();
+        assert!(zones.at(0.5, 0.5).is_some(), "it may be the kettle");
+        let glass = Held {
+            id: "O3".into(),
+            name: "wine glass".into(),
+        };
+        assert!(glass.is("the glasses") && !glass.is("the glass jar"));
+    }
+
+    #[test]
+    fn of_every_room_of_a_kind_only_the_one_round_the_robot_waits() {
+        let zones = Zones::new(&bare_profile(), None);
+        let room = |id: &str, x: f64| Room {
+            id: id.into(),
+            name: String::new(),
+            kind: "bathroom".into(),
+            outline: UNIT.iter().map(|[a, b]| [a + x, *b]).collect(),
+        };
+        zones
+            .add(Zone {
+                rooms: "bathroom".into(),
+                ..zone("bathrooms", &[])
+            })
+            .unwrap();
+        let (two, three) = (
+            vec![room("R2", 0.0), room("R5", 5.0)],
+            vec![room("R2", 0.0), room("R5", 5.0), room("R7", 9.0)],
+        );
+        assert_eq!(given(&zones, (0.5, 0.5), &[], two), ["bathrooms"]);
+        assert!(zones.at(5.5, 0.5).is_some() && zones.at(0.5, 0.5).is_none());
+        // Mapped round a robot that is on its way: it has to get out of that one too.
+        given(&zones, (9.5, 0.5), &[], three);
+        assert!(zones.at(0.5, 0.5).is_some() && zones.at(9.5, 0.5).is_none());
+    }
+
+    #[test]
+    fn a_zone_found_to_be_round_the_robot_after_a_restart_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("zones.json");
+        let night = Zone {
+            hours: Some(serde_json::from_value(json!({"from": 0, "to": 0})).unwrap()),
+            ..zone("kitchen", &UNIT)
+        };
+        let zones = Zones::new(&bare_profile(), Some(file.clone()));
+        zones.know(Some((0.5, 0.5)), None);
+        zones.add(night).unwrap();
+        assert!(zones.at(0.5, 0.5).is_none(), "added while it stands there");
+        let again = Zones::new(&bare_profile(), Some(file));
+        assert!(again.at(0.5, 0.5).is_some(), "nobody knows where it stands");
+        assert!(given(&again, (0.5, 0.5), &[], Vec::new()).is_empty());
+        assert_eq!(given(&again, (3.0, 0.5), &[], Vec::new()), ["kitchen"]);
     }
 
     #[test]
@@ -1697,7 +1815,7 @@ mod tests {
                 names(&Zones::new(&bare_profile(), Some(file.clone()))),
                 ["stairs"]
             );
-            zones.end_once();
+            assert_eq!(zones.end_once(), [name]);
             assert_eq!(names(&zones), ["stairs"], "what was to last stays");
             assert!(zones.slow_at(0.5, 0.5).is_none());
         }
@@ -1890,6 +2008,30 @@ mod tests {
         assert_eq!(listed.data["zones"][0]["covers"], json!(["bedroom (R3)"]));
         assert_eq!(listed.data["zones"][0]["area_m2"], 16.0);
         assert_eq!(listed.data["zones"][1]["covers"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_zone_that_could_never_hold_is_refused() {
+        let (tool, zones) = tool_on(flat());
+        let carrying = tool
+            .call(json!({"action": "add", "room": "kitchen", "carrying": "kettle"}))
+            .await;
+        assert!(
+            carrying.message.contains("nothing tells what"),
+            "{}",
+            carrying.message
+        );
+        let elsewhere = json!({"header": {"frame_id": "odom"}, "rooms": []});
+        let (tool, _) = tool_on(flat().with_topic("/rooms", elsewhere));
+        let hallways = tool
+            .call(json!({"action": "add", "rooms": "hallway", "slow_percent": 50}))
+            .await;
+        assert!(
+            hallways.message.contains("in `odom`"),
+            "{}",
+            hallways.message
+        );
+        assert!(zones.all().is_empty());
     }
 
     #[tokio::test]

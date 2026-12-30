@@ -51,6 +51,8 @@ pub struct Reach {
     /// The argument that names a skill's hand.
     arm: Option<String>,
     things: Vec<Thing>,
+    /// How high the base frame is on the map, m.
+    base_z: f64,
 }
 
 impl std::fmt::Debug for Reach {
@@ -125,14 +127,35 @@ impl Upright {
     }
 }
 
+/// How far from a thing a place may lie and still be at it, m.
+const AT_M: f64 = 0.8;
+
+/// The thing of the world model's `objects` that the point `at` of the map is at: the nearest to it,
+/// and of those that hold it the largest, as the table rather than the mug on it.
+pub(crate) fn thing_at(objects: &Value, at: (f64, f64)) -> Option<&Value> {
+    let gone = |o: &Value| o["state"].as_u64() == Some(2) || !text(o, "held_by").is_empty();
+    objects["objects"]
+        .as_array()?
+        .iter()
+        .filter(|o| !gone(o))
+        .filter_map(|o| {
+            let space = Upright::of(o)?;
+            let (x, y) = space.nearest(at, 0.0);
+            let off = (at.0 - x).hypot(at.1 - y);
+            (off <= AT_M).then_some((off, space.size[0] * space.size[1], o))
+        })
+        .min_by(|(off, area, _), (other, its, _)| off.total_cmp(other).then(its.total_cmp(area)))
+        .map(|(.., o)| o)
+}
+
 fn turned((x, y): (f64, f64), by: f64) -> (f64, f64) {
     let (s, c) = by.sin_cos();
     (c * x - s * y, s * x + c * y)
 }
 
 impl Reach {
-    /// Judges by `hands` where the things of `seen` are.
-    pub(super) fn new(hands: ReachFn, arm: Option<String>, seen: &Observed) -> Self {
+    /// Judges by `hands` where the things of `seen` are, the base frame `base_z` m up on the map.
+    pub(super) fn new(hands: ReachFn, arm: Option<String>, seen: &Observed, base_z: f64) -> Self {
         let objects = seen.objects["objects"].as_array();
         let things = objects.into_iter().flatten().filter_map(|o| {
             let id = text(o, "id");
@@ -150,6 +173,7 @@ impl Reach {
             things: things.collect(),
             arm,
             hands,
+            base_z,
         }
     }
 
@@ -184,6 +208,7 @@ impl Reach {
         } else {
             at[2]
         };
+        let z = z - self.base_z;
         // Stopped facing it, when nothing says otherwise.
         let yaw = yaw.unwrap_or_else(|| (ty - y).atan2(tx - x));
         let (ahead, aside) = turned((tx - x, ty - y), -yaw);
@@ -276,15 +301,23 @@ pub(super) fn handled<'s>(
 }
 
 /// The step of `steps` that uses a hand from where walk `walk` ends; none when it is no walk, or
-/// the robot walks on first.
-pub(super) fn used_from<'s>(steps: &'s [PlannedStep], walk: &str) -> Option<&'s PlannedStep> {
+/// the robot moves on first, a turn or a straight walk included.
+pub(super) fn used_from<'s>(
+    steps: &'s [PlannedStep],
+    walk: &str,
+    catalog: &Catalog,
+) -> Option<&'s PlannedStep> {
     let at = steps
         .iter()
         .position(|s| s.id == walk && stance::goes_somewhere(s))?;
+    let moves = |s: &PlannedStep| {
+        let skill = catalog.skill(&s.skill);
+        stance::goes_somewhere(s) || skill.is_some_and(|k| k.resources.iter().any(|r| r == "base"))
+    };
     steps[at + 1..]
         .iter()
-        .take_while(|s| !stance::goes_somewhere(s))
-        .find(|s| s.reach.is_some())
+        .find(|s| s.reach.is_some() || moves(s))
+        .filter(|s| s.reach.is_some())
 }
 
 impl Missions {
@@ -296,7 +329,14 @@ impl Missions {
         }
         let arm = self.config.checks.arm.clone()?;
         let hands = self.arms.get()?.reach().await?;
-        Some(Reach::new(hands, Some(arm), seen))
+        let (map, base) = (&self.profile.ros.map_frame, &self.profile.ros.base_frame);
+        let base = self.robot.transform(map, base);
+        Some(Reach::new(
+            hands,
+            Some(arm),
+            seen,
+            base.map_or(0.0, |t| t.translation[2]),
+        ))
     }
 
     /// Notes on each step of `compiled` that uses a hand how well it gets to its thing from where
@@ -462,7 +502,7 @@ mod tests {
             ]}),
             ..Observed::default()
         };
-        Reach::new(hands(), Some("arm".to_owned()), &seen)
+        Reach::new(hands(), Some("arm".to_owned()), &seen, 0.0)
     }
 
     fn skill(approach: Option<Approach>) -> Skill {
@@ -530,6 +570,74 @@ mod tests {
             reach.gets("right", "O2", &close, (1.6, 0.0, Some(0.0))),
             Some(false)
         );
+    }
+
+    #[test]
+    fn a_hand_is_judged_from_the_height_of_its_base_frame() {
+        let level: ReachFn = Arc::new(|_, [x, _, z]| {
+            Some(if x < 0.7 && z.abs() < 0.3 {
+                Reached::Well
+            } else {
+                Reached::Not
+            })
+        });
+        let judged = |base_z: f64| {
+            let reach = Reach {
+                hands: Arc::clone(&level),
+                base_z,
+                ..reach()
+            };
+            let judged = reach.judge("right", "O2", &skill(None), (2.1, 0.0, Some(0.0)));
+            judged.unwrap().0
+        };
+        assert_eq!(judged(0.0), Reached::Not, "the mug stands 0.85 m up");
+        assert_eq!(judged(0.8), Reached::Well);
+    }
+
+    #[test]
+    fn what_a_step_uses_after_another_move_is_not_used_from_the_walk() {
+        let catalog: Catalog = serde_json::from_value(json!({"catalog_version": "t", "skills": [
+            {"name": "TurnInPlace", "max_duration_s": 10.0, "template": "T", "resources": ["base"]},
+            {"name": "FindInView", "max_duration_s": 10.0, "template": "F"},
+            {"name": "PickObject", "max_duration_s": 60.0, "template": "P",
+             "resources": ["base", "left_arm"]}]}))
+        .unwrap();
+        let step = |id: &str, skill: &str| PlannedStep {
+            id: id.into(),
+            skill: skill.into(),
+            reach: (skill == "PickObject").then(|| HandReach {
+                how: Reached::Well,
+                said: String::new(),
+            }),
+            ..PlannedStep::default()
+        };
+        let used_after = |between: &str| {
+            let steps = [
+                step("s1", "GoToPlace"),
+                step("s2", between),
+                step("s3", "PickObject"),
+            ];
+            used_from(&steps, "s1", &catalog).map(|s| s.id.clone())
+        };
+        assert_eq!(used_after("FindInView").as_deref(), Some("s3"));
+        assert_eq!(used_after("TurnInPlace"), None);
+        assert_eq!(used_after("GoToPlace"), None);
+    }
+
+    #[test]
+    fn a_place_on_the_map_is_at_the_nearest_thing_and_the_largest_that_holds_it() {
+        let thing = |id: &str, x: f64, side: f64, state: u8| {
+            json!({"id": id, "state": state, "size": {"x": side, "y": side, "z": 0.5},
+                   "pose": {"position": {"x": x, "y": 0.0, "z": 0.3},
+                            "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}}})
+        };
+        let objects = json!({"objects": [thing("O1", 0.0, 0.2, 0), thing("O2", 0.0, 1.4, 0),
+            thing("O3", 1.8, 0.6, 0), thing("O4", 1.2, 0.4, 2)]});
+        let at = |x: f64| thing_at(&objects, (x, 0.0)).map(|o| text(o, "id"));
+        assert_eq!(at(0.05), Some("O2"), "the table, not the mug");
+        assert_eq!(at(1.2), Some("O3"), "O4 is gone");
+        assert_eq!(at(2.8), Some("O3"));
+        assert_eq!(at(4.0), None);
     }
 
     #[test]

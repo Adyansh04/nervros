@@ -135,7 +135,8 @@ impl Gui {
         }
     }
 
-    /// Earlier sessions to carry on or keep as tests, then memory, then the models and quotas.
+    /// Earlier sessions to carry on or keep as tests, then what the agent keeps (memory, rules,
+    /// goals, proposed fixes), then the models and quotas.
     pub(super) fn agent_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             theme::section(ui, "Sessions");

@@ -137,10 +137,17 @@ pub fn dead_ends(steps: &[PlannedStep], catalog: &Catalog) -> Vec<Concern> {
     };
     let moves_after = |i: usize| steps[i + 1..].iter().any(|s| !moves_nothing(s));
     let used_after = |i: usize| {
-        let key = format!("{{{}_", steps[i].id);
+        // By the step's place, or by what the plan calls it: `{s1_object_id}`, `{look.object_id}`.
+        let names = [Some(&steps[i].id), steps[i].name.as_ref()];
+        let keys: Vec<String> = names
+            .into_iter()
+            .flatten()
+            .flat_map(|name| [format!("{{{name}_"), format!("{{{name}.")])
+            .collect();
+        let takes = |value: &str| keys.iter().any(|key| value.contains(key));
         steps[i + 1..]
             .iter()
-            .any(|s| s.args.iter().any(|a| a.value.contains(&key)))
+            .any(|s| s.args.iter().any(|a| takes(&a.value)))
     };
     steps
         .iter()
@@ -455,6 +462,33 @@ const GOING_ON: [&str; 16] = [
     "search", "instead", "another", "other",
 ];
 
+/// Whether `text` asks for another try of what was asked before: "try again", "once more".
+pub(super) fn another_try(text: &str) -> bool {
+    let words = words(text);
+    let has = |phrase: &[&str]| words.windows(phrase.len()).any(|w| w == phrase);
+    words.len() <= 8
+        && [
+            &["try", "again"][..],
+            &["try", "it", "again"],
+            &["once", "more"],
+            &["another", "try"],
+            &["one", "more", "time"],
+            &["retry"],
+        ]
+        .iter()
+        .any(|p| has(p))
+}
+
+/// Whether `text` is no more than a yes or a no to what was asked.
+pub(super) fn yes_or_no(text: &str) -> bool {
+    const SAY: [&str; 21] = [
+        "yes", "yeah", "yep", "ok", "okay", "sure", "please", "do", "it", "that", "go", "ahead",
+        "fine", "right", "correct", "no", "nope", "not", "now", "thanks", "exactly",
+    ];
+    let words = words(text);
+    !words.is_empty() && words.iter().all(|w| SAY.contains(&w.as_str()))
+}
+
 /// Whether the operator says that a failure is the end of it, as in "if that fails, stop there and
 /// tell me why" or "try it only once": another attempt is then theirs to ask for.
 #[must_use]
@@ -471,7 +505,13 @@ pub fn one_try(request: &str) -> bool {
             &["not", "try", "again"],
             &["t", "try", "again"],
         ];
-        if no_more.iter().any(|p| has(p)) || (has(&["try"]) && has(&["once"])) {
+        // "Try it once", "only once" and "once more", but not "once you are there".
+        let once = words.iter().enumerate().any(|(i, w)| {
+            let next = words.get(i + 1);
+            *w == "once"
+                && next.is_none_or(|n| matches!(*n, "and" | "then" | "only" | "more" | "please"))
+        });
+        if no_more.iter().any(|p| has(p)) || (has(&["try"]) && once) {
             return true;
         }
         // "If that fails, …", "if it does not work, …", "if you can't reach it, …".
@@ -759,6 +799,13 @@ mod tests {
             dead_ends(&fetch, &catalog).is_empty(),
             "a pick needs what it found"
         );
+        // The same by the name the plan gave the look.
+        let mut named = fetch.clone();
+        named[1].name = Some("look".to_owned());
+        named[2] = step("s3", "PickObject", &[("object_id", "{look.object_id}")]);
+        assert!(dead_ends(&named, &catalog).is_empty());
+        named[2] = step("s3", "PickObject", &[("object_id", "{other.object_id}")]);
+        assert_eq!(dead_ends(&named, &catalog).len(), 1);
         let turn = |id: &str| step(id, "TurnInPlace", &[("degrees", "90")]);
         let around = [turn("s1"), look("s2"), turn("s3"), look("s4")];
         let turning = crate::mission::catalog::Catalog::parse(

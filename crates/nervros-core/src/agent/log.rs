@@ -5,6 +5,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -12,14 +13,18 @@ use tokio::task::JoinHandle;
 
 use crate::session::Event;
 
-/// Writes the log until the event stream closes. Errors are logged, never fatal.
+/// Held for each write of a log: one that is gone over to forget is read and written back whole.
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// Writes the log of `session` with `robot` until the event stream closes. Errors are logged, never
+/// fatal.
 ///
 /// # Errors
 ///
 /// The log directory or file cannot be created.
 pub fn spawn(
     dir: &Path,
-    session: &str,
+    (session, robot): (&str, &str),
     mut events: broadcast::Receiver<Event>,
 ) -> std::io::Result<(PathBuf, JoinHandle<()>)> {
     let blobs = dir.join(session);
@@ -29,6 +34,12 @@ pub fn spawn(
         .create(true)
         .append(true)
         .open(&path)?;
+    // Whose it is: the robots of this computer share the folder.
+    writeln!(
+        file,
+        "{}",
+        json!({"seq": 0, "ts": crate::now_s(), "robot": robot})
+    )?;
     let handle = tokio::spawn(async move {
         let mut seq = 0u64;
         loop {
@@ -58,6 +69,7 @@ pub fn spawn(
             }
             let ts = crate::now_s();
             let line = json!({"seq": seq, "ts": ts, "event": event});
+            let _writing = crate::lock(&WRITING);
             if let Err(e) = writeln!(file, "{line}") {
                 tracing::warn!(error = %e, "could not write the log");
             }
@@ -66,16 +78,16 @@ pub fn spawn(
     Ok((path, handle))
 }
 
-/// Deletes from the logs in `dir` the events whose time `gone` picks, told whether they are what
-/// a camera showed (a picture, or a look's result) or anything else; the pictures go with them,
-/// and with anything else the conversation it was part of. With `seen_only`, only what a camera
-/// showed goes.
+/// Deletes from `robot`'s logs in `dir` the events whose time `gone` picks, told whether they are what
+/// a camera showed (a picture, by when it was taken, or a look's result) or anything else; the
+/// pictures go with them, and the conversation they were part of. With `seen_only`, only what a
+/// camera showed goes, and the conversations it was shown in.
 ///
 /// # Errors
 ///
 /// A log could not be read or written; the others were still gone over.
 pub(crate) fn forget(
-    dir: &Path,
+    (dir, robot): (&Path, &str),
     seen_only: bool,
     gone: &dyn Fn(f64, bool) -> bool,
 ) -> std::io::Result<()> {
@@ -87,7 +99,7 @@ pub(crate) fn forget(
     let mut failed = None;
     for log in logs.filter_map(Result::ok).map(|e| e.path()) {
         if log.extension().is_some_and(|e| e == "ndjson")
-            && let Err(e) = forget_in(&log, seen_only, gone)
+            && let Err(e) = forget_in((&log, robot), seen_only, gone)
         {
             failed = Some(e);
         }
@@ -95,24 +107,45 @@ pub(crate) fn forget(
     failed.map_or(Ok(()), Err)
 }
 
-fn forget_in(log: &Path, seen_only: bool, gone: &dyn Fn(f64, bool) -> bool) -> std::io::Result<()> {
+fn forget_in(
+    (log, robot): (&Path, &str),
+    seen_only: bool,
+    gone: &dyn Fn(f64, bool) -> bool,
+) -> std::io::Result<()> {
+    let _writing = crate::lock(&WRITING);
     let text = std::fs::read_to_string(log)?;
+    let first = text.lines().next().unwrap_or_default();
+    let first: serde_json::Value = serde_json::from_str(first).unwrap_or_default();
+    if first["robot"]
+        .as_str()
+        .is_some_and(|theirs| theirs != robot)
+    {
+        return Ok(());
+    }
     let mut kept = String::with_capacity(text.len());
     let (mut pictures, mut said) = (Vec::new(), false);
     for line in text.lines() {
         let read: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
-        let event = &read["event"];
-        let seen = is_sight(event);
-        // A line cut short by a crash has no time: it goes with any of the others'.
-        let at_s = read["ts"].as_f64();
-        let goes = (seen || !seen_only) && at_s.is_none_or(|at_s| gone(at_s, seen));
-        if !goes {
+        if read["robot"].is_string() {
             kept.push_str(line);
             kept.push('\n');
-        } else if event["kind"] == "snapshot" {
-            pictures.push(event["id"].as_str().unwrap_or_default().to_owned());
+            continue;
+        }
+        let event = &read["event"];
+        let seen = is_sight(event);
+        // A line cut short by a crash has no time: it goes with any of the others'. A picture
+        // shown again is as old as when it was taken.
+        let taken_s = event["stamp_s"].as_f64().filter(|s| *s > 0.0);
+        let at_s = taken_s.or_else(|| read["ts"].as_f64());
+        let goes = (seen || !seen_only) && at_s.is_none_or(|at_s| gone(at_s, seen));
+        if goes {
+            said |= at_s.is_some();
+            if event["kind"] == "snapshot" {
+                pictures.push(event["id"].as_str().unwrap_or_default().to_owned());
+            }
         } else {
-            said |= !seen && at_s.is_some();
+            kept.push_str(line);
+            kept.push('\n');
         }
     }
     if kept.len() == text.len() {
@@ -124,7 +157,7 @@ fn forget_in(log: &Path, seen_only: bool, gone: &dyn Fn(f64, bool) -> bool) -> s
         let _ = std::fs::remove_file(blobs.join(format!("{id}.jpg")));
     }
     if said {
-        // Its messages have no times: what was said then cannot be told from the rest.
+        // Its messages have no times: what was said and shown then cannot be told from the rest.
         let _ = std::fs::remove_file(log.with_extension("history.json"));
     }
     // In place: the session that writes this log goes on at the file's end.
@@ -133,7 +166,16 @@ fn forget_in(log: &Path, seen_only: bool, gone: &dyn Fn(f64, bool) -> bool) -> s
 
 /// Whether an event is what a camera showed.
 fn is_sight(event: &serde_json::Value) -> bool {
-    const LOOKS: [&str; 5] = ["look", "point", "segment", "when", "recall"];
+    const LOOKS: [&str; 8] = [
+        "look",
+        "point",
+        "segment",
+        "when",
+        "recall",
+        "search_views",
+        "changes",
+        "inspect_object",
+    ];
     match event["kind"].as_str() {
         Some("snapshot") => true,
         Some("tool_started" | "tool_finished") => {
@@ -170,14 +212,42 @@ mod tests {
         let lines = |log: &Path| std::fs::read_to_string(log).unwrap().lines().count();
         let there = |path: &str| dir.path().join(path).exists();
 
-        forget(dir.path(), true, &|at, _| at > 50.0).unwrap();
+        let theirs = dir.path().join("session-3.ndjson");
+        std::fs::write(
+            &theirs,
+            "{\"robot\": \"other\"}\n{\"ts\": 10.0, \"event\": {}}\n",
+        )
+        .unwrap();
+        let logs = (dir.path(), "g1");
+        forget(logs, true, &|at, _| at > 50.0).unwrap();
         assert_eq!((lines(&early), lines(&late)), (3, 1), "only what was seen");
         assert!(there("session-1/s1.jpg") && !there("session-2/s1.jpg"));
-        assert!(there("session-2.history.json"));
+        assert!(!there("session-2.history.json"), "it was shown there");
 
-        forget(dir.path(), false, &|at, _| at < 50.0).unwrap();
+        forget(logs, false, &|at, _| at < 50.0).unwrap();
+        assert_eq!(lines(&theirs), 2, "another robot's");
         assert_eq!((lines(&early), lines(&late)), (0, 1));
         assert!(!there("session-1/s1.jpg") && !there("session-1.history.json"));
-        assert!(forget(&dir.path().join("none"), false, &|_, _| true).is_ok());
+        assert!(forget((&dir.path().join("none"), "g1"), false, &|_, _| true).is_ok());
+    }
+
+    #[test]
+    fn a_kept_picture_shown_again_goes_by_when_it_was_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("session-1.ndjson");
+        let folder = dir.path().join("session-1");
+        std::fs::create_dir_all(&folder).unwrap();
+        for id in ["s1", "s2"] {
+            std::fs::write(folder.join(format!("{id}.jpg")), b"jpeg").unwrap();
+        }
+        // Both shown today, the first of them taken yesterday.
+        let shown = |seq: u32, id: &str, taken_s: f64| {
+            json!({"seq": seq, "ts": 1000.0 + f64::from(seq),
+                   "event": {"kind": "snapshot", "id": id, "stamp_s": taken_s}})
+        };
+        let lines = [shown(1, "s1", 100.0), shown(2, "s2", 1001.5)];
+        std::fs::write(&log, format!("{}\n{}\n", lines[0], lines[1])).unwrap();
+        forget((dir.path(), "g1"), true, &|at, _| at < 500.0).unwrap();
+        assert!(!folder.join("s1.jpg").exists() && folder.join("s2.jpg").exists());
     }
 }

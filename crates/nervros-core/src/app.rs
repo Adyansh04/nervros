@@ -373,6 +373,12 @@ fn camera_memory(
     Ok(())
 }
 
+/// Where the places the operator tagged are kept, in `state`.
+#[must_use]
+pub fn places_file(profile: &Profile, state: &Path) -> Option<PathBuf> {
+    robot_file(profile, &state.join("ledger"), "places")
+}
+
 /// `list_places`, `tag_place` and `forget_place`, over the profile's places and the ones remembered
 /// beside the quota ledger, one file per robot.
 fn place_tools(
@@ -441,7 +447,8 @@ fn zone_and_stack_tools(
     } else {
         let real = profile.mission.clone();
         let config = crate::mission::composite::config(real.as_ref());
-        let composite = crate::mission::composite::Composite::new(Arc::clone(robot), real, natives);
+        let composite = crate::mission::composite::Composite::new(Arc::clone(robot), real, natives)
+            .with_goals(integrations.goals());
         (Arc::new(composite), Some(config))
     };
     Ok((zones, integrations, port))
@@ -593,7 +600,10 @@ fn robot_memory(profile: &Profile, ledger: &Path) -> Result<Kept, StartError> {
     open_memory(profile, state)
         .or_else(|e| {
             tracing::warn!(error = %e, "the robot's memory did not open: this session's is not kept");
-            Kept::in_memory()
+            Ok::<_, rusqlite::Error>(Kept {
+                instead: Some(e.to_string()),
+                ..Kept::in_memory()?
+            })
         })
         .map_err(|e| StartError::Environment(format!("the robot's memory: {e}")))
 }
@@ -670,7 +680,7 @@ pub struct StartOptions {
 }
 
 /// A session for the window or the terminal: its conversation saved after every turn and its
-/// events logged, as `session-<secs>` files in `<state>/logs`.
+/// events logged, as `session-<secs>-<pid>` files in `<state>/logs`.
 #[cfg(feature = "rcl")]
 pub struct LoggedSession {
     /// The agent.
@@ -719,8 +729,12 @@ pub fn start_logged(
     };
     let agent = start_with(profile_path, robot, &state.join("quota.json"), files)?;
     let events = agent.session.subscribe();
-    let (log_path, log) =
-        crate::log::spawn(&logs, &name, agent.session.subscribe()).map_err(StartError::Log)?;
+    let (log_path, log) = crate::log::spawn(
+        &logs,
+        (&name, &profile.robot.name),
+        agent.session.subscribe(),
+    )
+    .map_err(StartError::Log)?;
     Ok(LoggedSession {
         agent,
         events,
@@ -733,8 +747,11 @@ pub fn start_logged(
 
 /// This NervROS's hold on `robot`: a second agent on it would share its files, settle the
 /// first's mission as one left running, and command the robot beside it.
-#[cfg(feature = "rcl")]
-fn take_robot(state: &Path, robot: &str) -> Result<std::fs::File, StartError> {
+///
+/// # Errors
+///
+/// Another one holds it, or its lock cannot be made.
+pub fn take_robot(state: &Path, robot: &str) -> Result<std::fs::File, StartError> {
     std::fs::create_dir_all(state).map_err(StartError::Log)?;
     let path = state.join(format!("{robot}.lock"));
     let file = std::fs::OpenOptions::new()
@@ -879,6 +896,48 @@ impl Unaided {
             skills,
         }
     }
+
+    /// Refuses a part this robot does not have, whose missions `config` runs: the agent without it
+    /// is the whole one, and a comparison of the two would say that the part is worth nothing.
+    fn check(
+        &self,
+        config: Option<&crate::profile::MissionConfig>,
+        (pictures, world): (bool, bool),
+    ) -> Result<(), StartError> {
+        const NO_MISSIONS: &str = "the robot runs no missions";
+        let idle = config.is_none();
+        let judged = config.is_some_and(|c| c.checkpoint.is_some());
+        let skill = self.skills.first().map(|s| format!("{SKILL_PART}{s}"));
+        let parts = [
+            ("questions", self.questions && idle, NO_MISSIONS),
+            ("measurements", self.measurements && idle, NO_MISSIONS),
+            ("reach", self.reach && idle, NO_MISSIONS),
+            (
+                skill.as_deref().unwrap_or_default(),
+                skill.is_some() && idle,
+                NO_MISSIONS,
+            ),
+            (
+                "checkpoints",
+                self.checkpoints && !judged,
+                "the profile names no checkpoint service",
+            ),
+            (
+                "pictures",
+                self.pictures && !pictures,
+                "the robot keeps none",
+            ),
+            (
+                "map-memory",
+                self.map_memory && !world,
+                "the profile names no world model",
+            ),
+        ];
+        match parts.iter().find(|(_, absent, _)| *absent) {
+            Some(&(part, _, why)) => Err(StartError::Without(part.to_owned(), why)),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The model layer and the second opinions it gives on plans.
@@ -1006,6 +1065,7 @@ fn mission_tools(
     registry.add(Arc::new(RuleTool::new(
         Arc::clone(&kept.rules),
         Arc::clone(&kept.journal),
+        Arc::clone(missions),
     )))?;
     if let Some(goals) = missions.goals() {
         registry.add(Arc::new(crate::mission::goals::GoalTool::new(
@@ -1178,6 +1238,8 @@ impl Parts {
         let stack_parts = (ledger, &places, guard, &llm);
         let (zones, integrations, port) =
             zone_and_stack_tools(profile, (robot, &schemas), stack_parts, &mut registry)?;
+        let pictures = world.pictures().is_some() || seeing.keyframes.is_some();
+        unaided.check(port.1.as_ref(), (pictures, profile.world.is_some()))?;
         let goals = integrations.goals();
         robot_tools(profile, robot, (&schemas, guard), goals, &mut registry)?;
         let (watches, incidents) = debug_tools(profile, (robot, &schemas), ledger, &mut registry)?;
@@ -1218,6 +1280,7 @@ impl Parts {
             incidents: incidents.store(),
             keyframes: seeing.keyframes.clone().filter(|_| !unaided.pictures),
             logs: ledger.parent().map(|state| state.join("logs")),
+            robot: profile.robot.name.clone(),
         };
         let memory = memory_tools(records, &snapshots, &mut registry)?;
         let background = background_tools(
@@ -1315,7 +1378,8 @@ pub fn start_with(
     let session = Session::start(source, registry, Arc::clone(&guard), stop, config);
     parts.report_into(&session.handle(), (&robot, &profile));
     say_orphan(&profile, &robot, session.handle());
-    let notices = start_notices(&llm, &parts.mcp);
+    let kept = &parts.memory.records.kept;
+    let notices = start_notices(&llm, &parts.mcp, kept.instead.as_deref());
     Ok(Agent {
         session,
         profile,
@@ -1342,10 +1406,21 @@ pub fn start_with(
 }
 
 /// What the operator should hear as the session starts: a provider without its key, an MCP server
-/// that did not connect.
-fn start_notices(llm: &Llm, mcp: &[crate::doctor::Check]) -> Vec<String> {
-    llm.missing_keys()
+/// that did not connect, the robot's memory that did not open and why.
+fn start_notices(
+    llm: &Llm,
+    mcp: &[crate::doctor::Check],
+    memory_lost: Option<&str>,
+) -> Vec<String> {
+    let memory = memory_lost.map(|why| {
+        format!(
+            "The robot's memory did not open ({why}): your rules and notes are NOT in force, and \
+             nothing of this session is kept."
+        )
+    });
+    memory
         .into_iter()
+        .chain(llm.missing_keys())
         .chain(mcp.iter().filter(|c| !c.ok).map(|c| c.what.clone()))
         .collect()
 }
@@ -1485,5 +1560,35 @@ mod tests {
             "cannot leave out `lok`: no tool has that name"
         );
         assert_eq!(refused("s*"), "cannot leave out `s*`: `stop` always stays");
+    }
+
+    #[test]
+    fn a_part_the_robot_does_not_have_cannot_be_left_out() {
+        let check = |part: &str, checkpoint: Option<&str>, has: (bool, bool)| {
+            let mut without = vec![part.to_owned()];
+            let config = checkpoint.map(|checkpoint| -> crate::profile::MissionConfig {
+                toml::from_str(&format!(
+                    "execute = \"/x/execute\"\nvalidate = \"/x/validate\"\ncatalog = \"/x/catalog\"\n\
+                     stop = \"/x/stop\"\nstate = \"/x/state\"\n{checkpoint}"
+                ))
+                .unwrap()
+            });
+            let unaided = Unaided::take(&mut without);
+            assert!(without.is_empty(), "{part} is a part");
+            unaided
+                .check(config.as_ref(), has)
+                .map_err(|e| e.to_string())
+        };
+        for part in ["questions", "measurements", "reach", "skill:PointAt"] {
+            let why = format!("cannot leave out `{part}`: the robot runs no missions");
+            assert_eq!(check(part, None, (true, true)), Err(why));
+            assert_eq!(check(part, Some(""), (false, false)), Ok(()));
+        }
+        assert!(check("checkpoints", Some(""), (true, true)).is_err());
+        let judged = Some("checkpoint = \"/x/checkpoint\"");
+        assert!(check("checkpoints", judged, (true, true)).is_ok());
+        assert!(check("pictures", Some(""), (false, true)).is_err());
+        assert!(check("map-memory", Some(""), (true, false)).is_err());
+        assert!(check("map-memory", Some(""), (false, true)).is_ok());
     }
 }

@@ -116,7 +116,11 @@ fn robot(calls: &Calls) -> FakeRobot {
             json!({"objects": [
                 {"id": "O12", "label": "red mug", "state": 0, "room_id": "R2",
                  "support_id": "O5", "last_seen": stamp(now - 60.0)},
-                {"id": "O5", "label": "desk", "state": 0, "room_id": "R2"}]}),
+                {"id": "O5", "label": "desk", "state": 0, "room_id": "R2"},
+                {"id": "O7", "label": "dining table", "state": 0, "room_id": "R1",
+                 "size": {"x": 1.4, "y": 0.9, "z": 0.7},
+                 "pose": {"position": {"x": 2.0, "y": 1.0, "z": 0.4},
+                          "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}}}]}),
         )
         .with_service("/world/history", history)
         .with_service("/world/view", answer("view", view))
@@ -128,6 +132,7 @@ fn robot(calls: &Calls) -> FakeRobot {
             "/world/search",
             answer("search", json!({"success": true, "message": "", "finds": [
                 {"score": 0.71, "views": 3, "room_id": "R1", "support_id": "", "object_id": "",
+                 "position": {"x": 2.6, "y": 1.6, "z": 0.7},
                  "view": {"id": "v7", "stamp": stamp(now - 5.0 * HOUR)},
                  "roi": {"x_offset": 5, "y_offset": 5, "width": 9, "height": 9}}],
                 "views_searched": 12, "views_kept": 40})),
@@ -229,6 +234,7 @@ fn records(calls: &Calls, dir: &std::path::Path) -> Arc<Records> {
         incidents: Arc::new(crate::incident::Store::open(None)),
         keyframes: Some(Keyframes::kept_in(dir.join("frames"))),
         logs: Some(dir.join("logs")),
+        robot: profile.robot.name.clone(),
     })
 }
 
@@ -422,7 +428,8 @@ async fn a_thing_off_the_map_is_looked_for_in_the_kept_pictures() {
     assert_eq!(out.status, Status::Succeeded, "{}", out.message);
     assert!(out.message.contains("only a look says"), "{}", out.message);
     let find = &out.data["finds"][0];
-    assert_eq!(find["stood"], "in the kitchen");
+    assert_eq!(find["stood"], "in the kitchen, at dining table O7");
+    assert_eq!(find["walk_to"], "O7");
     assert_eq!((out.images.len(), &find["in_pictures"]), (1, &json!(3)));
     let request = &day.asked("search")[0];
     assert_eq!(
@@ -488,6 +495,20 @@ async fn only_the_operators_word_on_a_place_is_passed_on() {
         who: Who::Operator,
         text: "The red mug is back in the kitchen.".to_owned(),
     };
+    // A question about the place is no word on it.
+    let question = Entry {
+        text: "Is the red mug in the kitchen?".to_owned(),
+        ..said.clone()
+    };
+    day.records.kept.journal.write(&question).unwrap();
+    assert_eq!(tell.call(told.clone()).await.status, Status::Failed);
+    let elsewhere = Entry {
+        text: "The red mug is mine.".to_owned(),
+        ..said.clone()
+    };
+    day.records.kept.journal.write(&elsewhere).unwrap();
+    let guessed = tell.call(told.clone()).await;
+    assert!(guessed.message.contains("kitchen"), "{}", guessed.message);
     day.records.kept.journal.write(&said).unwrap();
     let taken = tell.call(told).await;
     assert_eq!(taken.status, Status::Succeeded, "{}", taken.message);
@@ -530,6 +551,112 @@ async fn forgetting_a_time_takes_it_from_every_record() {
     assert!(request["since"]["sec"].as_i64().unwrap() > 0);
     let nothing = forget.assess(&json!({})).await.unwrap();
     assert!(nothing.is_err(), "nothing named, nothing deleted");
+}
+
+#[tokio::test]
+async fn what_happens_after_the_operator_was_asked_is_not_forgotten() {
+    let day = day();
+    let forget = ForgetTool::new(Arc::clone(&day.records));
+    let args = json!({"when": "last 30 h"});
+    forget.assess(&args).await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let meanwhile = Entry {
+        at_s: crate::now_s(),
+        who: Who::Operator,
+        text: "Buy milk.".to_owned(),
+    };
+    day.records.kept.journal.write(&meanwhile).unwrap();
+    assert_eq!(forget.call(args).await.status, Status::Succeeded);
+    let left = day.records.kept.journal.entries(Period::ALWAYS).unwrap();
+    let left: Vec<&str> = left.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(left, ["Buy milk."]);
+}
+
+#[tokio::test]
+async fn a_conversation_goes_with_the_time_it_lies_in() {
+    use crate::session::{Command, Event, SessionHandle};
+    // It began a moment ago, or was taken up from an earlier session.
+    for (when, taken_up, goes) in [
+        ("last 2 h", false, true),
+        ("25 h ago", false, false),
+        ("25 h ago", true, true),
+    ] {
+        let day = day();
+        let forget = ForgetTool::new(Arc::clone(&day.records));
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        forget.attach(SessionHandle::for_tests(&tx, events.clone()));
+        if taken_up {
+            let exchanges = Vec::new();
+            events.send(Event::Restored { exchanges }).unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let done = forget.call(json!({"when": when})).await;
+        assert_eq!(done.status, Status::Succeeded, "{}", done.message);
+        let afresh = commands.try_recv().is_ok_and(|c| c == Command::StartAfresh);
+        assert_eq!(afresh, goes, "{when}, taken up: {taken_up}");
+    }
+}
+
+#[tokio::test]
+async fn a_time_before_the_robots_clock_began_has_nothing_of_the_world_models() {
+    let calls = Calls::default();
+    let ran_s = 500.0;
+    let simulated = robot(&calls).with_clock_behind(crate::now_s() - ran_s);
+    let world = WorldMemory::new(Some(Arc::new(simulated)), Some(world()));
+    let period = |from_h: f64, to_h: f64| Period {
+        from_s: crate::now_s() - from_h * HOUR,
+        to_s: crate::now_s() - to_h * HOUR,
+    };
+    assert_eq!(world.forget(period(26.0, 24.0), "").await, Ok(0));
+    assert!(world.view_of("O12", period(26.0, 24.0)).await.is_err());
+    assert!(crate::lock(&calls).is_empty(), "it is not asked");
+    // One that reaches into its time has no beginning, and an end on its clock.
+    world.forget(period(26.0, 0.0), "").await.unwrap();
+    let request = crate::lock(&calls)[0].1.clone();
+    assert_eq!(request["since"], json!({}));
+    let until = request["until"]["sec"].as_f64().unwrap();
+    assert!((until - ran_s).abs() < 5.0, "{until}");
+}
+
+#[tokio::test]
+async fn a_mission_is_found_by_the_words_it_was_asked_in_and_two_visits_are_two() {
+    let day = day();
+    let now = crate::now_s();
+    let kept = &day.records.kept;
+    kept.ledger
+        .record(&MissionRecord {
+            id: "m2".to_owned(),
+            request: "Fetch grandma's teapot".to_owned(),
+            intent: "Bring O31 to the office".to_owned(),
+            started: now - 1.1 * HOUR,
+            ended: now - HOUR,
+            outcome: "success".to_owned(),
+            ..MissionRecord::default()
+        })
+        .unwrap();
+    let out = day.recall(json!({"query": "teapot"})).await;
+    let then = lines(&out);
+    assert!(then.iter().any(|l| l.contains("Bring O31")), "{then:?}");
+
+    // To the office, the kitchen and the office again.
+    for (since, until, room, name) in [(3.0, 2.8, "R1", "kitchen"), (2.8, 2.0, "R2", "office")] {
+        kept.journal
+            .stood(&Stand {
+                since_s: now - since * HOUR,
+                until_s: now - until * HOUR,
+                x: 2.0,
+                y: 2.5,
+                room: room.to_owned(),
+                name: name.to_owned(),
+            })
+            .unwrap();
+    }
+    let out = day
+        .recall(json!({"when": "last 6 h", "place": "office"}))
+        .await;
+    let visits = out.data["you_were"].as_array().unwrap();
+    assert_eq!(visits.len(), 2, "{visits:?}");
 }
 
 #[tokio::test]

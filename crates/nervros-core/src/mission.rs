@@ -8,7 +8,7 @@
 //! and when it ends the model gets a report with the outcome and the goal checks.
 
 pub mod advice;
-mod amounts;
+pub(crate) mod amounts;
 pub mod camera;
 pub mod catalog;
 pub mod check;
@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 
 use self::catalog::Catalog;
 use self::ledger::Ledger;
-use self::plan::Compiled;
+use self::plan::{Compiled, PlannedStep};
 use self::sanity::Critic;
 use crate::lock;
 use crate::memory::WorldMemory;
@@ -63,6 +63,7 @@ mod tests;
 mod tool;
 
 pub use awaited::{MissionEnd, NotRun};
+pub(crate) use reach::thing_at;
 pub use reach::{HandReach, ReachFn};
 use tool::RunMission;
 
@@ -316,8 +317,20 @@ pub struct Missions {
     taught_stay: AtomicBool,
     /// All they said in this session, the newest part of it.
     heard: Mutex<String>,
+    /// Whether a mission of the request has succeeded since the model's last turn ended.
+    succeeded: AtomicBool,
+    /// Whether the operator's next words go on with the request: the agent's last ones asked them
+    /// something, or the harness says them for them.
+    goes_on: AtomicBool,
     /// What tools found for the request, the newest of it.
     results: Mutex<Vec<Arc<Value>>>,
+    /// The amounts of the request's plans that the operator was asked for.
+    settled: Mutex<Vec<questions::Settled>>,
+    /// What they were asked to choose between, by what they call it, and answered in words of
+    /// their own.
+    told: Mutex<std::collections::BTreeSet<String>>,
+    /// The steps the last few jobs have done, by the job.
+    done: Mutex<Vec<(String, Vec<PlannedStep>)>>,
     /// The objects that need no asking about: those the operator chose, and those missions of this
     /// session dealt with.
     meant: Mutex<std::collections::BTreeSet<String>>,
@@ -464,7 +477,12 @@ impl Missions {
             left_out: Mutex::default(),
             taught_stay: AtomicBool::new(false),
             heard: Mutex::default(),
+            succeeded: AtomicBool::new(false),
+            goes_on: AtomicBool::new(false),
             results: Mutex::default(),
+            settled: Mutex::default(),
+            told: Mutex::default(),
+            done: Mutex::default(),
             meant: Mutex::default(),
             asks: OnceLock::new(),
             critic: OnceLock::new(),
@@ -673,7 +691,7 @@ impl Missions {
                 tracing::info!(error = %e, "no mission catalog yet");
             }
             drop(first);
-            // The operator speaking resets the retry limits: it is a new request.
+            // A message of the operator's resets the retry limits.
             loop {
                 let event = events.recv().await;
                 let Some(me) = me.upgrade() else { return };
@@ -683,37 +701,30 @@ impl Missions {
                 match event {
                     // Said while the agent works, or in answer to a question, it adds to the
                     // request rather than replacing it.
-                    Ok(
-                        Event::Steer { text, .. }
-                        | Event::Answered {
-                            answer: Some(text), ..
-                        },
-                    ) => {
-                        me.hear(&text);
-                        if let Some(guard) = me.guard.get() {
-                            guard.begin_request();
+                    Ok(Event::Answered {
+                        answer: Some(text), ..
+                    }) => me.asked_more(&text),
+                    Ok(Event::Steer { text, .. }) => {
+                        // Another amount than the one they answered with.
+                        if amounts::any(&text) {
+                            lock(&me.settled).clear();
                         }
-                        let mut request = lock(&me.request);
-                        let said = request.trim_end_matches([' ', '.', '!']).len();
-                        request.truncate(said);
-                        let _ = write!(request, " ({text})");
-                        me.said.fetch_add(1, Ordering::SeqCst);
+                        me.asked_more(&text);
                     }
-                    Ok(Event::User { text, .. }) => {
-                        me.hear(&text);
-                        if let Some(guard) = me.guard.get() {
-                            guard.begin_request();
-                        }
-                        if !me.busy() {
+                    Ok(Event::User { text, .. }) => me.asked(text),
+                    Ok(Event::Reply { text, .. }) => {
+                        let asks = text.trim_end().ends_with('?');
+                        me.goes_on.store(asks, Ordering::SeqCst);
+                    }
+                    // The model has answered the report of the request's last mission, and sent no
+                    // other: what was only for this request is over.
+                    Ok(Event::TurnFinished { .. }) => {
+                        if me.succeeded.swap(false, Ordering::SeqCst)
+                            && !me.goes_on.load(Ordering::SeqCst)
+                            && !me.busy()
+                        {
                             me.end_once();
                         }
-                        *lock(&me.request) = text;
-                        me.said.fetch_add(1, Ordering::SeqCst);
-                        me.plan_failures.store(0, Ordering::SeqCst);
-                        lock(&me.run_failures).clear();
-                        me.questioned.store(false, Ordering::SeqCst);
-                        lock(&me.results).clear();
-                        *lock(&me.last) = None;
                     }
                     // Its own answers repeat a plan's amounts, given or not.
                     Ok(Event::ToolFinished { tool, data, .. }) if tool != tool::NAME => {
@@ -732,6 +743,46 @@ impl Missions {
                 }
             }
         });
+    }
+
+    /// Takes a new message of the operator's: a new request, or their word on the one there is.
+    fn asked(&self, text: String) {
+        // The agent asked them something, or they want another try: "yes", "try again".
+        let answers = self.goes_on.swap(false, Ordering::SeqCst);
+        let goes_on = answers || sanity::another_try(&text);
+        if goes_on && (sanity::another_try(&text) || sanity::yes_or_no(&text)) {
+            self.asked_more(&text);
+        } else {
+            self.hear(&text);
+            if let Some(guard) = self.guard.get() {
+                guard.begin_request();
+            }
+            *lock(&self.request) = text;
+            self.said.fetch_add(1, Ordering::SeqCst);
+            lock(&self.settled).clear();
+            lock(&self.told).clear();
+        }
+        if !goes_on && !self.busy() {
+            self.end_once();
+        }
+        self.plan_failures.store(0, Ordering::SeqCst);
+        lock(&self.run_failures).clear();
+        self.questioned.store(false, Ordering::SeqCst);
+        lock(&self.results).clear();
+        *lock(&self.last) = None;
+    }
+
+    /// Adds `text` to the request: said while the agent works on it, or in answer to a question.
+    fn asked_more(&self, text: &str) {
+        self.hear(text);
+        if let Some(guard) = self.guard.get() {
+            guard.begin_request();
+        }
+        let mut request = lock(&self.request);
+        let said = request.trim_end_matches([' ', '.', '!']).len();
+        request.truncate(said);
+        let _ = write!(request, " ({text})");
+        self.said.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Keeps a publisher for the heartbeat, if the profile names where; the session's pulse
@@ -759,11 +810,21 @@ impl Missions {
         }
     }
 
-    /// Ends the zones that were only for what the robot was asked for.
+    /// Ends the zones that were only for what the robot was asked for, and says so.
     fn end_once(&self) {
-        if let Some(zones) = self.guard.get().and_then(|g| g.zones()) {
-            zones.end_once();
-        }
+        let Some(zones) = self.guard.get().and_then(|g| g.zones()) else {
+            return;
+        };
+        let (zones, session) = (Arc::clone(zones), self.session.get().cloned());
+        // It writes the zones' file; nothing waits for it but the notice.
+        tokio::task::spawn_blocking(move || {
+            let ended = zones.end_once();
+            if let Some(session) = session.filter(|_| !ended.is_empty()) {
+                session.emit(Event::Notice {
+                    text: format!("Gone, as it was for this once: {}.", ended.join(", ")),
+                });
+            }
+        });
     }
 
     /// Whether a mission is running now.

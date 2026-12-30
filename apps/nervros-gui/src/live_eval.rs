@@ -21,8 +21,8 @@
 //! A script has one step per line: a prompt, typed and sent, then waited on until the session is
 //! quiet, each approval approved, or asks the operator something, which the next prompt then
 //! answers; or a `:command` (see [`Step`]). Settings at its top
-//! (`:follow`, `:tab`, `:edit`, `:approve`, `:speed`, `:missions`) apply before recording starts. Without a
-//! script the window answers four prompts and saves each dock tab.
+//! (`:follow`, `:tab`, `:edit`, `:approve`, `:speed`, `:missions`) apply before recording starts.
+//! Without a script the window answers four prompts and saves each dock tab.
 //!
 //! `NERVROS_GUI_EVAL_VIDEO=<name>` records the script as `<name>.mkv`, every frame the window
 //! renders stamped with when it rendered, `<name>.speed.json`, the playback speed the script
@@ -1069,8 +1069,9 @@ fn live_eval() {
         nervros_core::app::start_with(&profile_path, robot, &state.join("quota.json"), options)
             .expect("the agent");
     let events = agent.session.subscribe();
+    let whose = ("session", agent.profile.robot.name.as_str());
     let (log, _log) =
-        nervros_core::log::spawn(&out, "session", agent.session.subscribe()).expect("the log");
+        nervros_core::log::spawn(&out, whose, agent.session.subscribe()).expect("the log");
     let (rec, input) = nervros_viz::in_process().expect("the recording");
     let bridge = nervros_viz::spawn(
         &rec,

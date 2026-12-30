@@ -633,8 +633,8 @@ impl LoggedStep {
     }
 }
 
-/// Which of `events` the operator turned something down with, a request denied or a mission
-/// stopped, and the plan it was, when it was one.
+/// Which of `events` the operator turned something down with, a request denied or changed in words
+/// or a mission stopped, and the plan it was, when it was one.
 fn refusals(events: &[Value]) -> Vec<(usize, Vec<LoggedStep>)> {
     let plan = |hash: &str| {
         events
@@ -650,16 +650,19 @@ fn refusals(events: &[Value]) -> Vec<(usize, Vec<LoggedStep>)> {
             .and_then(|e| e["args"]["hash"].as_str().or(e["hash"].as_str()))
             .unwrap_or_default()
     };
+    // What the operator changed in words, they had said just before.
+    let said = |i: usize| events[..i].iter().rposition(|e| e["kind"] == "steer");
     events
         .iter()
         .enumerate()
         .filter_map(|(i, e)| {
-            let asked = match crate::text(e, "kind") {
-                "approval_resolved" if e["not_approved"] == "denied" => "approval_requested",
-                "mission_finished" if e["outcome"] == "canceled" => "mission_started",
+            let (asked, at) = match (crate::text(e, "kind"), crate::text(e, "not_approved")) {
+                ("approval_resolved", "denied") => ("approval_requested", i),
+                ("approval_resolved", "changed") => ("approval_requested", said(i).unwrap_or(i)),
+                ("mission_finished", _) if e["outcome"] == "canceled" => ("mission_started", i),
                 _ => return None,
             };
-            Some((i, plan(hash_of(asked, &e["id"]))))
+            Some((at, plan(hash_of(asked, &e["id"]))))
         })
         .collect()
 }
@@ -670,6 +673,8 @@ fn happened(events: &[Value]) -> Expect {
     let tools: BTreeSet<&str> = of_kind("tool_finished")
         .filter(|e| matches!(e["status"].as_str(), Some("succeeded" | "accepted")))
         .map(|e| crate::text(e, "tool"))
+        // Only a model with a `tool_list` has it.
+        .filter(|tool| *tool != crate::session::FIND_TOOL)
         .collect();
     let skills: BTreeSet<String> = of_kind("mission_planned")
         .flat_map(LoggedStep::of_plan)
@@ -711,8 +716,13 @@ pub fn from_log(log: &str, id: &str) -> Drawn {
             .map(|e| crate::text(e, "text").to_owned())
             .collect()
     };
+    let answered = |events: &[Value]| -> Vec<String> {
+        let answers = events.iter().filter(|e| e["kind"] == "answered");
+        let answers = answers.filter_map(|e| e["answer"].as_str());
+        answers.map(str::to_owned).collect()
+    };
     let all = happened(&events);
-    let mut say = words(&events);
+    let (mut say, mut answers) = (words(&events), answered(&events));
     let (mut expect, mut why) = (all, "what happened, to trim".to_owned());
     if !matches!(expect.mission.as_deref(), Some("success" | "none")) {
         expect = Expect {
@@ -741,6 +751,7 @@ pub fn from_log(log: &str, id: &str) -> Drawn {
             };
             why = format!("the operator turned something down and said: {said}");
             say = asked;
+            answers = answered(&events[..*first]);
             expect = Expect {
                 steps: unlike(&up, &down),
                 not_steps: unlike(&down, &up),
@@ -756,7 +767,7 @@ pub fn from_log(log: &str, id: &str) -> Drawn {
             robot: None,
             setup: Vec::new(),
             say,
-            answers: Vec::new(),
+            answers,
             inject: String::new(),
             restore: String::new(),
             max_s: default_max_s(),
@@ -954,6 +965,40 @@ mod tests {
         events.extend([ran, ended("success")]);
         let Drawn { case, .. } = from_log(&log_of(&events), "table");
         assert_eq!(case.expect.not_steps, ["GoToPlace(target=O13)"]);
+    }
+
+    #[test]
+    fn a_plan_changed_in_words_is_turned_down_and_the_answers_given_are_kept() {
+        let mut events = vec![
+            serde_json::json!({"kind": "user", "text": "Go to the table."}),
+            serde_json::json!({"kind": "asked", "id": 1, "text": "Which table?"}),
+            serde_json::json!({"kind": "answered", "id": 1, "answer": "the red one"}),
+            serde_json::json!({"kind": "asked", "id": 2, "text": "How far?"}),
+            serde_json::json!({"kind": "answered", "id": 2, "answer": null}),
+        ];
+        events.extend(walk(1, "the table", "O13"));
+        events.push(serde_json::json!({"kind": "steer", "text": "Yes, but the kitchen one."}));
+        events.push(
+            serde_json::json!({"kind": "approval_resolved", "id": 1, "approved": false,
+            "not_approved": "changed"}),
+        );
+        events.extend(walk(2, "the kitchen table", "O14"));
+        for tool in ["find_tool", "run_mission"] {
+            events.push(serde_json::json!({"kind": "tool_finished", "tool": tool,
+                "status": "succeeded"}));
+        }
+        events.push(serde_json::json!({"kind": "mission_finished", "id": "m",
+            "outcome": "success"}));
+        events.push(serde_json::json!({"kind": "answered", "id": 3, "answer": "later"}));
+
+        let Drawn { case, why } = from_log(&log_of(&events), "table");
+
+        assert_eq!(case.say, ["Go to the table."]);
+        assert_eq!(case.answers, ["the red one"], "up to where it was changed");
+        assert_eq!(case.expect.not_steps, ["GoToPlace(target=O13)"]);
+        assert_eq!(case.expect.steps, ["GoToPlace(target=O14)"]);
+        assert_eq!(case.expect.tools, ["run_mission"]);
+        assert!(why.ends_with("said: Yes, but the kitchen one."), "{why}");
     }
 
     #[test]

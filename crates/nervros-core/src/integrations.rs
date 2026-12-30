@@ -260,6 +260,26 @@ impl Goals {
             .collect()
     }
 
+    /// The ids of the open goals.
+    pub(crate) fn ids(&self) -> HashSet<uuid::Uuid> {
+        crate::lock(&self.open).keys().copied().collect()
+    }
+
+    /// Waits until each goal open now but `others` has ended or its cancel was answered, at most
+    /// as long as cancels are retried.
+    pub(crate) async fn settled(&self, others: &HashSet<uuid::Uuid>) {
+        let left: Vec<uuid::Uuid> = self.ids().difference(others).copied().collect();
+        let settling = async {
+            while left
+                .iter()
+                .any(|id| crate::lock(&self.open).contains_key(id))
+            {
+                tokio::time::sleep(SETTLED_EVERY).await;
+            }
+        };
+        let _ = tokio::time::timeout(CANCEL_RETRY * 2 * CANCEL_TRIES, settling).await;
+    }
+
     /// Cancels every open goal; returns the ones whose cancel failed, as "action: why".
     pub async fn cancel_all(&self) -> Vec<String> {
         let cancels: Vec<(String, nervros_ros::CancelFn)> = crate::lock(&self.open)
@@ -333,6 +353,8 @@ const PAUSE_SETTLE: Duration = Duration::from_millis(500);
 /// How often, and how far apart, a goal's cancel is retried before it is given up for gone.
 const CANCEL_TRIES: u32 = 10;
 const CANCEL_RETRY: Duration = Duration::from_secs(1);
+/// How often it is looked whether goals have settled.
+const SETTLED_EVERY: Duration = Duration::from_millis(20);
 
 /// Cancels a goal, retrying, and keeps it among the open goals until a cancel is answered: a stop
 /// and the watchdog must still see a goal whose cancel failed.

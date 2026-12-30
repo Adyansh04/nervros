@@ -65,14 +65,32 @@ fn describe(e: &Value) -> Option<String> {
         "tool_started" => format!("  > {} {}", s("tool"), e["args"]),
         "tool_finished" => format!("  < {} {} {}", s("tool"), s("status"), s("message")),
         "approval_requested" => format!("  ? approve {}: {}", s("tool"), s("reason")),
-        "approval_resolved" => format!(
-            "  ? {}",
-            if e["approved"].as_bool() == Some(true) {
-                "approved"
+        "approval_resolved" => {
+            let said = match e["not_approved"].as_str() {
+                None if e["approved"].as_bool() == Some(true) => "approved",
+                Some("changed") => "changed in words",
+                Some("unanswered") => "nobody answered",
+                Some("disarmed") => "disarmed",
+                _ => "denied",
+            };
+            format!("  ? {said}")
+        }
+        "asked" => {
+            let choices = e["choices"].as_array().map_or(&[][..], Vec::as_slice);
+            let choices: Vec<String> = choices
+                .iter()
+                .filter_map(|c| c["label"].as_str().map(flat))
+                .collect();
+            let choices = if choices.is_empty() {
+                String::new()
             } else {
-                "denied"
-            }
-        ),
+                format!(" ({})", choices.join(" / "))
+            };
+            format!("  ? {}{choices}", s("text"))
+        }
+        "answered" if e["answer"].is_null() => "  nobody answered".to_owned(),
+        "answered" => format!("  answered: {}", s("answer")),
+        "started_afresh" => "  [forgotten, with the conversation up to here]".to_owned(),
         "mission_planned" => {
             let steps: Vec<String> = e["steps"]
                 .as_array()
@@ -83,6 +101,14 @@ fn describe(e: &Value) -> Option<String> {
             format!("  plan: {}", steps.join(" -> "))
         }
         "mission_progress" if s("node").is_empty() => format!("  [{} {}]", s("step"), s("status")),
+        "step_judged" => {
+            let what = match e["work"].as_str() {
+                Some("done") => "checked",
+                Some("notdone") => "did not do its work",
+                _ => "could not be checked",
+            };
+            format!("  [{} {what}: {}]", s("step"), s("detail"))
+        }
         "mission_finished" => {
             let mut line = format!("  [mission {}]", s("outcome"));
             if !s("failed_step").is_empty() {
@@ -339,6 +365,10 @@ pub async fn forget(profile_path: &Path, args: ForgetArgs) -> Result<()> {
         bail!("say what to forget: --when, --place, --pictures or --everything");
     }
     let profile = crate::load(profile_path)?;
+    // A session that runs holds the conversation, the notes and the incidents, and writes them again.
+    let _robot =
+        nervros_core::app::take_robot(&nervros_core::app::state_dir(), &profile.robot.name)
+            .context("forget in its window or chat, or close that first")?;
     let now = nervros_core::now_s();
     let period = match &args.when {
         Some(when) => clock::period(when, now).map_err(anyhow::Error::msg)?,
@@ -355,7 +385,15 @@ pub async fn forget(profile_path: &Path, args: ForgetArgs) -> Result<()> {
         room,
     };
     let there = records.tally(&scope).await.map_err(anyhow::Error::msg)?;
-    println!("this deletes {} for good", there.said());
+    let of = match args.when {
+        Some(_) => format!(
+            " from {} to {}",
+            clock::said(period.from_s, now),
+            clock::said(period.to_s.min(now), now)
+        ),
+        None => String::new(),
+    };
+    println!("this deletes {}{of} for good", there.said());
     if !args.yes {
         print!("type \"forget\" to go on: ");
         std::io::stdout().flush()?;
@@ -386,10 +424,14 @@ async fn records(profile: &Profile) -> Result<Records> {
     Ok(Records {
         kept: open_memory(profile)?,
         world: WorldMemory::new(robot, profile.world.clone()),
-        places: nervros_core::places::Places::new(profile, None),
+        places: nervros_core::places::Places::new(
+            profile,
+            nervros_core::app::places_file(profile, &state),
+        ),
         incidents: Arc::new(nervros_core::incident::Store::open(Some(incidents))),
         keyframes: Some(nervros_core::vision::Keyframes::kept_in(keyframes)),
         logs: Some(state.join("logs")),
+        robot: profile.robot.name.clone(),
     })
 }
 
@@ -416,4 +458,37 @@ pub fn case(which: &str, id: &str, append: Option<&Path>) -> Result<()> {
         ),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_replay_tells_what_was_asked_answered_and_checked() {
+        let line = |event: Value| describe(&event).unwrap();
+        let asked = json!({"kind": "asked", "id": 1, "text": "How far?",
+                           "choices": [{"label": "0.5 m"}, {"label": "1 m"}]});
+        assert_eq!(line(asked), "  ? How far? (0.5 m / 1 m)");
+        let answer = |answer: Value| line(json!({"kind": "answered", "id": 1, "answer": answer}));
+        assert_eq!(answer(json!("1 m")), "  answered: 1 m");
+        assert_eq!(answer(Value::Null), "  nobody answered");
+        let resolved = |why: &str| {
+            line(
+                json!({"kind": "approval_resolved", "id": 1, "approved": false,
+                        "not_approved": why}),
+            )
+        };
+        assert_eq!(resolved("changed"), "  ? changed in words");
+        assert_eq!(resolved("unanswered"), "  ? nobody answered");
+        let judged = json!({"kind": "step_judged", "id": "m", "step": "s2", "work": "notdone",
+                            "detail": "the left hand holds nothing"});
+        assert_eq!(
+            line(judged),
+            "  [s2 did not do its work: the left hand holds nothing]"
+        );
+        assert_eq!(describe(&Value::Null), None, "a log's first line");
+    }
 }

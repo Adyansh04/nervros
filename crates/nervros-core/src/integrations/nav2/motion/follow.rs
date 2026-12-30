@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::f64::consts::TAU;
 use std::time::Duration;
 
+use nervros_ros::GoalStatus;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -32,6 +33,9 @@ const GONE_STANDING_S: f64 = 5.0;
 /// How far the target moves before its trail gets a new point, m: more than the sightings of a
 /// standing one waver by.
 const TRAIL_STEP_M: f64 = 0.15;
+/// Unseen for longer than this, s, and seen again farther off than this, m, nobody knows its way.
+const GAP_S: f64 = 2.0;
+const GAP_M: f64 = 1.0;
 const TRAIL_MAX: usize = 200;
 /// The last of its points are drawn, no more often than this: each drawing goes into the session's
 /// log.
@@ -162,6 +166,12 @@ impl Pursuit {
             self.began = Some(at);
         }
         self.began = self.began.filter(|from| dist(*from, at) < SET_OUT_M);
+        // Out of sight it may have gone round a corner: a line across the gap may lie in a wall.
+        let gap =
+            |(last, last_s): (Point, f64)| self.now_s - last_s > GAP_S && dist(last, at) > GAP_M;
+        if self.seen.is_some_and(gap) {
+            self.trail.clear();
+        }
         self.seen = Some((at, self.now_s));
         self.search = None;
         let last = self.trail.back();
@@ -426,30 +436,36 @@ impl Eyes {
         })
     }
 
-    /// Where the target is, when something new says so.
-    async fn look(&mut self, m: &Motions) -> Option<Point> {
+    /// Where the target is in the map, when something new says so.
+    ///
+    /// # Errors
+    ///
+    /// The world model tracks it in another frame.
+    async fn look(&mut self, m: &Motions) -> Result<Option<Point>, String> {
+        let map = &m.profile.ros.map_frame;
         match self {
             Self::Frame(frame) => {
                 let links = m.robot.tf_links();
-                let link = links.iter().find(|l| l.child == *frame)?;
-                if !link.is_static && link.age > FRESH {
-                    return None;
-                }
-                let at = m.robot.transform(&m.profile.ros.map_frame, frame).ok()?;
-                Some((at.translation[0], at.translation[1]))
+                let fresh = links
+                    .iter()
+                    .any(|l| l.child == *frame && (l.is_static || l.age <= FRESH));
+                let at = m.robot.transform(map, frame).ok().filter(|_| fresh);
+                Ok(at.map(|at| (at.translation[0], at.translation[1])))
             }
             Self::World { topic, taken_s, .. } => {
                 let types = "geometry_msgs/msg/PoseStamped";
                 let said = m
                     .robot
-                    .latest_fresh_shared(topic, types, Duration::ZERO, FRESH)
-                    .await
-                    .ok()?;
+                    .latest_fresh_shared(topic, types, Duration::ZERO, FRESH);
+                let Ok(said) = said.await else {
+                    return Ok(None);
+                };
+                crate::zones::in_map_frame(&said, map)?;
                 let stamp_s = crate::stamp_s(&said["header"]["stamp"]);
                 let new = stamp_s > *taken_s;
                 *taken_s = stamp_s.max(*taken_s);
                 let at = &said["pose"]["position"];
-                at["x"].as_f64().zip(at["y"].as_f64()).filter(|_| new)
+                Ok(at["x"].as_f64().zip(at["y"].as_f64()).filter(|_| new))
             }
         }
     }
@@ -523,12 +539,17 @@ impl<'a> Legs<'a> {
         let Some(Moving { mut goal, .. }) = self.moving.take() else {
             return Ok(());
         };
-        goal.open
-            .cancel()
+        let cancelled = goal.open.cancel().await;
+        // One that ended a moment ago has nothing left to cancel, and says so.
+        let ended = tokio::time::timeout(PAUSE_SETTLE, goal.result)
             .await
-            .map_err(|e| format!("a walk's cancel was not confirmed ({e}); it is retried"))?;
-        let _ = tokio::time::timeout(PAUSE_SETTLE, goal.result).await;
-        Ok(())
+            .is_ok();
+        match cancelled {
+            Err(e) if !ended => Err(format!(
+                "a walk's cancel was not confirmed ({e}); it is retried"
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Does `act` from `here`, unless what is on its way does for it.
@@ -577,7 +598,7 @@ impl<'a> Legs<'a> {
     ///
     /// # Errors
     ///
-    /// As [`Self::go`].
+    /// As [`Self::go`], or the walk was cancelled from outside.
     async fn ended(&mut self, here: Point) -> Result<Option<Act>, Failed> {
         let Some(moving) = &mut self.moving else {
             return Ok(None);
@@ -603,6 +624,12 @@ impl<'a> Legs<'a> {
             Err(oneshot::error::TryRecvError::Closed) => Err("Nav2 went away".to_owned()),
         };
         self.moving = None;
+        // Not by this step, which waits for its own cancels: somebody wants the robot to stand.
+        if let Ok(r) = &result
+            && r.status == GoalStatus::Canceled
+        {
+            return Err("the walk was cancelled from outside".into());
+        }
         match result.map_err(Failed::from).and_then(ended) {
             Ok(_) if matches!(act, Act::Walk(..)) => {
                 self.failures.0 = 0;
@@ -659,7 +686,8 @@ impl Motions {
     ///
     /// # Errors
     ///
-    /// It is lost, Nav2 finds no way to it, or the mission was stopped.
+    /// It is lost or was never seen, the world model tracks it in another frame, Nav2 finds no way
+    /// to it, a walk was cancelled from outside, or the mission was stopped.
     pub(super) async fn follow(
         &self,
         wanted: Wanted<'_>,
@@ -698,7 +726,7 @@ impl Motions {
             let passed_s = std::mem::replace(&mut before, Instant::now())
                 .elapsed()
                 .as_secs_f64();
-            if let Some(at) = eyes.look(self).await {
+            if let Some(at) = eyes.look(self).await? {
                 pursuit.sighted(at);
             }
             if drew.elapsed() >= DRAW_EVERY && pursuit.drawn() != drawn {
@@ -721,7 +749,11 @@ impl Motions {
                 pursuit.now_s >= wanted.seconds || (wanted.until_it_stops && pursuit.has_stopped());
             if over {
                 legs.halt().await?;
-                return Ok(pursuit.seen.map(|(at, _)| at));
+                // Nobody was followed who was never seen.
+                return match pursuit.seen {
+                    Some((at, _)) => Ok(Some(at)),
+                    None => Err(pursuit.lost(wanted.target).into()),
+                };
             }
             if pursuit.unseen_s() > self.config.follow.lost_s {
                 legs.halt().await?;

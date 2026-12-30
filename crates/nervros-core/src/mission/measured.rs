@@ -192,8 +192,11 @@ impl Missions {
         if !chosen.is_empty() {
             return (chosen, base);
         }
-        let takes = |hand: &&str| resources.iter().any(|r| r == &format!("{hand}_arm"));
-        (names().filter(takes).map(str::to_owned).collect(), base)
+        // `left_arm` and `right_arm` are the contract's; the hand on the arm has the robot's name.
+        let hands = &self.config.hands;
+        let arms = resources.iter().filter(|r| r.ends_with("_arm"));
+        let taken: std::collections::BTreeSet<&str> = arms.map(|arm| hands.of_group(arm)).collect();
+        (taken.into_iter().map(str::to_owned).collect(), base)
     }
 
     /// Reads each of `signals` once; one with no message lately keeps what it had.

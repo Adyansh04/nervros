@@ -97,7 +97,7 @@ pub struct Skill {
     /// Its own timeout; a step may ask for less, never more.
     pub max_duration_s: f64,
     /// The argument that says how long it takes, s, as a wait's does: its step then has that long
-    /// and a little more, unless the plan gives it less.
+    /// and a little more, unless the plan gives it a timeout of its own.
     #[serde(default)]
     pub lasts: Option<String>,
     /// Whether running it twice does no more than running it once. One that is not (a straight

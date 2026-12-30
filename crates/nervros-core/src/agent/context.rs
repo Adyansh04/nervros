@@ -76,14 +76,10 @@ fn stack_rules(has: &dyn Fn(&str) -> bool) -> Option<String> {
         .filter(|t| has(t))
         .collect();
     let mut sentences = Vec::new();
-    if let Some((last, rest)) = settings.split_last() {
-        let list = if rest.is_empty() {
-            last.clone()
-        } else {
-            format!("{} and {last}", rest.join(", "))
-        };
+    if !settings.is_empty() {
         sentences.push(format!(
-            "How the robot moves is changed with tools, never with a mission: {list}."
+            "How the robot moves is changed with tools, never with a mission: {}.",
+            crate::listed(&settings)
         ));
     }
     if !checks.is_empty() {

@@ -8,10 +8,11 @@ use serde_json::{Map, Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
 use super::execution::Reported;
-use super::plan::{Author as By, Compiled};
+use super::plan::{Author as By, Compiled, PlannedStep};
 use super::{Missions, Outcome};
 use crate::guard::Autonomy;
 use crate::job::Context;
+use crate::lock;
 use crate::session::Event;
 use crate::tools::Status;
 
@@ -58,6 +59,8 @@ impl From<NotRun> for String {
 
 /// What a job hears when it was stopped, or ran out of time, before its mission ended.
 const STOPPED: &str = "the job was stopped";
+/// How many jobs' steps are kept: more never run at once.
+const JOBS: usize = 8;
 /// How long a stopped job waits for its mission to take the cancel.
 const JOB_CANCEL_WAIT: Duration = Duration::from_secs(8);
 
@@ -77,8 +80,9 @@ impl Missions {
         intent: &str,
         steps: Value,
     ) -> Result<MissionEnd, NotRun> {
+        let after = self.done_by(ctx.id());
         let checked = self
-            .plan(json!({"intent": intent, "steps": steps}), By::Job)
+            .plan_after(json!({"intent": intent, "steps": steps}), By::Job, after)
             .await;
         if checked.status != Status::Succeeded {
             return Err(NotRun::Refused(checked.message));
@@ -101,6 +105,7 @@ impl Missions {
         // Subscribed before the launch, so even a mission refused at once is heard ending.
         let mut events = session.subscribe();
         compiled.plan.intent = format!("{intent} (job {})", ctx.id());
+        let does = compiled.steps.clone();
         let id = self
             .launch(compiled, Reported::ToJob, None)
             .await
@@ -129,6 +134,9 @@ impl Missions {
                     fault,
                     ..
                 }) if ended == id => {
+                    if outcome == Outcome::Success {
+                        self.did(ctx.id(), does);
+                    }
                     return Ok(MissionEnd {
                         id,
                         outcome,
@@ -154,6 +162,27 @@ impl Missions {
 }
 
 impl Missions {
+    /// The steps job `job` has done so far.
+    fn done_by(&self, job: &str) -> Vec<PlannedStep> {
+        let done = lock(&self.done);
+        let theirs = done.iter().find(|(of, _)| of == job);
+        theirs.map(|(_, steps)| steps.clone()).unwrap_or_default()
+    }
+
+    /// Keeps that job `job` has done `steps`, of the last [`JOBS`] jobs.
+    fn did(&self, job: &str, steps: Vec<PlannedStep>) {
+        let mut done = lock(&self.done);
+        let mut theirs = match done.iter().position(|(of, _)| of == job) {
+            Some(at) => done.remove(at).1,
+            None => Vec::new(),
+        };
+        theirs.extend(steps);
+        if done.len() == JOBS {
+            done.remove(0);
+        }
+        done.push((job.to_owned(), theirs));
+    }
+
     /// Whether job `ctx` may run the plan `hash` compiled to: every step within its approval,
     /// no rule of the profile against it, and the robot armed to act.
     fn may_run_for(&self, ctx: &Context, hash: &str, compiled: &Compiled) -> Result<(), NotRun> {

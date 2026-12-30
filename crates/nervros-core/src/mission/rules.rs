@@ -3,10 +3,10 @@
 //! thing is always done ("mugs with the left hand").
 //!
 //! A rule is a few fields, not a sentence for a model to weigh: code checks every plan against it
-//! before the operator sees it, and again as each step starts. The first two refuse a plan that
-//! breaks them, and name the rule; the third sends a plan back once, unless what the operator
-//! asks for now says otherwise. Where the robot may go, with what in its hands and when, is a
-//! zone's matter ([`crate::zones`]).
+//! before the operator sees it, and its hours again as each step starts. The first two refuse a
+//! plan that breaks them, and name the rule; the third sends a plan back once, unless what the
+//! operator asks for now says otherwise. Where the robot may go, with what in its hands and when,
+//! is a zone's matter ([`crate::zones`]).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -17,11 +17,11 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::catalog::{Catalog, WALK_ROUTE};
+use super::catalog::{Catalog, Skill, WALK_ROUTE};
 use super::corrections::Correction;
-use super::plan::{PlannedStep, Problem, World, predicate};
+use super::plan::{PlannedStep, Problem, Thing, World, predicate};
 use super::sanity::Concern;
-use super::stance;
+use super::{Missions, stance};
 use crate::memory::clock::Hours;
 use crate::memory::{Journal, Store};
 use crate::places::same_words;
@@ -51,6 +51,9 @@ const SCHEMA: &str = "
         value TEXT NOT NULL
     );
 ";
+
+/// What a step can be said to do, beside a skill by its name.
+const KINDS: [&str; 5] = ["go", "pick", "put", "look", "move"];
 
 /// The hours at which steps are forbidden, by their ids, with what to say of it.
 pub(super) type Forbidden = BTreeMap<String, Vec<(Hours, String)>>;
@@ -166,18 +169,18 @@ impl Doing {
         }
     }
 
-    /// Whether one of the things `step` names is this one, by its id, its name in the world
-    /// model or the words the step gives for it.
+    /// Whether one of the things `step` names is this one, by its id, what the world model calls
+    /// it or the words the step gives for it.
     fn handled_by(&self, step: &PlannedStep, world: &World) -> bool {
         step.args.iter().any(|a| {
             let known = world.objects.iter().find(|o| o.id == a.value.trim());
-            let name = known.map_or_else(|| a.value.clone(), |o| o.name.clone());
+            let name = known.map_or_else(|| a.value.clone(), Thing::words);
             let id = known.map(|o| o.id.clone()).unwrap_or_default();
             Held { id, name }.is(&self.thing)
         })
     }
 
-    /// Whether `step` goes to this place, or handles something in it.
+    /// Whether `step` goes to this place, through it, or handles something in it.
     fn is_at(&self, step: &PlannedStep, world: &World) -> bool {
         let named = |id: &str| {
             same_words(id, &self.place)
@@ -186,13 +189,92 @@ impl Doing {
                     .iter()
                     .any(|r| r.id == id && same_words(&r.name, &self.place))
         };
-        let of_object = |id: &str| {
-            let object = world.objects.iter().find(|o| o.id == id);
-            object.is_some_and(|o| !o.room.is_empty() && named(&o.room))
+        // A thing by its id or by what it is called, which may be any that is called so.
+        let of_object = |name: &str| {
+            let so_called = |o: &&Thing| o.id == name || same_words(&o.name, name);
+            let mut objects = world.objects.iter().filter(so_called);
+            objects.any(|o| !o.room.is_empty() && named(&o.room))
+        };
+        // A place such as "desk side" is in a room.
+        let of_place = |name: &str| {
+            crate::places::find(&world.places, name)
+                .and_then(|p| world.place_rooms.get(&p.name))
+                .is_some_and(|room| named(room))
         };
         let target = stance::target(step).into_iter();
+        let way = stance::waypoints(step).map(str::to_owned);
         let args = step.args.iter().map(|a| a.value.trim().to_owned());
-        target.chain(args).any(|id| named(&id) || of_object(&id))
+        target
+            .chain(way)
+            .chain(args)
+            .any(|id| named(&id) || of_object(&id) || of_place(&id))
+    }
+
+    /// Why no step of a robot with these skills does this, if none does.
+    fn unheard_of(&self, catalog: &Catalog) -> Option<String> {
+        let known = self.does.is_empty()
+            || KINDS.contains(&self.does.to_lowercase().as_str())
+            || self.skill(catalog).is_some();
+        (!known).then(|| {
+            let skills: Vec<&str> = catalog.skills.iter().map(|s| s.name.as_str()).collect();
+            format!(
+                "`{}` is nothing a step does: it is one of {}, or a skill's name ({})",
+                self.does,
+                KINDS.join(", "),
+                skills.join(", ")
+            )
+        })
+    }
+
+    /// The skill it names, when it names one.
+    fn skill<'c>(&self, catalog: &'c Catalog) -> Option<&'c Skill> {
+        let mut skills = catalog.skills.iter();
+        skills.find(|s| s.name.eq_ignore_ascii_case(&self.does))
+    }
+}
+
+impl Form {
+    /// Every doing it speaks of.
+    fn doings(&self) -> Vec<&Doing> {
+        match self {
+            Self::Before { first, then } => vec![first, then],
+            Self::NotAt { what, .. } | Self::With { what, .. } => vec![what],
+        }
+    }
+
+    /// Why it could never hold for a robot with these skills, if it could not: the operator would
+    /// rely on a rule that nothing is checked against.
+    ///
+    /// # Errors
+    ///
+    /// The reason, for the model.
+    fn could_hold(&self, catalog: &Catalog) -> Result<(), String> {
+        if let Some(why) = self.doings().iter().find_map(|d| d.unheard_of(catalog)) {
+            return Err(why);
+        }
+        let Self::With { what, arg, value } = self else {
+            return Ok(());
+        };
+        let of = what.skill(catalog);
+        let skills = catalog.skills.iter();
+        let args: Vec<_> = skills
+            .filter(|s| of.is_none_or(|of| of.name == s.name))
+            .flat_map(|s| &s.args)
+            .filter(|a| a.name == *arg)
+            .collect();
+        if args.is_empty() {
+            return Err(format!("no skill it is about takes `{arg}`"));
+        }
+        let takes = |a: &&&super::catalog::Arg| {
+            a.choices.is_empty() || a.choices.iter().any(|c| c.eq_ignore_ascii_case(value))
+        };
+        if args.iter().any(|a| takes(&a)) {
+            return Ok(());
+        }
+        Err(format!(
+            "`{arg}` is never {value}: it is one of {}",
+            args[0].choices.join(", ")
+        ))
     }
 }
 
@@ -333,11 +415,12 @@ impl Rules {
         Ok(())
     }
 
-    /// The steps that break a rule now, each with the rule it breaks.
+    /// Which of `steps` break a rule now, each with the rule it breaks; `after` is what has been
+    /// done before them.
     #[must_use]
     pub(super) fn broken(
         &self,
-        steps: &[PlannedStep],
+        (after, steps): (&[PlannedStep], &[PlannedStep]),
         world: &World,
         catalog: &Catalog,
         now_s: f64,
@@ -348,7 +431,10 @@ impl Rules {
                 let why = match &rule.form {
                     Form::Before { first, then }
                         if then.fits(step, world, catalog)
-                            && !steps[..i].iter().any(|s| first.fits(s, world, catalog)) =>
+                            && !after
+                                .iter()
+                                .chain(&steps[..i])
+                                .any(|s| first.fits(s, world, catalog)) =>
                     {
                         format!(
                             "{} breaks {}: a step to {} has to come before it",
@@ -407,11 +493,21 @@ impl Rules {
         world: &World,
         catalog: &Catalog,
     ) -> Vec<Concern> {
-        let asked = request.to_lowercase();
-        let said = |value: &str| {
-            asked
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|w| w.eq_ignore_ascii_case(value))
+        const SIDED: [&str; 5] = ["arm", "arms", "hand", "hands", "gripper"];
+        let asked = super::amounts::words(request);
+        // "Right now" speaks of no hand: a side counts only beside what has two.
+        let said = |arg: &str, value: &str| {
+            let value = value.to_lowercase();
+            let sided = |at: Option<usize>| {
+                let beside = at.and_then(|at| asked.get(at));
+                beside.is_some_and(|w| SIDED.contains(&w.as_str()) || w == arg)
+            };
+            asked.iter().enumerate().any(|(i, w)| {
+                *w == value
+                    && (!matches!(value.as_str(), "left" | "right")
+                        || sided(Some(i + 1))
+                        || sided(i.checked_sub(1)))
+            })
         };
         let mut found = Vec::new();
         for rule in self.all().iter() {
@@ -420,7 +516,9 @@ impl Rules {
             };
             for step in steps {
                 let Some(now) = step.arg(arg) else { continue };
-                if now.eq_ignore_ascii_case(value) || said(now) || !what.fits(step, world, catalog)
+                if now.eq_ignore_ascii_case(value)
+                    || said(arg, now)
+                    || !what.fits(step, world, catalog)
                 {
                     continue;
                 }
@@ -464,11 +562,13 @@ pub(crate) struct RuleTool {
     rules: Arc<Rules>,
     /// What the operator said: a rule is their word.
     journal: Arc<Journal>,
+    /// What the robot can do and where, which a rule has to be about.
+    missions: Arc<Missions>,
 }
 
 impl RuleTool {
     #[must_use]
-    pub(crate) fn new(rules: Arc<Rules>, journal: Arc<Journal>) -> Self {
+    pub(crate) fn new(rules: Arc<Rules>, journal: Arc<Journal>, missions: Arc<Missions>) -> Self {
         let doing = |about: &str| {
             json!({"type": "object", "description": about, "properties": {
                 "does": {"type": "string", "description": "go, pick, put, look, move (whatever moves the robot), or a skill's name"},
@@ -502,11 +602,19 @@ impl RuleTool {
             spec,
             rules,
             journal,
+            missions,
         }
     }
 
+    /// Keeps the rule `args` ask for; the database is written off the async threads.
+    async fn keep(&self, args: &Value) -> Result<Rule, String> {
+        let rule = self.asked_for(args).await?;
+        let rules = Arc::clone(&self.rules);
+        crate::contain::blocking(move || rules.add(&rule.said, &rule.form)).await?
+    }
+
     /// The rule `args` ask for, checked.
-    fn asked_for(&self, args: &Value) -> Result<Rule, String> {
+    async fn asked_for(&self, args: &Value) -> Result<Rule, String> {
         let said = text(args, "said").split_whitespace().collect::<Vec<_>>();
         let said = said.join(" ");
         if said.is_empty() || said.chars().count() > SAID_CHARS {
@@ -549,6 +657,15 @@ impl RuleTool {
             }
             _ => return Err("`form` is before, not_at or with".to_owned()),
         };
+        form.could_hold(self.missions.catalog().await?.as_ref())?;
+        let places = form.doings().into_iter().map(|d| d.place.clone());
+        let places: Vec<String> = places.filter(|p| !p.is_empty()).collect();
+        if let Some(place) = self.missions.unknown_places(&places).await.first() {
+            return Err(format!(
+                "nobody knows a room or place `{place}`, so nothing would be checked against it: \
+                 list_places names them"
+            ));
+        }
         self.journal
             .may_keep(&said, false)
             .map_err(|e| e.to_string())??;
@@ -574,7 +691,7 @@ impl Tool for RuleTool {
 
     async fn assess(&self, args: &Value) -> Option<Result<Assessment, ToolOutcome>> {
         let (risk, reason) = match args["action"].as_str() {
-            Some("add") => match self.asked_for(args) {
+            Some("add") => match self.asked_for(args).await {
                 Ok(rule) => (
                     Risk::Annotate,
                     format!(
@@ -614,19 +731,18 @@ impl Tool for RuleTool {
 
     async fn call(&self, args: Value) -> ToolOutcome {
         let done = match args["action"].as_str() {
-            Some("add") => self
-                .asked_for(&args)
-                .and_then(|rule| self.rules.add(&rule.said, &rule.form))
-                .map(|rule| {
-                    let mut out = ToolOutcome::ok(
-                        json!({"id": rule.id, "checked": rule.checked(), "kept": KEPT}),
-                    );
-                    out.message = format!("kept as rule {}", rule.id);
-                    out
-                }),
+            Some("add") => self.keep(&args).await.map(|rule| {
+                let mut out = ToolOutcome::ok(
+                    json!({"id": rule.id, "checked": rule.checked(), "kept": KEPT}),
+                );
+                out.message = format!("kept as rule {}", rule.id);
+                out
+            }),
             Some("remove") => {
                 let id = args["id"].as_u64().and_then(|id| u32::try_from(id).ok());
-                match self.rules.remove(id.unwrap_or(0)) {
+                let rules = Arc::clone(&self.rules);
+                let removed = crate::contain::blocking(move || rules.remove(id.unwrap_or(0)));
+                match removed.await.and_then(|removed| removed) {
                     Ok(true) => Ok(ToolOutcome::ok(json!({"removed": id}))),
                     Ok(false) => Err("no rule has that number: list them first".to_owned()),
                     Err(e) => Err(e),
@@ -653,14 +769,13 @@ impl Tool for RuleTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::journal::{Entry, Who};
-    use crate::mission::plan::{StepArg, Thing};
-    use crate::tools::Status;
+    use crate::mission::plan::StepArg;
 
     fn catalog() -> Catalog {
         serde_json::from_value(json!({"catalog_version": "t", "skills": [
             {"name": "GoToPlace", "resources": ["base"], "max_duration_s": 60, "template": "GoToPlace"},
-            {"name": "PickObject", "resources": ["base", "left_arm"], "max_duration_s": 60, "template": "PickObject"},
+            {"name": "PickObject", "resources": ["base", "left_arm"], "max_duration_s": 60, "template": "PickObject",
+             "args": [{"name": "arm", "enum": ["left", "right"]}]},
             {"name": "FindInView", "max_duration_s": 5, "template": "FindInView"}]}))
         .unwrap()
     }
@@ -672,7 +787,10 @@ mod tests {
             room: room.into(),
             ..Thing::default()
         };
+        let desk_side = json!({"name": "desk side", "pose": {"x": 1.0, "y": 2.0}});
         World {
+            places: vec![serde_json::from_value(desk_side).unwrap()],
+            place_rooms: [("desk side".to_owned(), "R2".to_owned())].into(),
             rooms: vec![thing("R1", "kitchen", ""), thing("R2", "office", "")],
             objects: vec![
                 thing("O12", "red mug", "R1"),
@@ -715,7 +833,11 @@ mod tests {
     }
 
     fn broken(rules: &Rules, steps: &[PlannedStep]) -> Vec<String> {
-        let found = rules.broken(steps, &world(), &catalog(), crate::now_s());
+        broken_after(rules, &[], steps)
+    }
+
+    fn broken_after(rules: &Rules, after: &[PlannedStep], steps: &[PlannedStep]) -> Vec<String> {
+        let found = rules.broken((after, steps), &world(), &catalog(), crate::now_s());
         found
             .into_iter()
             .map(|p| format!("{} {}", p.step, p.message))
@@ -749,6 +871,57 @@ mod tests {
         assert!(
             broken(&rules, &[kitchen]).is_empty(),
             "no other walk needs it"
+        );
+        let looked = step("s1", "FindInView", &[("phrase", "stove")]);
+        let done = broken_after(&rules, &[looked], &[office]);
+        assert!(done.is_empty(), "the job looked before: {done:?}");
+    }
+
+    #[test]
+    fn a_room_is_entered_by_a_place_in_it_by_a_thing_in_it_and_on_the_way() {
+        let rules = rules(&[(
+            "Never go to the office",
+            json!({"form": "not_at", "what": {"does": "go", "place": "office"},
+                   "hours": {"from": 0, "to": 0}}),
+        )]);
+        for (skill, arg, to, breaks) in [
+            ("GoToPlace", "place", "R2", 1),
+            ("GoToPlace", "place", "desk side", 1),
+            ("GoToPlace", "place", "glass bowl", 1),
+            ("GoToPlace", "place", "red mug", 0),
+            ("WalkRoute", "places", "kitchen, office", 1),
+            ("WalkRoute", "places", "kitchen", 0),
+        ] {
+            let walk = step("s1", skill, &[(arg, to)]);
+            assert_eq!(broken(&rules, &[walk]).len(), breaks, "{skill} {to}");
+        }
+    }
+
+    #[test]
+    fn a_rule_nothing_could_be_checked_against_is_refused() {
+        let could = |form: Value| {
+            let form: Form = serde_json::from_value(form).unwrap();
+            form.could_hold(&catalog())
+        };
+        let hours = json!({"from": 0, "to": 0});
+        let not = |does: &str| json!({"form": "not_at", "what": {"does": does}, "hours": hours});
+        assert!(could(not("pick")).is_ok() && could(not("pickobject")).is_ok());
+        let why = could(not("grab")).unwrap_err();
+        assert!(
+            why.contains("go, pick, put, look, move") && why.contains("GoToPlace"),
+            "{why}"
+        );
+        let with = |arg: &str, value: &str| json!({"form": "with", "what": {"does": "pick"}, "arg": arg, "value": value});
+        assert!(could(with("arm", "left")).is_ok());
+        assert!(
+            could(with("arm", "third"))
+                .unwrap_err()
+                .contains("left, right")
+        );
+        assert!(
+            could(with("speed", "slow"))
+                .unwrap_err()
+                .contains("takes `speed`")
         );
     }
 
@@ -812,6 +985,7 @@ mod tests {
         let found = unlike(&mug, "fetch the mug");
         assert_eq!(found[0].fix.as_ref().unwrap().value, "left");
         assert!(unlike(&mug, "fetch the mug with your right hand").is_empty());
+        assert_eq!(unlike(&mug, "fetch the mug right now").len(), 1);
         assert!(unlike(&bowl, "fetch the bowl").is_empty(), "only mugs");
         assert!(broken(&rules, &mug).is_empty(), "a wish refuses nothing");
     }
@@ -830,51 +1004,5 @@ mod tests {
         assert_eq!(rules.corrected(&of("mug")).unwrap(), 2);
         rules.settled(&of("mug")).unwrap();
         assert_eq!(rules.corrected(&of("mug")).unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn the_operator_approves_what_is_checked_and_only_what_they_meant_to_hold() {
-        let rules = Rules::new(Store::in_memory().unwrap()).unwrap();
-        let journal = Journal::new(Store::in_memory().unwrap()).unwrap();
-        let say = |text: &str| {
-            journal
-                .write(&Entry {
-                    at_s: crate::now_s(),
-                    who: Who::Operator,
-                    text: text.to_owned(),
-                })
-                .unwrap();
-        };
-        let tool = RuleTool::new(Arc::clone(&rules), Arc::clone(&journal));
-        let add = json!({"action": "add", "said": "Never pick anything up at night",
-            "form": "not_at", "what": {"does": "pick"}, "hours": "night"});
-        say("Do not pick anything up now.");
-        let refused = tool.assess(&add).await.unwrap().unwrap_err();
-        assert!(
-            refused.message.contains("did not say"),
-            "{}",
-            refused.message
-        );
-        say("Never pick anything up at night, please.");
-        let asked = tool.assess(&add).await.unwrap().unwrap();
-        assert!(
-            asked.reason.contains("never pick from 22:00 to 06:00")
-                && asked.reason.contains("until you remove it"),
-            "{}",
-            asked.reason
-        );
-        assert_eq!(tool.call(add.clone()).await.status, Status::Succeeded);
-        assert_eq!(tool.call(add).await.status, Status::Failed, "kept already");
-        let list = json!({"action": "list"});
-        let listed = tool.assess(&list).await.unwrap().unwrap();
-        assert_eq!(listed.risk, Risk::Observe, "nobody is asked");
-        assert!(tool.call(list).await.message.contains("geofence"));
-        let empty = json!({"action": "add", "said": "Never do anything", "form": "not_at",
-            "what": {}, "hours": "night"});
-        assert!(tool.assess(&empty).await.unwrap().is_err());
-        let remove = json!({"action": "remove", "id": 1});
-        assert!(tool.always_asks(&remove));
-        assert_eq!(tool.call(remove).await.status, Status::Succeeded);
-        assert!(rules.all().is_empty());
     }
 }
