@@ -20,6 +20,8 @@ use crate::llm::{AgentSource, LoopTool, ModelSettings, ToolReply};
 use crate::mission::check::content_words;
 use crate::tools::{Registry, Risk, Status, Tool, ToolOutcome, ToolSpec};
 
+/// The tool that looks up the ones a short list leaves out.
+pub(crate) const FIND_TOOL: &str = "find_tool";
 /// How many tools one search gives at most, and how long their definitions may be together: a
 /// result past the session's limit reaches the model cut.
 const MOST_FOUND: usize = 3;
@@ -58,13 +60,14 @@ impl Given {
     pub(super) fn with_fitting_tools(&self, said: String, asked: Option<&str>) -> String {
         let search = self.finder.as_ref().zip(asked);
         match search.map(|(finder, asked)| finder.found(asked, WORTH_NAMING, NAMED_CHARS)) {
-            Some(tools) if !tools.is_empty() => format!(
-                "{said}\n\n<tools>Of your other tools these may fit; call them through `use_tool`: \
-                 {}</tools>",
-                Value::Array(tools)
-            ),
+            Some(tools) if !tools.is_empty() => crate::llm::with_fitting_tools(&said, tools),
             _ => said,
         }
+    }
+
+    /// Whether it can look up tools it does not see, and call them.
+    pub(super) fn looks_up(&self) -> bool {
+        self.finder.is_some()
     }
 }
 
@@ -133,9 +136,14 @@ impl Toolset {
     }
 }
 
+/// Tools every model has, whatever its list says: to stop the robot, and to ask instead of guessing.
+const ALWAYS: [&str; 2] = ["stop", "ask"];
+
 /// Whether a model with these settings sees the tool `name` itself.
 pub(super) fn sees(settings: &ModelSettings, name: &str) -> bool {
-    settings.tool_list.is_empty() || settings.tool_list.iter().any(|p| glob_match(p, name))
+    settings.tool_list.is_empty()
+        || ALWAYS.contains(&name)
+        || settings.tool_list.iter().any(|p| glob_match(p, name))
 }
 
 /// The rules every model gets, then what one with these settings is told besides.
@@ -253,7 +261,7 @@ impl FindTool {
             }
         }, "required": ["need"], "additionalProperties": false});
         Self {
-            spec: ToolSpec::new("find_tool", &description, parameters, Risk::Observe),
+            spec: ToolSpec::new(FIND_TOOL, &description, parameters, Risk::Observe),
             entries: hidden.iter().map(Entry::new).collect(),
         }
     }
@@ -387,7 +395,7 @@ mod tests {
         let read = |asked: &str| short.with_fitting_tools(asked.to_owned(), Some(asked));
         let said = read("Record a file of two topics");
         assert!(
-            said.starts_with("Record a file of two topics\n\n<tools>"),
+            said.starts_with("Record a file of two topics\n\n<fitting-tools>"),
             "{said}"
         );
         assert!(
@@ -426,5 +434,6 @@ mod tests {
         assert!(sees(&settings(&[]), "bag"), "no list, no limit");
         assert!(sees(&settings(&["look", "nav_*"]), "nav_check"));
         assert!(!sees(&settings(&["look", "nav_*"]), "bag"));
+        assert!(sees(&settings(&["look"]), "stop") && sees(&settings(&["look"]), "ask"));
     }
 }

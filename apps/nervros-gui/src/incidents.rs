@@ -123,7 +123,7 @@ fn row(
             .on_hover_text("The agent explains it from the evidence, in the chat")
             .clicked()
         {
-            actions.push(Action::Send(Command::User(format!(
+            actions.push(Action::Send(Command::Begin(format!(
                 "Explain incident {}: what went wrong, and what should I do?",
                 incident.id
             ))));

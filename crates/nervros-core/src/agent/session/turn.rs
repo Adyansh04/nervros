@@ -202,6 +202,9 @@ async fn ask(
     if !sees {
         updated.drop_images();
     }
+    if !given.looks_up() {
+        updated.drop_fitting_tools();
+    }
     // A try only appends: the next one starts from the same messages without copying them again.
     let start = updated.len();
     loop {

@@ -104,7 +104,7 @@ privacy = { trains = true }                     # free endpoints may train on wh
 | `price` | none | US dollars per million tokens: `input`, `output`, `cache_read`, `cache_write`; needed on a budgeted provider. |
 | `max_tokens` | none | The longest reply, in tokens; needed on `anthropic`, and the bound on a streamed reply. |
 | `max_tokens_field` | none | The request field `max_tokens` goes out in when the API names it otherwise: `"max_completion_tokens"` for OpenAI's reasoning models, which refuse `max_tokens`. Their `reasoning_effort` goes in `params`. |
-| `tool_list` | all | The agent's tools this model is given, by name or pattern (`"nav_*"`), for one that chooses badly among many; see below. |
+| `tool_list` | all | The agent's tools this model is given, by name or pattern (`"nav_*"`), for one that chooses badly among many; `stop` and `ask` it always has. See below. |
 | `tool_search` | `true` | It can look up the tools `tool_list` leaves out, and call them. |
 | `advice` | none | What it is told beyond the rules every model gets: what it, or this robot with it, gets wrong. |
 | `examples` | none | Requests and the calls they should lead to, `{ ask = "Where are my keys?", call = 'recall {"query": "keys"}' }`, told after `advice`. |

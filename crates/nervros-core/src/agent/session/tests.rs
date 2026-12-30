@@ -24,6 +24,8 @@ use crate::tools::{Assessment, Registry, Risk, Status, Tool, ToolOutcome, ToolSp
 struct Scripted {
     model: MockCompletionModel,
     streams: bool,
+    /// How many models a turn may fall back through.
+    models: usize,
     /// Requests the quota grants; no limit when `None`.
     allowed: Option<usize>,
     /// Requests granted so far.
@@ -45,6 +47,7 @@ impl Scripted {
         Self {
             model,
             streams: false,
+            models: 1,
             allowed: None,
             taken: std::sync::atomic::AtomicUsize::new(0),
             minute_refusals: std::sync::atomic::AtomicUsize::new(0),
@@ -58,7 +61,7 @@ impl Scripted {
 
 impl AgentSource for Scripted {
     fn candidates(&self, _role: Role, _need: Need) -> Vec<String> {
-        vec!["mock".into()]
+        vec!["mock".into(); self.models]
     }
     fn builder(&self, _id: &str) -> Result<AgentBuilder, LlmError> {
         Ok(AgentBuilder::new(self.model.clone()))
@@ -1946,23 +1949,23 @@ async fn words_typed_at_a_request_change_it_and_a_yes_approves_it() {
     );
 }
 
-#[tokio::test]
-async fn what_is_typed_while_a_question_waits_answers_it() {
+/// A session whose model asks which mug, the red or the blue, then goes on with `then`.
+fn asks_which_mug(then: Vec<MockTurn>) -> (MockCompletionModel, Session) {
     let asks = Arc::new(crate::asks::Asks::new(Duration::from_secs(5)));
-    let model = MockCompletionModel::from_turns([
-        MockTurn::tool_call(
-            "c1",
-            "ask",
-            json!({"question": "Which mug?", "choices": [{"label": "red"}, {"label": "blue"}]}),
-        ),
-        MockTurn::text("The blue one it is."),
-    ]);
+    let question =
+        json!({"question": "Which mug?", "choices": [{"label": "red"}, {"label": "blue"}]});
+    let turns = std::iter::once(MockTurn::tool_call("c1", "ask", question)).chain(then);
+    let model = MockCompletionModel::from_turns(turns.collect::<Vec<_>>());
     let mut tools = Registry::default();
     tools
         .add(Arc::new(crate::asks::AskTool::new(Arc::clone(&asks))))
         .unwrap();
+    let source = Scripted {
+        models: 2,
+        ..Scripted::new(model.clone())
+    };
     let session = Session::start(
-        Arc::new(Scripted::new(model.clone())),
+        Arc::new(source),
         Arc::new(tools),
         Arc::new(Guard::new(Policy::default())),
         None,
@@ -1972,16 +1975,138 @@ async fn what_is_typed_while_a_question_waits_answers_it() {
         },
     );
     asks.attach(session.handle());
+    (model, session)
+}
+
+/// The answers the questions in `events` got.
+fn answers(events: &[Event]) -> Vec<Option<&str>> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Answered { answer, .. } => Some(answer.as_deref()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn what_is_typed_while_a_question_waits_answers_it() {
+    let (model, session) = asks_which_mug(vec![MockTurn::text("The blue one it is.")]);
     let mut rx = session.subscribe();
     session.send(Command::User("Take the mug".into()));
     let operator = |e: &Event| matches!(e, Event::Asked { .. }).then(|| Command::User("2".into()));
     let events = collect_until_finished(&mut rx, operator, &session).await;
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, Event::Answered { answer: Some(a), .. } if a == "blue")),
-        "{events:?}"
-    );
+    assert_eq!(answers(&events), [Some("blue")]);
     let told = format!("{:?}", model.requests()[1].chat_history);
     assert!(told.contains("blue"), "{told}");
+}
+
+#[tokio::test]
+async fn what_a_button_says_answers_no_question() {
+    let (_, session) = asks_which_mug(vec![MockTurn::text("The blue one it is.")]);
+    let mut rx = session.subscribe();
+    session.send(Command::User("Take the mug".into()));
+    let operator = |e: &Event| match e {
+        Event::Asked { .. } => Some(Command::Begin("Explore the building".into())),
+        // It is heard, and the question still waits.
+        Event::Steer { text, .. } if text.contains("Explore") => Some(Command::User("2".into())),
+        _ => None,
+    };
+    let events = collect_until_finished(&mut rx, operator, &session).await;
+    assert_eq!(answers(&events), [Some("blue")]);
+}
+
+#[tokio::test]
+async fn a_stop_typed_into_a_question_or_a_request_stops_the_robot() {
+    let (_, session) = asks_which_mug(vec![MockTurn::text("Halt it is.")]);
+    let mut rx = session.subscribe();
+    session.send(Command::User("Take the mug".into()));
+    let operator = |e: &Event| match e {
+        Event::Asked { id, .. } => Some(Command::Answer {
+            id: *id,
+            text: "Stop!".into(),
+        }),
+        _ => None,
+    };
+    let mut events = collect_until_finished(&mut rx, operator, &session).await;
+    let halted = |all: &[Event]| all.iter().any(|e| matches!(e, Event::Halted { .. }));
+    // The question closes once its asker, whose call was cut off, is gone.
+    events.extend(more_until(&mut rx, |all| !answers(all).is_empty()).await);
+    assert!(halted(&events), "{events:?}");
+    assert_eq!(answers(&events), [None], "it is no answer");
+
+    let (_, session) = moves_twice();
+    let mut rx = session.subscribe();
+    session.send(Command::User("Pick it up".into()));
+    let operator = |e: &Event| match e {
+        Event::ApprovalRequested { id, .. } => Some(Command::Change {
+            id: *id,
+            text: "stop".into(),
+        }),
+        _ => None,
+    };
+    let mut events = collect_until_finished(&mut rx, operator, &session).await;
+    events.extend(more_until(&mut rx, halted).await);
+    assert!(halted(&events), "{events:?}");
+}
+
+#[tokio::test]
+async fn an_answer_is_told_to_the_model_that_takes_over() {
+    let (model, session) = asks_which_mug(vec![
+        MockTurn::error("the model broke"),
+        MockTurn::text("I will look."),
+        MockTurn::text("The blue one, then."),
+    ]);
+    let mut rx = session.subscribe();
+    session.send(Command::User("Take the mug".into()));
+    let operator = |e: &Event| matches!(e, Event::Asked { .. }).then(|| Command::User("2".into()));
+    collect_until_finished(&mut rx, operator, &session).await;
+    // No tool result carried it, so it comes as a message of its own.
+    collect_until_finished(&mut rx, |_| None, &session).await;
+    let requests = model.requests();
+    let told = format!("{:?}", requests.last().unwrap().chat_history);
+    assert!(told.contains("blue (asked: Which mug?)"), "{told}");
+}
+
+#[tokio::test]
+async fn words_typed_at_a_card_no_turn_waits_for_answer_it_too() {
+    for (typed, approved) in [("Yes", true), ("Use the left hand", false)] {
+        let guard = Arc::new(Guard::new(Policy::default()));
+        guard.set_armed(true);
+        let spec = ToolSpec::new(
+            "run_mission",
+            "Runs.",
+            json!({"type": "object"}),
+            Risk::Motion,
+        );
+        let model = MockCompletionModel::from_turns([MockTurn::text("With the left hand, then.")]);
+        let session = Session::start(
+            Arc::new(Scripted::new(model.clone())),
+            one_tool(Arc::new(Editable(spec))),
+            guard,
+            None,
+            SessionConfig::default(),
+        );
+        let mut rx = session.subscribe();
+        session.send(Command::Run {
+            tool: "run_mission".into(),
+            args: json!({"ok": true}),
+        });
+        let mut said = false;
+        let answered = loop {
+            let next = tokio::time::timeout(Duration::from_secs(5), rx.recv());
+            match next.await.unwrap().unwrap() {
+                Event::ApprovalRequested { .. } => session.send(Command::User(typed.into())),
+                Event::ApprovalResolved { approved, .. } => break approved,
+                Event::User { .. } => said = true,
+                _ => {}
+            }
+        };
+        assert_eq!(answered, approved, "{typed}");
+        let turn = |all: &[Event]| all.iter().any(|e| matches!(e, Event::TurnFinished { .. }));
+        let events = more_until(&mut rx, turn).await;
+        said |= events.iter().any(|e| matches!(e, Event::User { .. }));
+        assert_eq!(said, !approved, "words of their own begin a turn: {typed}");
+        assert_eq!(model.requests().len(), usize::from(!approved));
+    }
 }

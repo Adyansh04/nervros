@@ -635,8 +635,13 @@ impl Gui {
                     {
                         review.refresh(true);
                     }
-                    if let Event::Open { approvals, turn } = &e {
-                        self.chat.reopen(approvals, *turn);
+                    if let Event::Open {
+                        approvals,
+                        questions,
+                        turn,
+                    } = &e
+                    {
+                        self.chat.reopen(approvals, questions, *turn);
                         if !self.agent.missions.as_ref().is_some_and(|m| m.busy()) {
                             self.chat.end_unheard();
                         }
@@ -777,7 +782,7 @@ impl Gui {
     /// The bubble appears when the session starts the turn, so a message it turns away shows
     /// only as its notice. A plain order to stop stops the robot without a model, and a `/name`
     /// runs that command instead.
-    fn say(&mut self, text: &str) {
+    fn say(&mut self, text: &str, typed: bool) {
         self.history.push(text.to_owned());
         self.history_pos = None;
         if nervros_core::session::is_stop_word(text) {
@@ -817,13 +822,18 @@ impl Gui {
         for image in shown {
             handle.emit(image);
         }
-        self.agent.session.send(Command::User(text));
+        // Only the operator's own words answer what waits for them.
+        self.agent.session.send(if typed {
+            Command::User(text)
+        } else {
+            Command::Begin(text)
+        });
     }
 
     /// Runs a palette or slash command.
     fn run(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Say(text) => self.say(text),
+            Cmd::Say(text) => self.say(text, false),
             Cmd::Send(c) => self.send(c),
             Cmd::Tab(tab) => {
                 self.tab = tab;
@@ -894,7 +904,8 @@ impl Gui {
                     }
                     self.send(c);
                 }
-                Action::Say(text) => self.say(&text),
+                Action::Say(text) => self.say(&text, true),
+                Action::Begin(text) => self.say(&text, false),
                 Action::Prefill(text) => {
                     self.input = text;
                     composer::cursor_to_end(ctx, &self.input);

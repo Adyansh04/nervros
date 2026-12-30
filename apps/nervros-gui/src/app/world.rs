@@ -187,7 +187,7 @@ pub(super) fn world_view(
                 )
                 .clicked()
             {
-                actions.push(Action::Say(EXPLORE_REQUEST.to_owned()));
+                actions.push(Action::Begin(EXPLORE_REQUEST.to_owned()));
             }
         });
     });

@@ -76,12 +76,7 @@ impl Question {
     /// itself. Anything that means no choice is as typed.
     fn read(&self, typed: &str) -> String {
         let typed = typed.trim();
-        let amounts = self.why == Why::NotSaid
-            || self
-                .choices
-                .iter()
-                .any(|c| c.label.starts_with(|c: char| c.is_ascii_digit()));
-        if amounts {
+        if !self.takes_numbers() {
             return typed.to_owned();
         }
         let chosen = match typed.parse::<usize>() {
@@ -89,6 +84,13 @@ impl Question {
             Err(_) => self.meant(typed),
         };
         chosen.map_or_else(|| typed.to_owned(), |c| c.label.clone())
+    }
+
+    /// Whether a typed number picks the choice in that place, rather than being the answer itself.
+    #[must_use]
+    pub fn takes_numbers(&self) -> bool {
+        let amount = |c: &Choice| c.label.starts_with(|c: char| c.is_ascii_digit());
+        self.why != Why::NotSaid && !self.choices.iter().any(amount)
     }
 
     /// The choice words mean: the one they say whole, or of the harness's own choices "the kitchen
@@ -127,10 +129,15 @@ impl Question {
         saying.next().is_none().then_some(first)
     }
 
-    /// An answer for a run with no operator, as an eval's: the first choice, or to go on.
+    /// An answer for a run with no operator, as an eval's: the first choice, or to go on; but no
+    /// further try of what has failed as often as it may.
     #[must_use]
     pub fn any_answer(&self) -> String {
-        self.choices.first().map_or_else(
+        let choice = match self.why {
+            Why::RetriesUsed => self.choices.last(),
+            _ => self.choices.first(),
+        };
+        choice.map_or_else(
             || "whatever you think is best".to_owned(),
             |c| c.label.clone(),
         )
@@ -155,7 +162,7 @@ pub struct Asks {
 impl std::fmt::Debug for Asks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Asks")
-            .field("open", &self.open())
+            .field("open", &lock(&self.open).len())
             .field("wait", &self.wait)
             .finish_non_exhaustive()
     }
@@ -246,15 +253,23 @@ impl Asks {
         Some(answer)
     }
 
-    /// Answers question `id`, or the newest one with none given; false when no such question
-    /// waits.
-    pub fn answer(&self, id: Option<u64>, answer: &str) -> bool {
-        let waiting = {
+    /// Answers question `id`, or the newest one with none given: the answer as it was taken, with
+    /// what it answers; none when no such question waits.
+    pub fn answer(&self, id: Option<u64>, answer: &str) -> Option<String> {
+        let (question, asker) = {
             let mut open = lock(&self.open);
-            let id = id.or_else(|| open.keys().next_back().copied());
-            id.and_then(|id| open.remove(&id))
+            let id = id.or_else(|| open.keys().next_back().copied())?;
+            open.remove(&id)?
         };
-        waiting.is_some_and(|(question, w)| w.send(question.read(answer)).is_ok())
+        let answer = question.read(answer);
+        let said = in_answer(&question.text, &answer);
+        asker.send(answer).ok().map(|()| said)
+    }
+
+    /// Closes question `id` unanswered, as its time running out does.
+    pub fn turn_down(&self, id: u64) {
+        // Its answer can no longer come, which ends the wait.
+        lock(&self.open).remove(&id);
     }
 
     /// Whether a question waits on the operator.
@@ -263,10 +278,10 @@ impl Asks {
         !lock(&self.open).is_empty()
     }
 
-    /// The questions that wait, for a window that fell behind.
-    #[must_use]
-    pub fn open(&self) -> Vec<u64> {
-        lock(&self.open).keys().copied().collect()
+    /// The questions that wait, oldest first, for a window that fell behind.
+    pub(crate) fn open(&self) -> Vec<(u64, Question)> {
+        let open = lock(&self.open);
+        open.iter().map(|(id, (q, _))| (*id, q.clone())).collect()
     }
 
     /// Drops every question, as a stop does: nothing waits for its answer any more.
@@ -370,6 +385,11 @@ fn id_in(label: &str) -> String {
         .to_owned()
 }
 
+/// An answer with the question it is to, so that "the blue one" still says something later.
+pub(crate) fn in_answer(question: &str, answer: &str) -> String {
+    format!("{answer} (asked: {question})")
+}
+
 /// What the model is told of a question nobody answered.
 pub(crate) fn unanswered() -> ToolOutcome {
     ToolOutcome::refused(
@@ -405,9 +425,10 @@ mod tests {
         assert_eq!(question.text, "Which mug?");
         assert_eq!(question.choices.len(), 1, "an empty choice is none");
         assert!(asks.waiting());
-        assert!(!asks.answer(Some(id + 1), "the blue one"));
+        assert_eq!(asks.answer(Some(id + 1), "the blue one"), None);
         // Typed rather than chosen, an answer is for the newest question.
-        assert!(asks.answer(None, "the red one"));
+        let said = asks.answer(None, "the red one");
+        assert_eq!(said.unwrap(), "the red one (asked: Which mug?)");
         let out = call.await.unwrap();
         assert_eq!(out.data["operator"], "the red one");
         assert!(matches!(
@@ -449,6 +470,26 @@ mod tests {
         assert_eq!(question(&["0.5 m", "1 m"], Why::NotSaid).read("2"), "2");
         assert_eq!(question(&["2 cups", "3 cups"], Why::Model).read("2"), "2");
         assert_eq!(mugs.any_answer(), "the red one");
+        assert!(mugs.takes_numbers());
+        assert!(!question(&["0.5 m", "1 m"], Why::NotSaid).takes_numbers());
+        let failed = question(&["Try it once more", "Leave it for now"], Why::RetriesUsed);
+        assert_eq!(failed.any_answer(), "Leave it for now");
+    }
+
+    #[tokio::test]
+    async fn a_question_turned_down_ends_its_wait_at_once() {
+        let (asks, mut events) = asks(Duration::from_mins(10));
+        let waiting = Arc::clone(&asks);
+        let wait = tokio::spawn(async move { waiting.ask(question(&["one"], Why::Model)).await });
+        let Ok(Event::Asked { id, .. }) = events.recv().await else {
+            panic!("nothing was asked")
+        };
+        asks.turn_down(id);
+        assert_eq!(wait.await.unwrap(), None);
+        assert!(matches!(
+            events.recv().await,
+            Ok(Event::Answered { answer: None, .. })
+        ));
     }
 
     #[test]

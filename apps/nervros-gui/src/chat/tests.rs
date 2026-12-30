@@ -154,7 +154,7 @@ fn the_approval_cards_buttons_answer_their_own_request() {
     for (button, wanted) in [("Approve", Command::Approve(7)), ("Deny", Command::Deny(7))] {
         let mut chat = sample();
         // Answered by the click alone: the card stays until the session says so.
-        chat.reopen(&[7], false);
+        chat.reopen(&[7], &[], false);
         let sent = Rc::new(RefCell::new(Vec::new()));
         let seen = Rc::clone(&sent);
         let mut harness = Harness::builder()
@@ -180,8 +180,94 @@ fn the_approval_cards_buttons_answer_their_own_request() {
 fn a_request_the_session_no_longer_has_is_not_left_answerable() {
     let mut chat = sample();
     assert_eq!(chat.pending().count(), 1);
-    chat.reopen(&[], false);
+    chat.reopen(&[], &[], false);
     assert_eq!(chat.pending().count(), 0, "its request is gone");
+}
+
+fn asked(id: u64, text: &str) -> (u64, nervros_core::asks::Question) {
+    let question = nervros_core::asks::Question {
+        text: text.to_owned(),
+        choices: Vec::new(),
+        why: nervros_core::asks::Why::Model,
+    };
+    (id, question)
+}
+
+#[test]
+fn a_question_the_window_missed_is_shown_and_one_that_waits_no_more_is_closed() {
+    let mut chat = Chat::default();
+    let (id, question) = asked(1, "Which mug?");
+    chat.apply(&Event::Asked { id, question });
+    chat.reopen(&[], &[asked(2, "How far?")], true);
+    chat.reopen(&[], &[asked(2, "How far?")], true);
+    let shown: Vec<_> = chat
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Ask(a) => Some((a.id, a.answer.is_none())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [(1, false), (2, true)]);
+}
+
+/// A plan of no steps, by its hash, and the mission that runs it once it has started.
+fn planned(chat: &mut Chat, hash: &str, by_job: bool, mission: Option<&str>) {
+    chat.apply(&Event::MissionPlanned {
+        hash: hash.to_owned(),
+        intent: format!("plan {hash}"),
+        steps: Vec::new(),
+        worst_case_s: 60.0,
+        concerns: Vec::new(),
+        by_job,
+    });
+    if let Some(id) = mission {
+        chat.apply(&Event::MissionStarted {
+            id: id.to_owned(),
+            hash: hash.to_owned(),
+        });
+    }
+}
+
+#[test]
+fn forgetting_keeps_the_cards_of_what_runs_or_waits_for_the_operator() {
+    let mut chat = sample();
+    planned(&mut chat, "a1", false, Some("m1"));
+    let (id, question) = asked(3, "Which mug?");
+    chat.apply(&Event::Asked { id, question });
+    chat.apply(&Event::StartedAfresh);
+    let kinds: Vec<_> = chat
+        .items
+        .iter()
+        .map(|i| match i {
+            Item::Notice(_) => "notice",
+            Item::Approval(_) => "approval",
+            Item::Plan(_) => "plan",
+            Item::Ask(_) => "question",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["notice", "approval", "plan", "question"]);
+    assert!(chat.latest_plan().is_some_and(PlanCard::running));
+    // Its end still finds the card.
+    chat.apply(&Event::MissionPaused {
+        id: "m1".to_owned(),
+        paused: true,
+    });
+    assert!(chat.latest_plan().is_some_and(PlanCard::paused));
+}
+
+#[test]
+fn forgetting_drops_an_ended_job_mission_and_keeps_a_running_one() {
+    for (mission, kept) in [(Some("m1"), true), (None, false)] {
+        let mut chat = sample();
+        planned(&mut chat, "j1", true, mission);
+        chat.apply(&Event::StartedAfresh);
+        assert_eq!(chat.latest_plan().is_some(), kept);
+        planned(&mut chat, "b2", false, Some("m2"));
+        let newest = chat.latest_plan().map(|p| p.hash.as_str());
+        assert_eq!(newest, Some("b2"), "the newer of two that run");
+    }
 }
 
 /// A harness drawing `chat` on the panel background, cropped to what it draws.

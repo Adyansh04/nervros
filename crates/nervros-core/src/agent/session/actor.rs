@@ -11,7 +11,7 @@ use tracing::Instrument as _;
 use super::approval::{Answer, typed};
 use super::calls::Caller;
 use super::config::PULSE_PERIOD;
-use super::event::{Command, Event};
+use super::event::{Command, Event, is_stop_word};
 use super::turn::{Origin, TurnFlags, limited, run_turn, turn_span};
 use super::window::{COMPACT_ROOM, Condense, compact, room_for};
 use super::{Shared, save};
@@ -85,6 +85,17 @@ pub(super) async fn actor(
             }
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break };
+                // "Stop" in a card's line answers nothing: it stops the robot wherever it is typed.
+                let cmd = match cmd {
+                    Command::Answer { text, .. } | Command::Change { text, .. }
+                        if is_stop_word(&text) => Command::StopMission,
+                    cmd => cmd,
+                };
+                let typed_now = matches!(cmd, Command::User(_));
+                let cmd = match cmd {
+                    Command::Begin(text) => Command::User(text),
+                    cmd => cmd,
+                };
                 match cmd {
                     Command::User(text) => {
                         // The operator speaking is a new say on what they want.
@@ -92,16 +103,24 @@ pub(super) async fn actor(
                         lock(&shared.denied).clear();
                         // What waits on the operator takes what they type: the newest question,
                         // else the newest request.
-                        if shared.config.asks.as_ref().is_some_and(|a| a.answer(None, &text)) {
+                        let asks = shared.config.asks.as_ref().filter(|_| typed_now);
+                        if let Some(said) = asks.and_then(|a| a.answer(None, &text)) {
+                            lock(&shared.steer_heard).push(said);
                             continue;
                         }
-                        if let (Some((turn, _)), Some(id)) = (&running, shared.newest_request()) {
+                        if let Some(id) = shared.newest_request().filter(|_| typed_now) {
                             let answer = typed(&text);
-                            if matches!(answer, Answer::Change(_)) {
-                                shared.emit(Event::Steer { turn: *turn, text });
+                            let changes = matches!(answer, Answer::Change(_));
+                            if let Some((turn, _)) = running.as_ref().filter(|_| changes) {
+                                lock(&shared.steer_heard).push(text.clone());
+                                shared.emit(Event::Steer { turn: *turn, text: text.clone() });
                             }
-                            shared.answer(id, answer);
-                            continue;
+                            // A card a click raised has no turn to change it in: the words begin one.
+                            let begins = changes && running.is_none();
+                            shared.answer(id, if begins { Answer::Deny } else { answer });
+                            if !begins {
+                                continue;
+                            }
                         }
                         if let Some((turn, _)) = &running {
                             if answering_report {
@@ -122,6 +141,8 @@ pub(super) async fn actor(
                         running = Some(start(turns, Origin::User(text), &history));
                         answering_report = false;
                     }
+                    // Taken as the operator's words above.
+                    Command::Begin(_) => {}
                     Command::Note(text) => {
                         // The newest few: they wait for the operator's next message.
                         let mut notes = lock(&shared.notes);
@@ -132,6 +153,7 @@ pub(super) async fn actor(
                     }
                     Command::Resync => shared.emit(Event::Open {
                         approvals: lock(&shared.approvals).keys().copied().collect(),
+                        questions: shared.config.asks.as_ref().map(|a| a.open()).unwrap_or_default(),
                         turn: running.is_some(),
                     }),
                     Command::Report(text) => {
@@ -157,6 +179,10 @@ pub(super) async fn actor(
                             handle.abort();
                             cut_off(&shared, &mut history);
                             shared.emit(Event::TurnFinished { turn });
+                            // What was forgotten in the turn goes, also when its reply is cut off.
+                            if std::mem::take(&mut afresh) {
+                                drop_conversation(&shared, &mut history);
+                            }
                         }
                         if mission {
                             operator_runs.drain(..).for_each(|h| h.abort());
@@ -210,13 +236,25 @@ pub(super) async fn actor(
                     Command::Edit { id, args } => shared.answer(id, Answer::Edit(args)),
                     Command::Change { id, text } => {
                         if let Some((turn, _)) = &running {
+                            lock(&shared.steer_heard).push(text.clone());
                             shared.emit(Event::Steer { turn: *turn, text: text.clone() });
+                            shared.answer(id, Answer::Change(text));
+                        } else {
+                            shared.answer(id, Answer::Deny);
+                            turns += 1;
+                            running = Some(start(turns, Origin::User(text), &history));
+                            answering_report = false;
                         }
-                        shared.answer(id, Answer::Change(text));
                     }
                     Command::Answer { id, text } => {
+                        let asks = shared.config.asks.as_ref();
+                        if let Some(said) = asks.and_then(|a| a.answer(Some(id), &text)) {
+                            lock(&shared.steer_heard).push(said);
+                        }
+                    }
+                    Command::TurnDown(id) => {
                         if let Some(asks) = &shared.config.asks {
-                            asks.answer(Some(id), &text);
+                            asks.turn_down(id);
                         }
                     }
                     Command::Run { tool, args } => match registry.get(&tool).cloned() {

@@ -13,8 +13,11 @@ use crate::tools::Status;
 /// What a UI or the CLI asks the session to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    /// A message from the operator.
+    /// A message the operator typed or spoke: it answers what waits for them, if anything does.
     User(String),
+    /// What a button of a front end, or the harness, says for the operator, such as Explore: a
+    /// request of its own, whatever waits.
+    Begin(String),
     /// Stop the model's reply; the robot is not touched.
     StopGeneration,
     /// Say again what is open, for a window that fell behind on events: answered with
@@ -52,6 +55,9 @@ pub enum Command {
         /// The answer: a choice's label, or words of their own.
         text: String,
     },
+    /// Leave a question unanswered, as a front end nobody sits at does: it does not wait for its
+    /// time to run out.
+    TurnDown(u64),
     /// Call a tool for the operator, such as a plan made by a click on the map: checked and
     /// approved as a call of the model's is, outside any turn. The model hears of it only
     /// through what the tool reports, such as a mission's end.
@@ -241,11 +247,13 @@ pub enum Event {
         /// The model's window.
         window: u64,
     },
-    /// What is open now, for a window that fell behind on events: the approvals still waiting
-    /// and whether a turn runs.
+    /// What is open now, for a window that fell behind on events: the approvals and questions still
+    /// waiting and whether a turn runs.
     Open {
         /// The approvals waiting for an answer.
         approvals: Vec<u64>,
+        /// The questions waiting for one, oldest first.
+        questions: Vec<(u64, crate::asks::Question)>,
         /// Whether a turn runs.
         turn: bool,
     },

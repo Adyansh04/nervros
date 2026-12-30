@@ -346,10 +346,21 @@ fn print_event(e: &Event, logs: &Path) {
         },
         Event::Asked { question, .. } => {
             println!("  ? {}", safe(&question.text));
+            let numbered = question.takes_numbers();
             for (n, choice) in question.choices.iter().enumerate() {
-                println!("    {}. {}", n + 1, safe(&choice.label));
+                let label = safe(&choice.label);
+                if numbered {
+                    println!("    {}. {label}", n + 1);
+                } else {
+                    println!("    - {label}");
+                }
             }
-            println!("    type the answer, or its number");
+            let or_number = if numbered && !question.choices.is_empty() {
+                ", or its number"
+            } else {
+                ""
+            };
+            println!("    type the answer{or_number}");
         }
         Event::Answered { answer, .. } => match answer {
             Some(answer) => println!("  answered: {}", safe(answer)),
@@ -514,7 +525,8 @@ const SAY_LIMIT: std::time::Duration = std::time::Duration::from_mins(30);
 const SAY_QUIET_AFTER_LOSS: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Sends each message in turn and waits for its turn, the missions it starts and their reports;
-/// approves each request when `approve`, but denies one the operator is asked every time.
+/// approves each request and answers each question when `approve`, but denies one the operator is
+/// asked every time. Without it a question is left unanswered at once.
 async fn say_all(
     agent: &nervros_core::app::Agent,
     events: &mut tokio::sync::broadcast::Receiver<Event>,
@@ -578,11 +590,14 @@ async fn say_all(
                     agent.session.send(SessionCommand::Approve(*id));
                 }
             }
-            if let Event::Asked { id, question } = &e
-                && approve
-            {
-                let text = question.any_answer();
-                agent.session.send(SessionCommand::Answer { id: *id, text });
+            if let Event::Asked { id, question } = &e {
+                agent.session.send(if approve {
+                    let text = question.any_answer();
+                    SessionCommand::Answer { id: *id, text }
+                } else {
+                    println!("  [nobody is here to answer]");
+                    SessionCommand::TurnDown(*id)
+                });
             }
             if exchange.over(&text, &e) {
                 break;

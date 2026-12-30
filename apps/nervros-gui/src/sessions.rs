@@ -91,7 +91,9 @@ fn newest(logs: &Path, current_log: &Path) -> Vec<(u64, PathBuf)> {
                     let stamp = name
                         .strip_prefix("session-")?
                         .strip_suffix(".history.json")?;
-                    Some((stamp.parse().ok()?, p))
+                    // The seconds it started at, then the process.
+                    let (seconds, _) = stamp.split_once('-').unwrap_or((stamp, ""));
+                    Some((seconds.parse().ok()?, p))
                 })
                 .collect()
         })
@@ -193,6 +195,24 @@ mod tests {
             .as_secs();
         assert_eq!(ago(now - 7200), "2 h ago");
         assert_eq!(ago(now), "just now");
+    }
+
+    #[test]
+    fn the_newest_conversations_are_found_by_the_seconds_in_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "session-1767000000-4242.history.json",
+            "session-1767000900-17.history.json",
+            "session-1766000000.history.json",
+            "session-1767000900-17.ndjson",
+            "session-1767009999-99.history.json",
+            "notes.history.json",
+        ] {
+            std::fs::write(dir.path().join(name), "{}").unwrap();
+        }
+        let own = dir.path().join("session-1767009999-99.ndjson");
+        let found: Vec<u64> = newest(dir.path(), &own).iter().map(|(s, _)| *s).collect();
+        assert_eq!(found, [1_767_000_900, 1_767_000_000, 1_766_000_000]);
     }
 
     #[test]

@@ -1100,7 +1100,12 @@ fn not_reviewed(ui: &mut egui::Ui, noun: &str, run: &Path, page: &Page, actions:
             .color(theme::DIM),
     );
     if ui.add(ReButton::new("Review now")).clicked() {
-        actions.push(Action::Say(review_request(noun, &page.object, run, false)));
+        actions.push(Action::Begin(review_request(
+            noun,
+            &page.object,
+            run,
+            false,
+        )));
     }
 }
 
@@ -1117,7 +1122,7 @@ fn pending_row(
         |ui| {
             if ui.add(ReButton::new("Review now").small()).clicked() {
                 let run = run.unwrap_or(Path::new(""));
-                actions.push(Action::Say(review_request(noun, id, run, false)));
+                actions.push(Action::Begin(review_request(noun, id, run, false)));
             }
         },
         |ui| {
@@ -1302,7 +1307,7 @@ fn card(
             header(ui, noun, object, verdict);
             facts(ui, verdict, index);
             if verdict.is_some() && ui.add(ReButton::new("Review again").small()).clicked() {
-                actions.push(Action::Say(review_request(noun, object, run, true)));
+                actions.push(Action::Begin(review_request(noun, object, run, true)));
             }
         });
     });

@@ -40,6 +40,11 @@ impl JobCard {
         self.lines.push_back(line.to_owned());
     }
 
+    /// Whether the job still runs.
+    pub(super) fn running(&self) -> bool {
+        self.job.state == JobState::Running
+    }
+
     /// Takes the job as it ended.
     pub(super) fn ended(&mut self, job: &JobInfo) {
         self.job = job.clone();

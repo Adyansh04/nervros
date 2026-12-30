@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nervros_core::asks::Question;
 use nervros_core::mission::Outcome;
 use nervros_core::mission::check::Judged;
 use nervros_core::mission::plan::PlannedStep;
@@ -73,8 +74,10 @@ fn why_not(not_approved: Option<NotApproved>) -> &'static str {
 pub enum Action {
     /// Send a command to the session.
     Send(Command),
-    /// Send text as if typed.
+    /// Send text as typed or spoken.
     Say(String),
+    /// Say text for the operator, as a button does: it answers nothing that waits for them.
+    Begin(String),
     /// Put text in the composer.
     Prefill(String),
     /// Show the 3D view as it was at this time.
@@ -137,6 +140,12 @@ impl Approval {
     /// An edit of it is being checked: approving now would approve a plan about to change.
     pub fn checking(&self) -> bool {
         self.checking
+    }
+
+    /// Whether it asks for `plan` to be run.
+    fn is_for(&self, plan: &PlanCard) -> bool {
+        let hash = self.args["hash"].as_str().unwrap_or_default();
+        !hash.is_empty() && plan.hash.starts_with(hash)
     }
 }
 
@@ -406,7 +415,7 @@ impl Chat {
 
     /// After missed events: a card whose request is gone is answered, and a turn that ended
     /// unheard stops spinning.
-    pub fn reopen(&mut self, approvals: &[u64], turn: bool) {
+    pub fn reopen(&mut self, approvals: &[u64], questions: &[(u64, Question)], turn: bool) {
         for item in &mut self.items {
             if let Item::Approval(a) = item
                 && a.answer.is_none()
@@ -414,6 +423,19 @@ impl Chat {
             {
                 a.answer = Some(false);
                 a.not_approved = Some(NotApproved::Unanswered);
+            }
+            if let Item::Ask(a) = item
+                && a.answer.is_none()
+                && !questions.iter().any(|(id, _)| *id == a.id)
+            {
+                a.answer = Some(String::new());
+            }
+        }
+        for (id, question) in questions {
+            let shown = |i: &Item| matches!(i, Item::Ask(a) if a.id == *id);
+            if !self.items.iter().any(shown) {
+                self.items
+                    .push(Item::Ask(ask::Ask::new(*id, question.clone())));
             }
         }
         if !turn {
@@ -759,13 +781,7 @@ impl Chat {
                     }
                 }
             }
-            Event::StartedAfresh => {
-                self.items = vec![Item::Notice(
-                    "Forgotten, with the conversation up to here".to_owned(),
-                )];
-                self.draft = None;
-                self.context = None;
-            }
+            Event::StartedAfresh => self.start_afresh(),
             Event::Compacted {
                 before,
                 after,
@@ -880,6 +896,39 @@ impl Chat {
         }
     }
 
+    /// Drops the conversation shown, but for what still runs or waits for the operator: to forget
+    /// what was said ends neither.
+    fn start_afresh(&mut self) {
+        let waiting = |p: &PlanCard| self.pending().any(|a| a.is_for(p));
+        let goes_on: Vec<bool> = self
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Plan(p) => p.running() || waiting(p),
+                Item::Job(card) => card.running(),
+                Item::Review(card) => !card.done(),
+                Item::Approval(a) => a.answer.is_none(),
+                Item::Ask(a) => a.answer.is_none(),
+                _ => false,
+            })
+            .collect();
+        self.job_plan.take_if(|(_, p)| !p.running());
+        if let Some((at, _)) = &mut self.job_plan {
+            // The places of the items it is told from, behind the notice.
+            *at = 1 + goes_on.iter().take(*at).filter(|on| **on).count();
+        }
+        let mut goes_on = goes_on.into_iter();
+        self.items.retain(|_| goes_on.next().unwrap_or(false));
+        self.items.insert(
+            0,
+            Item::Notice("Forgotten, with the conversation up to here".to_owned()),
+        );
+        self.heights.get_mut().clear();
+        self.asked.clear();
+        self.draft = None;
+        self.context = None;
+    }
+
     /// The card of job `id`.
     fn job_mut(&mut self, id: &str) -> Option<&mut job::JobCard> {
         self.items.iter_mut().rev().find_map(|i| match i {
@@ -917,9 +966,8 @@ impl Chat {
 
     /// The plan an approval of `run_mission` refers to.
     fn plan_for(&self, a: &Approval) -> Option<&PlanCard> {
-        let hash = a.args["hash"].as_str()?;
         self.items.iter().rev().find_map(|i| match i {
-            Item::Plan(p) if !hash.is_empty() && p.hash.starts_with(hash) => Some(&**p),
+            Item::Plan(p) if a.is_for(p) => Some(&**p),
             _ => None,
         })
     }

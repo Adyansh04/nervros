@@ -28,8 +28,8 @@ mod turn;
 pub use crate::providers::ModelSettings;
 pub use client::Llm;
 use client::describe;
-pub(crate) use history::REPORT_MARK;
 pub use history::{History, RESERVE_TOKENS, tokens_of};
+pub(crate) use history::{REPORT_MARK, with_fitting_tools};
 pub use roles::summarise;
 pub use turn::{
     AgentSource, CallCost, LoopTool, OnCall, OnDelta, ToolFuture, ToolReply, TurnSetup, chat,

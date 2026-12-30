@@ -53,7 +53,7 @@ pub(super) fn empty_state(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.add_space(18.0);
         for s in SUGGESTIONS {
             if ui.add(ReButton::new(s).secondary()).clicked() {
-                actions.push(Action::Say(s.to_owned()));
+                actions.push(Action::Begin(s.to_owned()));
             }
             ui.add_space(6.0);
         }
@@ -343,7 +343,7 @@ pub(super) fn error_card(
         if let Some(again) = retry
             && ui.add(ReButton::new("Retry").small().secondary()).clicked()
         {
-            actions.push(Action::Say(again.to_owned()));
+            actions.push(Action::Begin(again.to_owned()));
         }
     });
 }
