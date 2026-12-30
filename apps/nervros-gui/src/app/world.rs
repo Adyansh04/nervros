@@ -44,14 +44,16 @@ impl Gui {
         self.act(ui.ctx(), actions);
     }
 
-    pub(super) fn layers_tab(&self, ui: &mut egui::Ui) {
+    pub(super) fn layers_tab(&mut self, ui: &mut egui::Ui) {
         let config = self
             .agent
             .profile
             .viz
             .as_ref()
             .map_or(&[][..], |v| v.layers.as_slice());
-        layers_view(ui, &self.bridge.layers, config);
+        if layers_view(ui, &self.bridge.layers, config) {
+            self.open_strip(super::strip::Tab::Topics);
+        }
     }
 }
 
@@ -370,34 +372,42 @@ fn zone_tile<'a>(zone: &'a Zone, in_force: &[Zone]) -> Tile<'a> {
 }
 
 /// The headings of the Layers tab, in order.
-const GROUPS: [&str; 6] = [
+const GROUPS: [&str; 7] = [
     "Robot",
     "Navigation",
     "Arms",
     "World model",
     "Sensors",
     "Other",
+    nervros_viz::YOURS,
 ];
 
-/// The heading a layer goes under, and its colour when it has one of its own: the profile's word
-/// for one of its layers, else what its type or name says.
+/// The heading a layer goes under, and its colour when it has one of its own: the word of the
+/// profile or of whoever added it, else what its type or name says.
 fn group_of<'a>(
-    name: &str,
+    layer: &'a nervros_viz::LayerState,
     config: &'a [nervros_core::profile::LayerConfig],
 ) -> (&'a str, Option<[u8; 3]>) {
-    if let Some(c) = config.iter().find(|c| c.name == name) {
+    if let Some(c) = config.iter().find(|c| c.name == layer.name) {
         let costmap = c.style.as_deref() == Some("costmap");
-        let by_type = match c.msg_type.as_str() {
+        let package = c.msg_type.split('/').next().unwrap_or_default();
+        let by_type = match (package, c.msg_type.as_str()) {
             _ if costmap => "Navigation",
-            "geometry_msgs/msg/PolygonStamped" | "nav_msgs/msg/Path" => "Navigation",
-            "sensor_msgs/msg/LaserScan" => "Sensors",
+            (_, "geometry_msgs/msg/PolygonStamped") | ("nav2_msgs", _) => "Navigation",
+            (_, "nav_msgs/msg/OccupancyGrid") => "World model",
+            ("nav_msgs", _) => "Navigation",
+            ("moveit_msgs", _) => "Arms",
+            ("sensor_msgs", _) => "Sensors",
             _ => "World model",
         };
         // A costmap is a gradient; its swatch is the inscribed radius's violet.
         let colour = c.color.or(costmap.then_some([150, 95, 235]));
         return (c.group.as_deref().unwrap_or(by_type), colour);
     }
-    let group = match name {
+    if let Some(group) = &layer.group {
+        return (group, None);
+    }
+    let group = match layer.name.as_str() {
         "Robot model" | "Trail" | "Plan" => "Robot",
         "Zones" => "Navigation",
         "Arm obstacles" => "Arms",
@@ -405,7 +415,7 @@ fn group_of<'a>(
         "Detections" => "Sensors",
         _ => "Other",
     };
-    let colour = match name {
+    let colour = match layer.name.as_str() {
         "Zones" => Some([226, 76, 76]),
         "Plan" => Some([255, 120, 200]),
         "Arm obstacles" => Some([150, 120, 255]),
@@ -414,23 +424,35 @@ fn group_of<'a>(
     (group, colour)
 }
 
-/// The Layers tab: what the views draw, under its heading, each with a switch and its colour.
+/// The Layers tab: what the views draw, under its heading, each with a switch, its colour and how
+/// it comes in, and why one that is on is not on the map. True for a wish to see the list of
+/// topics.
 pub(super) fn layers_view(
     ui: &mut egui::Ui,
     layers: &nervros_viz::Layers,
     config: &[nervros_core::profile::LayerConfig],
-) {
-    let list = layers.list();
+) -> bool {
+    let list = layers.states();
     if list.is_empty() {
         kit::empty(ui, "The profile gives the viewer nothing to draw.");
-        return;
+        return false;
     }
-    for group in GROUPS {
-        let rows: Vec<&(String, bool)> = list
+    // The profile may name headings of its own: they follow the known ones.
+    let mut groups: Vec<&str> = GROUPS.to_vec();
+    for layer in &list {
+        let group = group_of(layer, config).0;
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    let mut topics = false;
+    for group in groups {
+        let rows: Vec<&nervros_viz::LayerState> = list
             .iter()
-            .filter(|(name, _)| group_of(name, config).0 == group)
+            .filter(|l| group_of(l, config).0 == group)
             .collect();
-        if rows.is_empty() {
+        let yours = group == nervros_viz::YOURS;
+        if rows.is_empty() && !yours {
             continue;
         }
         let (icon, tone) = match group {
@@ -441,17 +463,42 @@ pub(super) fn layers_view(
             "Sensors" => (&icons::CAMERA, Tone::Warn),
             _ => (&icons::TOPIC, Tone::Kept),
         };
-        Group::new(icon, tone, group).count(rows.len()).show(ui, |ui| {
-            let switches: Vec<(&str, Option<Color32>, bool)> = rows
+        let mut head = Group::new(icon, tone, group).count(rows.len());
+        if yours {
+            head = head.action("Add a topic", "Every topic of the robot, each drawn at a press", false);
+        }
+        topics |= head.show(ui, |ui| {
+            if rows.is_empty() {
+                kit::empty(ui, "Any topic can be drawn here, as RViz would.");
+                return;
+            }
+            let switches: Vec<kit::Switch<'_>> = rows
                 .iter()
-                .map(|(name, shown)| {
-                    let colour = group_of(name, config).1;
-                    let colour = colour.map(|[r, g, b]| Color32::from_rgb(r, g, b));
-                    (name.as_str(), colour, *shown)
+                .map(|layer| {
+                    let colour = group_of(layer, config).1;
+                    kit::Switch {
+                        name: &layer.name,
+                        colour: colour.map(|[r, g, b]| Color32::from_rgb(r, g, b)),
+                        on: layer.shown,
+                        tail: layer.hz.map(|hz| {
+                            if hz >= 1.0 {
+                                format!("{hz:.0} Hz")
+                            } else {
+                                "live".to_owned()
+                            }
+                        }),
+                        about: layer.topic.as_deref(),
+                    }
                 })
                 .collect();
             if let Some((n, on)) = kit::switches(ui, &switches) {
-                layers.set(switches[n].0, on);
+                layers.set(switches[n].name, on);
+            }
+            for layer in &rows {
+                if let Some(note) = &layer.note {
+                    let text = format!("{}: {note}", layer.name);
+                    ui.label(RichText::new(text).size(12.0).color(theme::warn()));
+                }
             }
         });
     }
@@ -460,4 +507,5 @@ pub(super) fn layers_view(
             .size(12.5)
             .color(theme::dim()),
     );
+    topics
 }

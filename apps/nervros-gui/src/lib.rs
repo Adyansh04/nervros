@@ -101,6 +101,7 @@ pub fn run(args: &Args) -> Result<()> {
         &agent.robot,
         &agent.profile,
         &agent.zones,
+        &agent.interfaces,
         agent.session.subscribe(),
         move || {
             if let Some(ctx) = wake.get() {

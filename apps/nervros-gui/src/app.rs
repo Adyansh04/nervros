@@ -1441,7 +1441,9 @@ mod tests {
                 Frame::new()
                     .fill(theme::pan())
                     .inner_margin(Margin::same(14))
-                    .show(ui, |ui| layers_view(ui, &layers, &config));
+                    .show(ui, |ui| {
+                        layers_view(ui, &layers, &config);
+                    });
             });
         harness.run();
         harness.fit_contents();
@@ -1505,6 +1507,7 @@ mod tests {
             &agent.robot,
             &agent.profile,
             &agent.zones,
+            &agent.interfaces,
             agent.session.subscribe(),
             || {},
         );

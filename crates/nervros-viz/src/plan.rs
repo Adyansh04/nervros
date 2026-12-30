@@ -4,7 +4,7 @@ use nervros_core::mission::preview::PreviewStep;
 use rerun::RecordingStream;
 use serde_json::Value;
 
-use crate::{PREVIEW_PATH, f32s, put, put_static, xyz};
+use crate::{PREVIEW_PATH, f32s, put, xyz};
 
 /// The path the navigation stack is following, from a `nav_msgs/msg/Path`.
 pub(super) fn draw_plan(rec: &RecordingStream, path: &str, msg: &Value) {
@@ -17,7 +17,7 @@ pub(super) fn draw_plan(rec: &RecordingStream, path: &str, msg: &Value) {
             [x, y, 0.05]
         })
         .collect();
-    put_static(
+    put(
         rec,
         path,
         &rerun::LineStrips3D::new([points])
@@ -85,7 +85,7 @@ pub(super) fn draw_trail(rec: &RecordingStream, path: &str, msg: &Value) {
             [x, y, 0.03]
         })
         .collect();
-    put_static(
+    put(
         rec,
         path,
         &rerun::LineStrips3D::new([points])

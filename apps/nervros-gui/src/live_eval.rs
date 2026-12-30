@@ -1076,6 +1076,7 @@ fn live_eval() {
         &agent.robot,
         &agent.profile,
         &agent.zones,
+        &agent.interfaces,
         agent.session.subscribe(),
         || {},
     );

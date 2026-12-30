@@ -1189,48 +1189,76 @@ fn tile(
     pressed
 }
 
-/// A switch with its name, `colour` beside it when the thing has one of its own; true once
-/// pressed, `on` turned.
-pub fn switch_at(ui: &mut Ui, rect: Rect, name: &str, colour: Option<Color32>, on: &mut bool) -> bool {
-    let response = ui.interact(rect, ui.make_persistent_id(("switch", name)), Sense::click());
-    if response.clicked() {
-        *on = !*on;
-    }
-    let state = *on;
-    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, state, name));
-    if ui.is_rect_visible(rect) {
-        let fill = if response.hovered() {
-            mix(theme::text(), theme::card(), 0.04)
-        } else {
-            theme::card()
-        };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(RADIUS - 1),
-            fill,
-            Stroke::new(1.0, theme::line()),
-            StrokeKind::Inside,
-        );
-        let y = rect.center().y;
-        lever_at(ui, pos2(rect.left() + 10.0, y), state);
-        let mut x = rect.left() + 46.0;
-        if let Some(colour) = colour {
-            let shade = if state { colour } else { colour.gamma_multiply(0.35) };
-            swatch_at(ui, pos2(x + 4.5, y), shade);
-            x += 16.0;
+/// Something to turn on and off.
+#[derive(Debug, Clone, Default)]
+pub struct Switch<'a> {
+    pub name: &'a str,
+    /// Its colour on the map, when it has one of its own.
+    pub colour: Option<Color32>,
+    pub on: bool,
+    /// How it is doing, at the right, such as how often it comes.
+    pub tail: Option<String>,
+    /// What it is, on hover.
+    pub about: Option<&'a str>,
+}
+
+/// A switch with its name; true once pressed, `on` turned.
+pub fn switch_at(ui: &mut Ui, rect: Rect, name: &str, on: &mut bool) -> bool {
+    let switch = Switch {
+        name,
+        on: *on,
+        ..Switch::default()
+    };
+    let pressed = switch.show(ui, rect);
+    *on ^= pressed;
+    pressed
+}
+
+impl Switch<'_> {
+    /// Draws it over `rect`; true once pressed.
+    fn show(&self, ui: &mut Ui, rect: Rect) -> bool {
+        let id = ui.make_persistent_id(("switch", self.name));
+        let response = ui.interact(rect, id, Sense::click());
+        let pressed = response.clicked();
+        let on = self.on ^ pressed;
+        response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, self.name));
+        if ui.is_rect_visible(rect) {
+            let fill = if response.hovered() {
+                mix(theme::text(), theme::card(), 0.04)
+            } else {
+                theme::card()
+            };
+            let line = Stroke::new(1.0, theme::line());
+            let corners = CornerRadius::same(RADIUS - 1);
+            ui.painter().rect(rect, corners, fill, line, StrokeKind::Inside);
+            let y = rect.center().y;
+            lever_at(ui, pos2(rect.left() + 10.0, y), on);
+            let mut x = rect.left() + 46.0;
+            if let Some(colour) = self.colour {
+                let shade = if on { colour } else { colour.gamma_multiply(0.35) };
+                swatch_at(ui, pos2(x + 4.5, y), shade);
+                x += 16.0;
+            }
+            let mut right = rect.right() - 8.0;
+            if let Some(tail) = &self.tail {
+                let font = theme::body(11.5);
+                let text = ui.painter().layout_no_wrap(tail.clone(), font, theme::dim());
+                right -= text.size().x;
+                let at = pos2(right, y - text.size().y / 2.0);
+                ui.painter().galley(at, text, theme::dim());
+                right -= 6.0;
+            }
+            let ink = if on { theme::text() } else { theme::faint() };
+            let name = job(&[(self.name, theme::body(13.0), ink)]);
+            let text = cut(ui, name, right - x, 1);
+            let at = pos2(x, y - text.size().y / 2.0);
+            ui.painter().galley(at, text, ink);
         }
-        let ink = if state { theme::text() } else { theme::faint() };
-        let text = cut(
-            ui,
-            job(&[(name, theme::body(13.0), ink)]),
-            rect.right() - x - 8.0,
-            1,
-        );
-        ui.painter()
-            .galley(pos2(x, y - text.size().y / 2.0), text, ink);
+        response
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(self.about.unwrap_or(self.name));
+        pressed
     }
-    response.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(name);
-    response.clicked()
 }
 
 /// A switch's lever, 28 by 16 points from `left`.
@@ -1246,7 +1274,7 @@ pub fn lever_at(ui: &Ui, left: Pos2, on: bool) {
 }
 
 /// Switches two in a row where they fit; the one pressed and what it is now.
-pub fn switches(ui: &mut Ui, list: &[(&str, Option<Color32>, bool)]) -> Option<(usize, bool)> {
+pub fn switches(ui: &mut Ui, list: &[Switch<'_>]) -> Option<(usize, bool)> {
     let width = ui.available_width();
     let columns = if width < TWO_COLUMNS { 1 } else { 2 };
     let each = if columns == 1 {
@@ -1258,12 +1286,11 @@ pub fn switches(ui: &mut Ui, list: &[(&str, Option<Color32>, bool)]) -> Option<(
     for (r, row) in list.chunks(columns).enumerate() {
         let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
         let mut x = rect.left();
-        for (c, (name, colour, on)) in row.iter().enumerate() {
+        for (c, switch) in row.iter().enumerate() {
             let at = Rect::from_min_size(pos2(x, rect.top()), vec2(each, 32.0));
             x += each + TILE_GAP;
-            let mut on = *on;
-            if switch_at(ui, at, name, *colour, &mut on) {
-                pressed = Some((r * columns + c, on));
+            if switch.show(ui, at) {
+                pressed = Some((r * columns + c, !switch.on));
             }
         }
     }
@@ -1427,9 +1454,23 @@ mod tests {
         switches(
             ui,
             &[
-                ("Zones", Some(theme::bad()), true),
-                ("Global costmap", Some(theme::mind()), false),
-                ("Rooms", None, true),
+                Switch {
+                    name: "Zones",
+                    colour: Some(theme::bad()),
+                    on: true,
+                    ..Switch::default()
+                },
+                Switch {
+                    name: "Global costmap",
+                    colour: Some(theme::mind()),
+                    ..Switch::default()
+                },
+                Switch {
+                    name: "Scan",
+                    on: true,
+                    tail: Some("10 Hz".to_owned()),
+                    ..Switch::default()
+                },
             ],
         );
     }

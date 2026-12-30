@@ -389,7 +389,8 @@ impl Gui {
                 on_screen.push(topic.name.clone());
                 let rate = self.bridge.topics.rate(&topic.name);
                 let drawn = self.bridge.layers.of_topic(&topic.name);
-                if topic_row(ui, topic, rate.as_ref(), drawn) {
+                let can = self.bridge.can_draw(&topic.msg_type);
+                if topic_row(ui, topic, rate.as_ref(), (can, drawn)) {
                     pressed = Some((*topic).clone());
                 }
             }
@@ -512,11 +513,10 @@ fn topic_row(
     ui: &mut egui::Ui,
     topic: &nervros_viz::topics::Topic,
     rate: Option<&nervros_viz::topics::Rate>,
-    drawn: Option<bool>,
+    (can, drawn): (bool, Option<bool>),
 ) -> bool {
     let size = vec2(ui.available_width(), 28.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let can = nervros_viz::can_draw(&topic.msg_type);
     let state = match (can, drawn) {
         (false, _) => "no drawing",
         (true, Some(true)) => "drawn",
@@ -572,7 +572,7 @@ fn topic_row(
     let hover = if can {
         "Draw it in the 3D view, or turn that off; the Layers tab lists it"
     } else {
-        "The viewer has no drawing for this type; ask the agent to plot one of its fields"
+        "Nothing in this type has a place on the map; ask the agent to plot one of its fields"
     };
     response.on_hover_text(hover).clicked() && can
 }

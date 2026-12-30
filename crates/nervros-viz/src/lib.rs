@@ -4,6 +4,7 @@
 //! robot at fixed rates and logs only what changed, which bounds what the viewer stores and keeps
 //! it idle while the robot is.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,13 +15,17 @@ use nervros_ros::{RobotPort, lock};
 use rerun::external::re_log_channel::{self, LogReceiver, LogSource};
 use rerun::sink::CallbackSink;
 use rerun::{AsComponents, RecordingStream, RecordingStreamBuilder};
+use rosidl_schema::Registry;
 use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
 mod agent;
 mod blueprint;
+pub mod cdr;
+mod draw;
 mod focus;
+mod follow;
 mod grid;
 mod layers;
 mod models;
@@ -34,17 +39,18 @@ pub mod topics;
 mod zones;
 
 pub use focus::Focus;
-pub use layers::Layers;
+pub use layers::{LayerState, Layers};
 
 use agent::agent;
 use blueprint::Layout;
+use cdr::Types;
+use draw::own::Fields;
 use signals::Signals;
 use spawner::Spawner;
 use tasks::pose;
 use topics::Topics;
 
 const POSE_PERIOD: Duration = Duration::from_millis(50);
-const SCAN_PERIOD: Duration = Duration::from_millis(200);
 /// Ten pictures a second: what a walking robot's camera shows is a second old at two.
 const CAMERA_PERIOD: Duration = Duration::from_millis(100);
 const OBJECTS_PERIOD: Duration = Duration::from_secs(1);
@@ -81,9 +87,9 @@ const REMOVED: u64 = 2;
 const STALE: u64 = 1;
 
 /// canopy's coverage grid values: seen, still to see, written off (no pose can see it).
-const SEEN: i64 = 0;
-const TO_SEE: i64 = 90;
-const WRITTEN_OFF: i64 = 99;
+const SEEN: i8 = 0;
+const TO_SEE: i8 = 90;
+const WRITTEN_OFF: i8 = 99;
 
 /// Colours objects keep by label, so a class looks the same everywhere.
 const OBJECT_PALETTE: [(u8, u8, u8); 8] = [
@@ -125,35 +131,49 @@ pub struct Bridge {
     layout: Arc<Layout>,
     rec: RecordingStream,
     map: String,
+    interfaces: Arc<Registry>,
+    /// Which types without a drawing of their own can be drawn, as asked so far.
+    drawable: Mutex<HashMap<String, bool>>,
     /// Its tasks, and what starts another for a topic to draw.
     spawner: Mutex<Spawner>,
 }
 
-/// Whether the viewer has a drawing for a message type, such as `nav_msgs/msg/Path`.
-#[must_use]
-pub fn can_draw(msg_type: &str) -> bool {
-    nervros_core::profile::LAYER_TYPES.contains(&msg_type)
-}
+/// The heading of the layers made from the list of topics.
+pub const YOURS: &str = "Your topics";
 
 impl Bridge {
+    /// Whether the viewer has a drawing for a message type, such as `nav_msgs/msg/Path`, or can
+    /// draw it by the poses and points in it.
+    #[must_use]
+    pub fn can_draw(&self, msg_type: &str) -> bool {
+        if draw::kind(msg_type).is_some() {
+            return true;
+        }
+        // The topic list asks for every line in every frame.
+        if let Some(known) = lock(&self.drawable).get(msg_type) {
+            return *known;
+        }
+        let any = Fields::any(&self.interfaces, msg_type);
+        lock(&self.drawable).insert(msg_type.to_owned(), any);
+        any
+    }
+
     /// Draws a topic as a layer of its own, or shows or hides the layer that draws it already.
     /// False for a type without a drawing.
     pub fn draw(&self, topic: &str, msg_type: &str) -> bool {
         if self.layers.turn_topic(topic) {
             return true;
         }
-        if !can_draw(msg_type) {
+        if !self.can_draw(msg_type) {
             return false;
         }
         let config = LayerConfig {
             name: topic.trim_start_matches('/').to_owned(),
             topic: topic.to_owned(),
             msg_type: msg_type.to_owned(),
-            namespaces: Vec::new(),
-            hidden: false,
-            color: None,
-            group: Some("Your topics".to_owned()),
+            group: Some(YOURS.to_owned()),
             style: topic.contains("costmap").then(|| "costmap".to_owned()),
+            ..LayerConfig::default()
         };
         lock(&self.spawner).topic_layer(&config, &self.map);
         true
@@ -221,16 +241,25 @@ pub fn spawn(
     robot: &Arc<dyn RobotPort>,
     profile: &Profile,
     zones: &Arc<Zones>,
+    interfaces: &Arc<Registry>,
     events: broadcast::Receiver<Event>,
     changed: impl Fn() + Send + 'static,
 ) -> Bridge {
     let (signals, topics) = (Arc::<Signals>::default(), Arc::<Topics>::default());
     put_static(rec, "world", &rerun::ViewCoordinates::RIGHT_HAND_Z_UP());
+    let layout = Arc::new(Layout::new(rec.clone()));
     let mut bridge = Spawner {
         rec: rec.clone(),
         robot: Arc::clone(robot),
         layers: Arc::default(),
         signals: Arc::clone(&signals),
+        types: Arc::new(Mutex::new(Types::new(Arc::clone(interfaces)))),
+        layout: Arc::clone(&layout),
+        urdf: profile
+            .viz
+            .as_ref()
+            .and_then(|v| v.urdf.as_ref())
+            .map(|urdf| profile.resolve(urdf)),
         drawn: std::collections::BTreeSet::new(),
         tasks: JoinSet::new(),
     };
@@ -245,10 +274,10 @@ pub fn spawn(
         Arc::clone(&signals),
     ));
     bridge.robot_model(profile);
-    let layout = Arc::new(Layout::new(rec.clone(), bridge.cameras(profile)));
-    layout.send();
-    bridge.world(profile, &layout);
+    layout.cameras(bridge.cameras(profile));
+    bridge.world(profile);
     bridge.zones(zones);
+    bridge.frames(&profile.ros.map_frame);
     bridge.profile_layers(profile);
     bridge.arm_scene(profile);
     bridge.tasks.spawn(agent(
@@ -264,6 +293,8 @@ pub fn spawn(
         layout,
         rec: rec.clone(),
         map: profile.ros.map_frame.clone(),
+        interfaces: Arc::clone(interfaces),
+        drawable: Mutex::default(),
         spawner: Mutex::new(bridge),
     }
 }
@@ -298,19 +329,15 @@ mod tests {
     use nervros_ros::Transform;
 
     use super::*;
-    use crate::grid::{coverage_colour, grid, known_extent, map_colour, seen, seen_colour};
+    use crate::grid::{coverage_colour, seen, seen_colour};
     use crate::objects::object_colour;
     use crate::rooms::area;
-    use crate::tasks::{ModelFrame, load_model, moved, pinhole, pose_model};
+    use crate::tasks::{ModelFrame, load_model, moved, pose_model};
     use crate::zones::hatch;
 
     #[test]
     fn a_urdf_gives_the_frames_tf_moves() {
-        let dir = tempfile::tempdir().unwrap();
-        let urdf = dir.path().join("arm.urdf");
-        std::fs::write(
-            &urdf,
-            r#"<robot name="arm">
+        let urdf = r#"<robot name="arm">
                  <link name="base"><visual><geometry><box size="0.2 0.2 0.2"/></geometry></visual></link>
                  <link name="upper"><visual><geometry><box size="0.1 0.1 0.4"/></geometry></visual></link>
                  <link name="tip"/>
@@ -319,11 +346,9 @@ mod tests {
                    <limit lower="-1" upper="1" effort="1" velocity="1"/>
                  </joint>
                  <joint name="tool" type="fixed"><parent link="upper"/><child link="tip"/></joint>
-               </robot>"#,
-        )
-        .unwrap();
+               </robot>"#;
         let (rec, _storage) = RecordingStreamBuilder::new("test").memory().unwrap();
-        let frames = load_model(&rec, &urdf, "base_footprint").unwrap();
+        let frames = load_model(&rec, (urdf, None), "base_footprint").unwrap();
         let root = ModelFrame {
             entity: "world/robot/model/joints/root".into(),
             tf: ("base_footprint".into(), "base".into()),
@@ -335,7 +360,7 @@ mod tests {
             parent: "base".into(),
         };
         assert_eq!(frames, [root, shoulder], "the fixed joint stays at rest");
-        assert!(load_model(&rec, &dir.path().join("missing.urdf"), "base_footprint").is_err());
+        assert!(load_model(&rec, ("no robot", None), "base_footprint").is_err());
     }
 
     #[test]
@@ -394,54 +419,6 @@ mod tests {
     }
 
     #[test]
-    fn grids_come_out_top_row_first() {
-        let msg = serde_json::json!({
-            "info": {"resolution": 0.5, "width": 2, "height": 2,
-                     "origin": {"position": {"x": 1.0, "y": -1.0, "z": 0.0}}},
-            "data": [0, 100, -1, 65]
-        });
-        let g = grid(&msg, map_colour).unwrap();
-        let [clear, wall, floor] = [-1, 100, 0].map(map_colour);
-        assert_eq!(
-            g.bytes,
-            [clear, wall, floor, wall].concat(),
-            "the second ROS row is the image's first"
-        );
-        assert_eq!(clear[3], 0, "the unknown stays clear");
-        assert_eq!(g.size, [2, 2]);
-        assert!(
-            g.corner
-                .iter()
-                .zip([1.0, -1.0, 0.0])
-                .all(|(a, b)| (a - b).abs() < f32::EPSILON)
-        );
-        let short =
-            serde_json::json!({"info": {"resolution": 0.5, "width": 2, "height": 2}, "data": [0]});
-        assert!(
-            grid(&short, map_colour).is_none(),
-            "a grid with missing cells is not drawn"
-        );
-    }
-
-    #[test]
-    fn a_map_is_framed_on_its_known_cells_not_its_unknown_margin() {
-        // 4 x 3 cells of 0.5 m from (1, -1); only the middle two columns of the top two rows
-        // are known.
-        let msg = serde_json::json!({
-            "info": {"resolution": 0.5, "width": 4, "height": 3,
-                     "origin": {"position": {"x": 1.0, "y": -1.0, "z": 0.0}}},
-            "data": [-1, -1, -1, -1,  -1, 0, 100, -1,  -1, 0, -1, -1]
-        });
-        assert_eq!(known_extent(&msg), Some([1.5, -0.5, 2.5, 0.5]));
-        let unknown = serde_json::json!({
-            "info": {"resolution": 0.5, "width": 2, "height": 1,
-                     "origin": {"position": {"x": 0.0, "y": 0.0, "z": 0.0}}},
-            "data": [-1, -1]
-        });
-        assert_eq!(known_extent(&unknown), None, "nothing known frames nothing");
-    }
-
-    #[test]
     fn coverage_is_coloured_by_what_the_camera_saw() {
         assert_eq!(coverage_colour(SEEN)[1], 180);
         assert_eq!(coverage_colour(TO_SEE)[0], 240);
@@ -462,18 +439,6 @@ mod tests {
             [0.0, 3.0, 0.0],
         ];
         assert!((area(&square) - 6.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn a_camera_info_gives_the_lens() {
-        let info = serde_json::json!({"width": 848, "height": 480,
-            "k": [600.0, 0.0, 424.0, 0.0, 600.0, 240.0, 0.0, 0.0, 1.0]});
-        assert!(pinhole(&info).is_some());
-        let blank = serde_json::json!({"width": 848, "height": 480, "k": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]});
-        assert!(
-            pinhole(&blank).is_none(),
-            "an uncalibrated camera draws no frustum"
-        );
     }
 
     #[test]

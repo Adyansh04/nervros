@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rerun::RecordingStream;
 use serde_json::{Value, json};
 
-use crate::{OBJECT_PALETTE, REMOVED, STALE, f32s, layers, put_static, xyz};
+use crate::{OBJECT_PALETTE, REMOVED, STALE, f32s, layers, put, xyz};
 
 /// A colour by label: FNV-1a over its bytes into the palette.
 pub(super) fn object_colour(label: &str, alpha: u8) -> rerun::Color {
@@ -41,7 +41,7 @@ pub(super) fn draw_object_names(rec: &RecordingStream, path: &str, msg: &Value) 
             object_name(o)
         ));
     }
-    put_static(
+    put(
         rec,
         path,
         &rerun::Points3D::new(at)
@@ -101,7 +101,7 @@ pub(super) fn draw_objects(
         if unchanged {
             continue;
         }
-        let pose = layers::pose(&o["pose"]);
+        let pose = crate::draw::pose(&crate::cdr::Val::from(&o["pose"]));
         let label = o["label"].as_str().unwrap_or_default();
         let name = object_name(o);
         let alpha = if o["state"].as_u64() == Some(STALE) {
@@ -109,7 +109,7 @@ pub(super) fn draw_objects(
         } else {
             255
         };
-        put_static(
+        put(
             rec,
             &format!("{path}/{}", layers::path_part(id)),
             &rerun::Boxes3D::from_centers_and_half_sizes(
@@ -123,7 +123,7 @@ pub(super) fn draw_objects(
         );
     }
     for gone in drawn.keys().filter(|id| !now.contains_key(*id)) {
-        put_static(
+        put(
             rec,
             &format!("{path}/{}", layers::path_part(gone)),
             &rerun::Clear::flat(),

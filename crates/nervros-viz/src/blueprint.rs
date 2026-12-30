@@ -5,7 +5,6 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-
 use nervros_ros::lock;
 use rerun::blueprint::components::{
     ActiveTab, AutoLayout, AutoViews, BackgroundKind, ColumnShare, ContainerKind, Eye3DKind,
@@ -22,7 +21,7 @@ use crate::{CAMERA_PATH, FOLLOW_PATH};
 
 /// Behind the 3D world: a shade above the app's panels and below the map's floor, so the
 /// building stands out from what is around it.
-const WORLD_BACKGROUND: [u8; 3] = [0x19, 0x1c, 0x20];
+pub(super) const WORLD_BACKGROUND: [u8; 3] = [0x19, 0x1c, 0x20];
 /// Around a camera frame: the app's panel colour, so the bands beside a frame of another aspect
 /// read as the panel.
 const CAMERA_BACKGROUND: [u8; 3] = [0x13, 0x15, 0x18];
@@ -156,7 +155,9 @@ impl Pane {
 pub(super) struct Layout {
     rec: RecordingStream,
     /// Each camera's name and entity path.
-    cameras: Vec<(String, String)>,
+    cameras: Mutex<Vec<(String, String)>>,
+    /// The layers that draw a picture, each with the entity its view shows.
+    pictures: Mutex<Vec<(String, String)>>,
     /// The map's known extent, `[x0, y0, x1, y1]` in the map frame, once a map arrived.
     bounds: Mutex<Option<[f32; 4]>>,
     /// The extent the 3D view was last framed on.
@@ -187,10 +188,11 @@ pub(super) struct FocusView {
 }
 
 impl Layout {
-    pub(super) fn new(rec: RecordingStream, cameras: Vec<(String, String)>) -> Self {
+    pub(super) fn new(rec: RecordingStream) -> Self {
         Self {
             rec,
-            cameras,
+            cameras: Mutex::default(),
+            pictures: Mutex::default(),
             bounds: Mutex::new(None),
             framed: Mutex::new(None),
             aspect: Mutex::new(None),
@@ -200,20 +202,28 @@ impl Layout {
         }
     }
 
+    /// Says which cameras there are, each by its name and entity, and lays the views out.
+    pub(super) fn cameras(&self, cameras: Vec<(String, String)>) {
+        *lock(&self.cameras) = cameras;
+        self.send();
+    }
+
     /// Sends the layout and makes it active, not only the default: the viewer would otherwise
     /// restore the last session's, closed panes and an older version's layout included.
     pub(super) fn send(&self) {
         let bounds = *lock(&self.bounds);
         *lock(&self.framed) = bounds;
         let focus = lock(&self.focus).clone();
+        let mut cameras = lock(&self.cameras).clone();
+        cameras.extend(lock(&self.pictures).iter().cloned());
         let root = focus.as_ref().map_or_else(
             || {
                 if self.walled() {
-                    return wall(&self.cameras);
+                    return wall(&cameras);
                 }
                 let aspect = lock(&self.aspect).unwrap_or(ASPECT);
                 let world = (bounds, aspect * ROWS.iter().sum::<f32>() / ROWS[0]);
-                panes(&self.cameras, world, self.following())
+                panes(&cameras, world, self.following())
             },
             focus_pane,
         );
@@ -252,6 +262,21 @@ impl Layout {
     pub(super) fn wall(&self, on: bool) {
         self.wall.store(on, Ordering::Relaxed);
         self.send();
+    }
+
+    /// Gives the picture a layer draws a view of its own beside the cameras, or takes it away.
+    pub(super) fn picture(&self, layer: &str, entity: Option<&str>) {
+        let mut pictures = lock(&self.pictures);
+        let before = pictures.clone();
+        pictures.retain(|(name, _)| name != layer);
+        if let Some(entity) = entity {
+            pictures.push((layer.to_owned(), entity.to_owned()));
+        }
+        let changed = *pictures != before;
+        drop(pictures);
+        if changed {
+            self.send();
+        }
     }
 
     pub(super) fn walled(&self) -> bool {
@@ -317,11 +342,12 @@ fn panes(
         )
         .with(
             "LineGrid3D",
-            // A metre grid a centimetre under the map, so the two never fight for a pixel.
+            // A metre grid a centimetre over the map, so the two never fight for a pixel, and the
+            // floor shows its size.
             &LineGrid3D::new()
                 .with_visible(true)
                 .with_spacing(1.0)
-                .with_plane(rerun::components::Plane3D::new([0.0, 0.0, 1.0], -0.01))
+                .with_plane(rerun::components::Plane3D::new([0.0, 0.0, 1.0], 0.01))
                 .with_stroke_width(1.0)
                 .with_color(rerun::Color::from_unmultiplied_rgba(255, 255, 255, 14)),
         );
@@ -472,7 +498,7 @@ mod tests {
     #[test]
     fn a_map_framed_before_the_window_said_its_shape_is_framed_again() {
         let (rec, storage) = rerun::RecordingStreamBuilder::new("test").memory().unwrap();
-        let layout = Layout::new(rec.clone(), Vec::new());
+        let layout = Layout::new(rec.clone());
         let sent = || {
             rec.flush_blocking().unwrap();
             !storage.take().is_empty()
@@ -485,7 +511,7 @@ mod tests {
         layout.sized([1600.0, 900.0]);
         assert!(!sent(), "a later one leaves the operator's view alone");
 
-        let sized_first = Layout::new(rec.clone(), Vec::new());
+        let sized_first = Layout::new(rec.clone());
         sized_first.sized([600.0, 900.0]);
         assert!(!sent(), "nothing is framed yet");
     }

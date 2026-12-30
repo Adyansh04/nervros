@@ -70,6 +70,8 @@ pub struct Agent {
     pub inbox: Option<Arc<crate::mission::inbox::Inbox>>,
     /// The robot's stacks, Nav2's and MoveIt's, for the Robot tab.
     pub integrations: Arc<Integrations>,
+    /// The definitions of the robot's messages, for the viewer, which reads their bytes.
+    pub interfaces: Arc<rosidl_schema::Registry>,
 }
 
 impl std::fmt::Debug for Agent {
@@ -1205,6 +1207,7 @@ struct Parts {
     background: InBackground,
     inbox: Option<Arc<crate::mission::inbox::Inbox>>,
     asks: Arc<crate::asks::Asks>,
+    interfaces: Arc<rosidl_schema::Registry>,
 }
 
 impl Parts {
@@ -1220,7 +1223,9 @@ impl Parts {
         let unaided = Unaided::take(&mut without);
         let tools_out = models.do_without(without)?;
         let llm = models.llm;
-        let schemas: Arc<dyn SchemaSource> = Arc::new(RosidlSchemas::load(profile)?);
+        let loaded = RosidlSchemas::load(profile)?;
+        let interfaces = loaded.registry();
+        let schemas: Arc<dyn SchemaSource> = Arc::new(loaded);
         let mut registry = Registry::from_config(&profile.tools, robot, &schemas, guard)?;
         let snapshots = Arc::new(SnapshotStore::default());
         let world = WorldMemory::new(Some(Arc::clone(robot)), profile.world.clone());
@@ -1316,6 +1321,7 @@ impl Parts {
             background,
             inbox,
             asks,
+            interfaces,
         })
     }
 
@@ -1402,6 +1408,7 @@ pub fn start_with(
         incidents: parts.incidents,
         inbox: parts.inbox,
         integrations: parts.integrations,
+        interfaces: parts.interfaces,
     })
 }
 

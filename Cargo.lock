@@ -7704,6 +7704,7 @@ dependencies = [
  "nervros-core",
  "nervros-ros",
  "rerun",
+ "rosidl-schema",
  "serde_json",
  "tempfile",
  "tokio",

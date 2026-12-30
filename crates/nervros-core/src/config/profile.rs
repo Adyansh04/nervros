@@ -774,14 +774,15 @@ pub struct VizConfig {
 }
 
 /// A topic the viewer draws in the world as RViz would.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LayerConfig {
     /// What the app's Layers list calls it.
     pub name: String,
     /// The topic.
     pub topic: String,
-    /// One of [`LAYER_TYPES`].
+    /// Its message type, such as `nav_msgs/msg/Path`. A type the viewer has no drawing for is
+    /// drawn by the poses and points its definition holds.
     #[serde(rename = "type")]
     pub msg_type: String,
     /// For a marker array, the namespaces to draw; all when empty.
@@ -795,18 +796,35 @@ pub struct LayerConfig {
     /// The heading the Layers tab lists it under, such as `Navigation`; one chosen by its type
     /// otherwise.
     pub group: Option<String>,
-    /// How an occupancy grid is drawn: `costmap` for Nav2's costs, a gradient from the inflation
-    /// out to the obstacles; its occupied cells in its colour otherwise.
+    /// How it is drawn where a type has more than one way: `costmap` for an occupancy grid of
+    /// Nav2's costs, `axes` for poses, and for a point cloud `flat`, `height` or the name of the
+    /// field that colours it.
     pub style: Option<String>,
+    /// The shape each entry of a type without a drawing becomes; by its fields when left out.
+    pub draw: Option<LayerShape>,
+    /// The field that lists the entries, such as `tracks`: the first list with a pose or a point
+    /// in it when left out, else the message itself.
+    pub each: Option<String>,
+    /// An entry's pose, position or list of points, such as `state.pose`.
+    pub pose: Option<String>,
+    /// An entry's size, a vector or one number, m.
+    pub size: Option<String>,
+    /// An entry's name.
+    pub label: Option<String>,
 }
 
-/// The message types a `[[viz.layer]]` can draw.
-pub const LAYER_TYPES: [&str; 4] = [
-    "nav_msgs/msg/OccupancyGrid",
-    "visualization_msgs/msg/MarkerArray",
-    "sensor_msgs/msg/LaserScan",
-    "geometry_msgs/msg/PolygonStamped",
-];
+/// A shape for what a message without a drawing of its own holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerShape {
+    Points,
+    Arrows,
+    Axes,
+    Lines,
+    Boxes,
+    Spheres,
+    Text,
+}
 
 /// A named place.
 #[derive(Debug, Clone, Deserialize)]
@@ -1117,12 +1135,11 @@ impl Profile {
             ));
         }
         for layer in self.viz.iter().flat_map(|v| &v.layers) {
-            if !LAYER_TYPES.contains(&layer.msg_type.as_str()) {
+            let named = layer.msg_type.parse::<rosidl_schema::TypeName>();
+            if !named.is_ok_and(|n| n.kind == rosidl_schema::Kind::Msg) {
                 return Err(ProfileError::Invalid(format!(
-                    "[[viz.layer]] `{}`: the viewer draws {}, not {}",
-                    layer.name,
-                    LAYER_TYPES.join(", "),
-                    layer.msg_type
+                    "[[viz.layer]] `{}`: `{}` is no message type, such as nav_msgs/msg/Path",
+                    layer.name, layer.msg_type
                 )));
             }
         }

@@ -6,7 +6,7 @@ use rerun::RecordingStream;
 use serde_json::Value;
 
 use crate::grid::{seen, seen_colour};
-use crate::{put_static, xyz};
+use crate::{put, xyz};
 
 /// The area of a polygon, by the shoelace formula.
 pub(super) fn area(points: &[[f32; 3]]) -> f64 {
@@ -69,7 +69,7 @@ pub(super) fn draw_rooms(
             Some(f) => format!("{id} {name} {:.0}%", f * 100.0),
             None => format!("{id} {name}"),
         };
-        put_static(
+        put(
             rec,
             &format!("{path}/{}", crate::layers::path_part(id)),
             &rerun::LineStrips3D::new([strip])
@@ -80,7 +80,7 @@ pub(super) fn draw_rooms(
         now.insert(id.to_owned());
     }
     for gone in drawn.difference(&now) {
-        put_static(
+        put(
             rec,
             &format!("{path}/{}", crate::layers::path_part(gone)),
             &rerun::Clear::flat(),

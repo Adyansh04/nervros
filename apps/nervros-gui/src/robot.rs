@@ -444,7 +444,7 @@ fn drive_pad(ui: &mut egui::Ui, status: &Status, drive: &mut Drive) {
         let mut slow = drive.slow;
         let size = egui::vec2(140.0, 27.0);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        if kit::switch_at(ui, rect, "Half speed", None, &mut slow) {
+        if kit::switch_at(ui, rect, "Half speed", &mut slow) {
             drive.slow = slow;
         }
     });
