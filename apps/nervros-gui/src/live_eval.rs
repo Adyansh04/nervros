@@ -19,7 +19,8 @@
 //! window does with an answer takes seconds.
 //!
 //! A script has one step per line: a prompt, typed and sent, then waited on until the session is
-//! quiet, each approval approved; or a `:command` (see [`Step`]). Settings at its top
+//! quiet, each approval approved, or asks the operator something, which the next prompt then
+//! answers; or a `:command` (see [`Step`]). Settings at its top
 //! (`:follow`, `:tab`, `:edit`, `:approve`, `:speed`, `:missions`) apply before recording starts. Without a
 //! script the window answers four prompts and saves each dock tab.
 //!
@@ -840,7 +841,8 @@ impl Run<'_> {
     }
 
     /// Steps until no turn, mission or job runs, no approval waits (unless approving is left to
-    /// the script) and the chat has stayed the same for [`QUIET`].
+    /// the script) and the chat has stayed the same for [`QUIET`]. A turn that waits on an answer
+    /// waits on the script's next step.
     fn settle(&mut self) {
         let began = Instant::now();
         let (mut quiet_since, mut seen) = (None::<Instant>, usize::MAX);
@@ -862,8 +864,8 @@ impl Run<'_> {
                 continue;
             }
             let gui = self.harness.state();
-            // Left to the script, a turn waiting on an approval waits on the script's next step.
-            let asking = gui.chat.pending().count() > 0;
+            // Approvals wait on the script only when it approves itself.
+            let asking = gui.chat.pending().count() > 0 || gui.chat.asks();
             let busy =
                 (gui.chat.turn.is_some() && !asking) || gui.mission_running() || gui.job_running();
             let items = gui.chat.items.len();

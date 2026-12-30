@@ -429,6 +429,13 @@ impl Chat {
         })
     }
 
+    /// Whether a question waits for the operator's answer.
+    #[cfg(test)]
+    pub fn asks(&self) -> bool {
+        let open = |i: &Item| matches!(i, Item::Ask(a) if a.answer.is_none());
+        self.items.iter().any(open)
+    }
+
     /// Folds a session event into the conversation.
     pub fn apply(&mut self, event: &Event) {
         self.settle_draft(event);
