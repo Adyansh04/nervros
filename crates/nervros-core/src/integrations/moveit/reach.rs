@@ -54,16 +54,16 @@ impl Workspace {
     /// The workspace of the arm `group`; none when the SRDF and the URDF do not give its chain.
     pub(crate) fn of(srdf: &Srdf, group: &str) -> Option<Self> {
         let model = &srdf.model;
-        let (base, _) = srdf.group(group)?.chains.first()?;
+        let base = srdf.base(group)?;
         let tip = srdf.tip(group)?;
-        let links = links(&model.chain(base, &tip)?);
+        let links = links(&model.chain(&base, &tip)?);
         let grip = grip(srdf, group, &tip);
         // Every link stretched out: nothing is farther.
         let longest: f32 = links.iter().map(Link::length).sum::<f32>() + length(grip);
         let half = whole((longest / CELL_M).ceil());
         let side = 2 * half + 1;
         let mut cells = vec![false; side * side * side];
-        let up = model.up_in(base);
+        let up = model.up_in(&base);
         for pose in 0..POSES {
             let hand = links
                 .iter()
@@ -76,7 +76,7 @@ impl Workspace {
             }
         }
         Some(Self {
-            frame: base.clone(),
+            frame: base,
             side,
             cells,
         })
@@ -251,6 +251,20 @@ mod tests {
         assert_eq!(space.reached([-0.6, 0.0, 0.0]), Reached::Not, "behind it");
         assert_eq!(space.reached([9.0, 0.0, 0.0]), Reached::Not);
         assert_eq!(Workspace::of(&srdf, "hand"), None);
+    }
+
+    #[test]
+    fn an_arm_given_by_its_joints_or_links_gets_as_far_as_one_given_by_its_chain() {
+        let of = |arm: &str| {
+            let chain = r#"<chain base_link="torso" tip_link="palm"/>"#;
+            let srdf = Srdf::parse(&SRDF.replace(chain, arm)).unwrap();
+            Workspace::of(&srdf.with_urdf(URDF), "arm").unwrap()
+        };
+        let whole = of(r#"<chain base_link="torso" tip_link="palm"/>"#);
+        let joints = r#"<joint name="pan"/><joint name="lift"/><joint name="elbow"/>"#;
+        assert_eq!(of(joints), whole);
+        let links = r#"<link name="shoulder"/><link name="upper"/><link name="fore"/>"#;
+        assert_eq!(of(links), whole);
     }
 
     /// How a robot's arms fill: `REACH_URDF` and `REACH_SRDF` name its files.

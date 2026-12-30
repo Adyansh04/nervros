@@ -171,6 +171,22 @@ impl Model {
         Some(out)
     }
 
+    /// The link that those of `links` on the way from the root out to `tip` hang from.
+    pub(crate) fn hangs_from(&self, tip: &str, links: &[String]) -> Option<&str> {
+        let (mut at, mut base) = (tip, None);
+        // A loop in a broken URDF would never reach the root.
+        for _ in 0..self.joints.len() {
+            let Some(joint) = self.joints.get(at) else {
+                break;
+            };
+            if links.iter().any(|link| link == at) {
+                base = Some(joint.parent.as_str());
+            }
+            at = &joint.parent;
+        }
+        base
+    }
+
     /// Where `link` is in the robot's root, with every joint at zero.
     fn at_rest(&self, link: &str) -> Frame {
         let mut above = Vec::new();
@@ -215,9 +231,16 @@ fn joint(node: roxmltree::Node<'_, '_>) -> Option<(String, Joint)> {
         };
         Some([next()?, next()?, next()?])
     };
-    let limit = |name: &str| part("limit")?.attribute(name)?.parse::<f32>().ok();
-    // One whose limits are missing is taken to stand still, as its links still hang together.
-    let between = || Some((limit("lower")?, limit("upper")?));
+    // One without limits is taken to stand still, as its links still hang together; a side the
+    // limits leave out is 0.
+    let between = || {
+        let limits = part("limit")?;
+        let limit = |name: &str| {
+            let given = limits.attribute(name).unwrap_or("0").trim();
+            given.parse::<f32>().ok().filter(|l| l.is_finite())
+        };
+        Some((limit("lower")?, limit("upper")?))
+    };
     let motion = match node.attribute("type")? {
         "revolute" => between().map(|(lower, upper)| Motion::Turns { lower, upper }),
         "prismatic" => between().map(|(lower, upper)| Motion::Slides { lower, upper }),

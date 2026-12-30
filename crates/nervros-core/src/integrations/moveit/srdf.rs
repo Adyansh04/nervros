@@ -173,6 +173,17 @@ impl Srdf {
             })
     }
 
+    /// The link `group` hangs from: its chain's base, or for one given by its joints or links the
+    /// link that the innermost of them is fixed to.
+    pub(crate) fn base(&self, group: &str) -> Option<String> {
+        let links = self.group(group)?;
+        if let Some((base, _)) = links.chains.first() {
+            return Some(base.clone());
+        }
+        let base = self.model.hangs_from(&self.tip(group)?, &links.links)?;
+        Some(base.to_owned())
+    }
+
     /// The links of the end effector hanging from `group`, which an object it holds may touch.
     pub(crate) fn hand_links(&self, group: &str) -> Vec<String> {
         self.end_effectors

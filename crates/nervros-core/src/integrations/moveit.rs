@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 
 use super::{Asked, Goals, Integration, NativeSkill, Parts, get_params, resolve};
 use crate::doctor::Check;
+use crate::mission::hands::Hands;
 use crate::profile::Profile;
 use crate::tools::Tool;
 use reach::Workspace;
@@ -489,6 +490,16 @@ impl Arms {
         Ok((srdf, group, planning, tip))
     }
 
+    /// The arm of the hand called `hand`: the one with its name, or the only one `hands` gives it.
+    fn arm_of<'s>(srdf: &'s Srdf, hands: &Hands, hand: &str) -> Option<&'s srdf::Group> {
+        if let Ok(group) = Self::group_named(srdf, hand) {
+            return Some(group);
+        }
+        let arms = srdf.arms().into_iter();
+        let mut its = arms.filter(|g| hands.of_group(&g.name) == hand);
+        its.next().filter(|_| its.next().is_none())
+    }
+
     /// The group an operator's name means: `right_arm`, or `right` for the one arm group with it.
     pub(crate) fn group_named<'s>(srdf: &'s Srdf, wanted: &str) -> Result<&'s srdf::Group, String> {
         let wanted = wanted.trim();
@@ -738,8 +749,10 @@ impl Integration for MoveIt {
                 Some((arm.clone(), base))
             })
             .collect();
+        let mission = self.arms.profile.mission.as_ref();
+        let hands = mission.map(|m| m.hands.clone()).unwrap_or_default();
         Some(Arc::new(move |hand, at| {
-            let arm = &Arms::group_named(&srdf, hand).ok()?.name;
+            let arm = &Arms::arm_of(&srdf, &hands, hand)?.name;
             Some(spaces.get(arm)?.reached(bases.get(arm)?.apply(at)))
         }))
     }
@@ -827,5 +840,32 @@ mod tests {
         );
         let none = Arms::group_named(&srdf, "arm").unwrap_err();
         assert!(none.contains("left_arm, right_arm"), "{none}");
+    }
+
+    #[test]
+    fn a_hand_with_a_name_of_its_own_is_on_the_arm_the_profile_gives_it() {
+        let arm = |groups: &str, hands: &Hands, hand: &str| {
+            let srdf = Srdf::parse(&format!(r#"<robot name="r">{groups}</robot>"#)).unwrap();
+            Arms::arm_of(&srdf, hands, hand).map(|g| g.name.clone())
+        };
+        let group = |name: &str| {
+            format!(r#"<group name="{name}"><chain base_link="t" tip_link="p"/></group>"#)
+        };
+        let gripper = std::collections::BTreeMap::from([(
+            "gripper".to_owned(),
+            crate::mission::hands::Side::Right,
+        )]);
+        let gripper = Hands::try_from(gripper).unwrap();
+        let one = group("manipulator");
+        assert_eq!(
+            arm(&one, &gripper, "gripper").as_deref(),
+            Some("manipulator")
+        );
+        let two = [group("left_arm"), group("right_arm")].concat();
+        let sides = Hands::default();
+        assert_eq!(arm(&two, &sides, "left").as_deref(), Some("left_arm"));
+        assert_eq!(arm(&two, &sides, "tail"), None);
+        let which = [group("front"), group("rear")].concat();
+        assert_eq!(arm(&which, &sides, "right"), None, "either may be it");
     }
 }

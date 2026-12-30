@@ -216,8 +216,13 @@ pub struct Motion {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hands {
-    /// The topic of the robot's state, whose `holding_<hand>` is the id of what a hand holds.
+    /// The topic of the robot's state, whose `holding_left` and `holding_right` are the ids of what
+    /// the hands hold.
     pub state: String,
+    /// The side, `left` or `right`, of each hand that a plan calls otherwise, as the profile's
+    /// `[mission] hands` gives it.
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
     /// Skills that take a thing.
     #[serde(default)]
     pub takes: Vec<Handling>,
@@ -252,10 +257,9 @@ impl Hands {
             let used = |by: &[Handling]| -> Option<(String, String)> {
                 let how = by.iter().find(|h| h.skill == skill)?;
                 let object = step.attribute(how.object.as_str()).unwrap_or_default();
-                Some((
-                    format!("holding_{}", step.attribute(how.hand.as_str())?),
-                    object.to_owned(),
-                ))
+                let hand = step.attribute(how.hand.as_str())?;
+                let side = self.names.get(hand).map_or(hand, String::as_str);
+                Some((format!("holding_{side}"), object.to_owned()))
             };
             if let Some((field, object)) = used(&self.takes).or_else(|| used(&self.empties)) {
                 state[field] = Value::String(object);
@@ -1200,7 +1204,7 @@ mod tests {
             "topics": {"/state": {"holding_left": "", "holding_right": "", "message": "idle"}},
             "actions": {"/run": {"status": "succeeded"}},
             "motion": {"action": "/run", "parent": "map", "child": "base", "seconds": 0.0, "hands": {
-                "state": "/state",
+                "state": "/state", "names": {"gripper": "right"},
                 "takes": [{"skill": "PickObject", "hand": "arm", "object": "object_id"}],
                 "empties": [{"skill": "PlaceOn", "hand": "arm"}]}},
         }));
@@ -1221,6 +1225,8 @@ mod tests {
         assert_eq!(held(no_hand).await, ["O7", ""]);
         let place = r#"<root><SubTree ID="PlaceOn" arm="left" surface_id="O3"/></root>"#;
         assert_eq!(held(place).await, ["", ""]);
+        let own_name = r#"<root><SubTree ID="PickObject" arm="gripper" object_id="O9"/></root>"#;
+        assert_eq!(held(own_name).await, ["", "O9"]);
     }
 
     #[tokio::test]
