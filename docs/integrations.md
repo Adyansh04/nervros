@@ -71,18 +71,18 @@ again every 30 s while it runs, since the executor may lend it for less time tha
 
 ### Following
 
-`Follow` takes its target from a TF frame of that name, when there is one, and otherwise asks the world
-model to keep it in sight ([`[world] track`](profile.md#world)): words such as `person`, or an object's
-id. Nav2's own following server drives straight at its target, forward only, and refuses to check for
-collisions, so NervROS does not use it. It remembers where the target went and sends Nav2 ordinary
-walks to the point of that trail the set distance behind it, a new one as the target moves on. Where
-the target walked is free floor and leads round corners, and costmaps, zones and speed limits hold as
-on any other walk:
+`Follow` takes its target from a TF frame of that name, when there is one, and otherwise asks the
+world model to keep it in sight ([`[world] track`](profile.md#world)): words such as `person`, or an
+object's id. Nav2's own following server drives straight at its target, forward only, and refuses to
+check for collisions, so NervROS does not use it. It remembers where the target went and sends Nav2
+ordinary walks to the point of that trail the set distance behind it, a new one as the target moves
+on. Where the target walked is free floor and leads round corners, and costmaps, zones and speed
+limits hold as on any other walk:
 
 - a target that stands is waited for, and one that comes closer is not walked round;
 - one that goes into a keep-out zone is waited for outside it;
-- one out of sight is looked for where it went, then with a turn on the spot, for `follow.lost_s`; one
-  that stood when it was last seen is never walked up to, since it is likely still there.
+- one out of sight is looked for where it went, then with a turn on the spot, for `follow.lost_s`;
+  one that stood when it was last seen is never walked up to, since it is likely still there.
 
 If NervROS dies with a native goal open, [`nervros_watchdog`](../ros/nervros_watchdog/README.md)
 on the robot cancels it: NervROS sends its open goals on `[ros] open_goals` twice a second while

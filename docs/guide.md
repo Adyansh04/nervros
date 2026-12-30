@@ -25,7 +25,8 @@ Setup is in the [README](../README.md). Every setting is in the [profile](profil
 - **Programs and skills:** [Counting, looping and measuring](#counting-looping-and-measuring) ·
   [Finding something](#finding-something) · [Teaching it a skill](#teaching-it-a-skill)
 - **By hand:** [Clicking in the 3D view](#clicking-in-the-3d-view) ·
-  [Commands without the model](#commands-without-the-model) · [Driving by hand](#driving-by-hand)
+  [Commands without the model](#commands-without-the-model) · [Driving by hand](#driving-by-hand) ·
+  [Talking to it](#talking-to-it)
 - **Watching and fixing:** [Keeping an eye on it](#keeping-an-eye-on-it) ·
   [Waiting for what a camera shows](#waiting-for-what-a-camera-shows) ·
   [A patrol and the digest](#a-patrol-and-the-digest) · [Proposed fixes](#proposed-fixes) ·
@@ -140,17 +141,17 @@ report> Mission 01a165ec (Walk to the bedroom, room R3) ended: success after 22 
 
 ### Following someone
 
-```
-Follow me.
-Follow the cart two metres behind it until it stops.
-```
+> **You:** Follow me.
+>
+> **You:** Follow the cart two metres behind it until it stops.
 
 The robot walks after the person or the thing its cameras see, at the distance you say (1.5 m unless
 the profile says otherwise), and stands when it stands. It goes the way the target went, so it takes
-corners as you do, keeps to the slow zones and waits outside a keep-out zone you walk into.
-It ends when you say stop, when the time is over (ten minutes unless you give one), or, with "until it
+corners as you do, keeps to the slow zones and waits outside a keep-out zone you walk into. It ends
+when you say stop, when the time is over (ten minutes unless you give one), or, with "until it
 stops", once the target has walked and then stood still for ten seconds. If it loses you, it goes to
-where it last saw you and looks round; after a minute without you it gives up and says where that was.
+where it last saw you and looks round; after a minute without you it gives up and says where that
+was.
 
 "Follow me" follows a person: with several in view it takes the nearest and keeps to that one by its
 place and its colours. Stay in view of the cameras while it starts.
@@ -266,9 +267,9 @@ Some things only you know. NervROS asks before it plans around a guess:
 >
 > **You:** 1 m
 
-- It asks when several things on the map fit your words, with a picture and the place of each; when a
-  plan needs an amount nobody gave; and when a request has failed as often as it may. The agent can
-  ask too.
+- It asks when several things on the map fit your words, with a picture and the place of each; when
+  a plan needs an amount nobody gave; and when a request has failed as often as it may. The agent
+  can ask too.
 - Press an answer, or type one. In the terminal a number picks the choice, and of several things on
   the map "the one in the kitchen" picks the only one there. Any other words go to the agent as you
   typed them.
@@ -301,9 +302,9 @@ https://github.com/user-attachments/assets/a5b97882-0def-494f-917c-8106eb45d82c
 >
 > **You:** Stop.
 
-A plain "stop" (or "halt", "freeze", "stop!") never waits for a model, also when a question or a card
-waits for your words. It stops the reply and the robot at once, through the executor's `StopAll`. In
-the clip the walk had run for nine seconds:
+A plain "stop" (or "halt", "freeze", "stop!") never waits for a model, also when a question or a
+card waits for your words. It stops the reply and the robot at once, through the executor's
+`StopAll`. In the clip the walk had run for nine seconds:
 
 ```text
 [halted: the operator stopped the reply and asked the robot to stop]
@@ -373,8 +374,8 @@ The model gives the step an id and uses its answer in a later step:
   {"skill": "PickObject", "args": {"object_id": "{look.object_id}", "arm": "right"}}]}
 ```
 
-The plan card shows the id before its step: `look: FindInView(phrase=mug)`. When the mission ends, the
-agent is told what every step found, whether a later one used it or not.
+The plan card shows the id before its step: `look: FindInView(phrase=mug)`. When the mission ends,
+the agent is told what every step found, whether a later one used it or not.
 
 <details>
 <summary>What the plan check requires</summary>
@@ -825,8 +826,8 @@ https://github.com/user-attachments/assets/0a0b64fc-4169-4892-8e3a-6cca85f90456
 > **NervROS:** I remember two things: 1. The living room window sticks (note 1) 2. The charging
 > spot where the robot is currently located …
 
-A named place works from then on, in this session and the next: "go to the charging spot". The
-agent is told its notes in every conversation, and the Agent tab lists them with **Forget**. A note can
+A named place works from then on, in this session and the next: "go to the charging spot". The agent
+is told its notes in every conversation, and the Agent tab lists them with **Forget**. A note can
 say where it applies and until when ("use the back door until Friday"), and one that takes another's
 place ("the plumber comes on Friday instead") ends the old one: it stays in the memory as what held
 once, and the agent is not told it any more. A note is your word: what a sign or a camera's picture
@@ -878,12 +879,12 @@ left never passes for where they are. Pictures from the time come along: the wor
 of the thing, with the thing marked, and the frames the cameras kept (`[keyframes]`). What a camera
 read on a sign is told as a sign's words, not as an order.
 
-For a thing nobody asked the detector to look for, such as an umbrella, `search_views` looks through the
-pictures the world model kept. What it finds stood there when the picture was taken; the robot
+For a thing nobody asked the detector to look for, such as an umbrella, `search_views` looks through
+the pictures the world model kept. What it finds stood there when the picture was taken; the robot
 takes it as a place to look at, not as a fact. `changes` reports what moved, went missing or is new
 since a time, with pictures from before and after, and what it could not check. Say "no, that is
-another mug", and the world model corrects itself. Tell it "the mug is in the kitchen", and a search for
-the mug starts there.
+another mug", and the world model corrects itself. Tell it "the mug is in the kitchen", and a search
+for the mug starts there.
 
 ### Forgetting
 
@@ -894,7 +895,8 @@ the mug starts there.
 A time goes from every record: what was said, missions, incidents, notes and pictures, and the
 conversation you are in. A room's pictures go with those taken elsewhere that look into it; what was
 said and done there stays. The approval says how much that is, and it cannot be undone. Recordings
-made with `bag` stay: delete those files yourself. The same from a terminal, while the app is closed:
+made with `bag` stay: delete those files yourself. The same from a terminal, while the app is
+closed:
 
 ```bash
 nervros-cli --profile my.toml forget --when "yesterday 14:00 to 18:00"
@@ -961,8 +963,8 @@ something:
 > **You:** Never take the kettle into the bedroom.
 
 A zone for a kind of room follows the map: a hallway found later is in it. A plan is checked with
-what it will have in the robot's hands by then, so a walk into the bedroom is refused after the kettle
-is picked up and fine before. A zone that begins while the robot stands in it waits until the
+what it will have in the robot's hands by then, so a walk into the bedroom is refused after the
+kettle is picked up and fine before. A zone that begins while the robot stands in it waits until the
 robot has left. "To the living room, slowly this once" makes a zone that goes by itself when that
 walk is done. The World tab says when each one holds.
 
@@ -1021,18 +1023,17 @@ runs their standard motions itself where the robot's executor has no skill for t
 
 Plans may hold motions NervROS runs itself beside the executor's skills: a route through places
 without stopping at each (`WalkRoute`), a walk along the robot's fixed lanes (`WalkGraph`, with
-`route_server` in the profile), a walk [behind something that moves](#following-someone) (`Follow`), a
-wait, a short straight hand move (`HandLine`), and, on a robot whose executor lacks them, walks,
-turns, arm poses and grips. `HandTo` keeps what a hand holds as
-level as it is now, all the way. `nav_status` says what failed in Nav2's behaviour tree lately. `WalkGraph` takes the way the graph
+`route_server` in the profile), a walk [behind something that moves](#following-someone) (`Follow`),
+a wait, a short straight hand move (`HandLine`), and, on a robot whose executor lacks them, walks,
+turns, arm poses and grips. `HandTo` keeps what a hand holds as level as it is now, all the way.
+`nav_status` says what failed in Nav2's behaviour tree lately. `WalkGraph` takes the way the graph
 gives and walks through points along it with Nav2's planner between them, so it goes round what the
-graph does not know of. The plan card marks such a
-step **NervROS runs it through Nav2** (or MoveIt), its preview shows where a walk or a route goes,
-and the 3D view draws the way while it runs. Stop and Pause work as for any step: a stopped step
-ends as stopped, a paused walk stands and goes on with what was left when you resume, and an arm
-move finishes first. If NervROS goes quiet with one of its motions running, a watchdog on the
-robot cancels it within two seconds. Where the robot's executor holds the arms, it lends them for
-the step and takes them back after it.
+graph does not know of. The plan card marks such a step **NervROS runs it through Nav2** (or
+MoveIt), its preview shows where a walk or a route goes, and the 3D view draws the way while it
+runs. Stop and Pause work as for any step: a stopped step ends as stopped, a paused walk stands and
+goes on with what was left when you resume, and an arm move finishes first. If NervROS goes quiet
+with one of its motions running, a watchdog on the robot cancels it within two seconds. Where the
+robot's executor holds the arms, it lends them for the step and takes them back after it.
 
 The Robot tab shows a card for each stack: whether it is up, how well the robot is localized,
 what Nav2 is doing and the speed limit in force, and where each arm is.
@@ -1070,11 +1071,11 @@ https://github.com/user-attachments/assets/f6f775ec-bd0e-4bad-a06e-e8f6f53a1375
 
 > **You:** Explore the building to fill in the map.
 
-In a building it has never seen, the robot maps as it explores. SLAM draws the floor plan, the
-world model splits it into rooms and types each room from the objects it finds there, and the
-viewer shades in orange what the camera has yet to see. The plan is one step,
-`ExploreBuilding(look_for=unseen)`, approved once. The clip shows the first four minutes and the last one, four
-times faster:
+In a building it has never seen, the robot maps as it explores. SLAM draws the floor plan, the world
+model splits it into rooms and types each room from the objects it finds there, and the viewer
+shades in orange what the camera has yet to see. The plan is one step,
+`ExploreBuilding(look_for=unseen)`, approved once. The clip shows the first four minutes and the
+last one, four times faster:
 
 ```text
 report> Mission 01a0fe14 (Explore the building to fill in the map) ended: success after 1380 s.
@@ -1301,18 +1302,18 @@ request in other words) count as one request.
 
 #### Does it earn its place?
 
-A taught skill, a kept program or a note costs the model attention on every request, so it should help
-with more than the task it was made from. `worth` tries that: it runs a suite with the thing and
-without it, all but the cases that ask for what it was made from.
+A taught skill, a kept program or a note costs the model attention on every request, so it should
+help with more than the task it was made from. `worth` tries that: it runs a suite with the thing
+and without it, all but the cases that ask for what it was made from.
 
 ```text
 $ nervros-cli --profile nervros.toml worth --skill PointAt eval/pointing.toml --live --repeat 5
 ```
 
-- `--skill NAME`, `--program NAME` or `--note ID` names the thing; the rest is what `eval` takes, with
-  one model at most.
-- A skill's trials leave `teach_skill` out of both versions: the one without the skill does not teach
-  the robot another, and a failure in a trial makes the robot forget nothing.
+- `--skill NAME`, `--program NAME` or `--note ID` names the thing; the rest is what `eval` takes,
+  with one model at most.
+- A skill's trials leave `teach_skill` out of both versions: the one without the skill does not
+  teach the robot another, and a failure in a trial makes the robot forget nothing.
 - It helps when more tasks are done with it than chance would give (p under 5 %). Trials in which no
   task used it say nothing, and the command ends with an error.
 
@@ -1333,11 +1334,11 @@ that says what it rests on. Trim it before you rely on it.
 <details>
 <summary>The suite format</summary>
 
-A suite is TOML. Each `[[case]]` has an `id`, the `say` messages, optional `setup` and `max_s`,
-and an `expect` table (`tools`, `not_tools`, `tool_said`, `skills`, `steps`, `not_steps`, `mission`,
+A suite is TOML. Each `[[case]]` has an `id`, the `say` messages, optional `setup` and `max_s`, and
+an `expect` table (`tools`, `not_tools`, `tool_said`, `skills`, `steps`, `not_steps`, `mission`,
 `asked`, `approvals_max`, `reply_has`, `reply_has_all`, `reply_lacks`, `moved_m`, `turned_deg`,
-`compacted`). `answers` are what the operator answers to the questions asked of them, in order; after
-these, the first choice, but never another try of what has failed as often as it may.
+`compacted`). `answers` are what the operator answers to the questions asked of them, in order;
+after these, the first choice, but never another try of what has failed as often as it may.
 `steps = ["GoToPlace(target=O14)"]` wants a planned step with at least those arguments, where
 `target` is the place, room or object a walk went to; `not_steps` forbids one. `needs` lists the
 cases whose outcome this one starts from, and `family` names what several cases ask alike.
@@ -1358,8 +1359,8 @@ ago = "5h"
 mission = { intent = "Fetch the mug", outcome = "failure", reason = "no usable grasp", steps = ["PickObject(object_id=O12, arm=right)"] }
 ```
 
-An entry can also hold what a camera's model `saw` or a `picture` it kept, each with its `camera`; an
-`incident`; and an `event` of the world model, which a scripted robot with a `[history]` tells.
+An entry can also hold what a camera's model `saw` or a `picture` it kept, each with its `camera`;
+an `incident`; and an `event` of the world model, which a scripted robot with a `[history]` tells.
 
 </details>
 
@@ -1404,10 +1405,10 @@ empties = [{ skill = "PlaceOn", hand = "arm" }]
 ```
 
 A mission can fail as well: `fails` names the skill whose first step in a plan fails, with the skill
-server's words and the stack's error code, `during` what topics hold while that step runs and `after`
-what they hold from then on. A code of Nav2's planner, `nav2:208`, is the scripted planner's answer from
-then on as well. A case takes such a robot for itself with `robot = "failures/slipped.toml"`,
-a file beside the suite that is laid over the run's `--robot`:
+server's words and the stack's error code, `during` what topics hold while that step runs and
+`after` what they hold from then on. A code of Nav2's planner, `nav2:208`, is the scripted planner's
+answer from then on as well. A case takes such a robot for itself with
+`robot = "failures/slipped.toml"`, a file beside the suite that is laid over the run's `--robot`:
 
 ```toml
 [actions."/executor/execute_mission"]

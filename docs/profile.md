@@ -254,14 +254,14 @@ about = "It points down at the floor in front of the robot."
 
 ### `[keyframes]`
 
-Each camera's frames kept on disk as its view changes, for `when` and `recall`. It needs `[look]`. Every
-`period_s` each camera's newest frame is compared with that camera's last kept one, by a small grey
-thumbnail, and kept when it differs: a still robot in a still room keeps almost nothing. Frames go
-under the state directory, `keyframes/<robot>/<camera>/<kept>_<stamp>_<facing>.jpg`: when the frame
-was kept and its own stamp, in milliseconds, and which way the camera looked on the map, in degrees.
-That is read from TF and needs images stamped with an optical frame, whose z points along the view; a
-camera that looks almost straight up or down has none. `forget` deletes the frames of a time or of a
-room.
+Each camera's frames kept on disk as its view changes, for `when` and `recall`. It needs `[look]`.
+Every `period_s` each camera's newest frame is compared with that camera's last kept one, by a small
+grey thumbnail, and kept when it differs: a still robot in a still room keeps almost nothing. Frames
+go under the state directory, `keyframes/<robot>/<camera>/<kept>_<stamp>_<facing>.jpg`: when the
+frame was kept and its own stamp, in milliseconds, and which way the camera looked on the map, in
+degrees. That is read from TF and needs images stamped with an optical frame, whose z points along
+the view; a camera that looks almost straight up or down has none. `forget` deletes the frames of a
+time or of a room.
 
 | Key | Default | |
 |---|---|---|
@@ -333,14 +333,14 @@ tool is there when its service is named:
 | `tell_place` | `TellPlace` | Where the operator says a thing is: `tell_place`. |
 | `forget_views` | `ForgetViews` | Its pictures, deleted: `forget`. |
 
-A failed mission's report says where its object was last seen. An id the world model does not hold, such
-as an executor's `mug_4`, names its object only when one object of that kind is known. With
+A failed mission's report says where its object was last seen. An id the world model does not hold,
+such as an executor's `mug_4`, names its object only when one object of that kind is known. With
 several mugs, the robot's own missions with `mug_4` say where it went instead.
 
 `track = { service = "/canopy/track", topic = "/canopy/tracked" }` names what keeps one moving thing
-in sight, for a step that follows it ([`[nav2]`](#nav2)): canopy's `canopy_msgs/srv/Track` service, which
-is told what to look for, and the `geometry_msgs/msg/PoseStamped` it sends for each sighting, in the
-map frame. Without it only a TF frame can be followed.
+in sight, for a step that follows it ([`[nav2]`](#nav2)): canopy's `canopy_msgs/srv/Track` service,
+which is told what to look for, and the `geometry_msgs/msg/PoseStamped` it sends for each sighting,
+in the map frame. Without it only a TF frame can be followed.
 
 `approach` names canopy's `canopy_msgs/srv/GetApproachPose` service: where the robot can stand for
 a room or an object, and which way it faces an object there. NervROS's own walks and routes and
@@ -454,8 +454,8 @@ arm = "arm"                                            # the argument valued lef
   last runs is also checked against what the cameras show now, with the steps' track records. Its
   doubts are added to the card; they never send the plan back.
 
-**Questions.** Where only the operator knows, the harness asks them itself, before the plan is shown,
-and puts the answer into the plan without another model call:
+**Questions.** Where only the operator knows, the harness asks them itself, before the plan is
+shown, and puts the answer into the plan without another model call:
 
 - several things fit their words ("the red mug", with two on the map);
 - a plan has an amount that neither they, the catalog's `default` nor a tool's measurement gave
@@ -688,11 +688,11 @@ is asked, so it says what the arm's lengths and limits allow, not what stands in
 - A robot near its thing but turned away from it, or with it out of reach, gets the walk up to it
   added to the plan. At a named place the hand gets to it from, none is added: name the spots in
   front of work surfaces, and "from the desk's corner" is a plan.
-- When a walk ends where the next step's hand does not get to its thing, its checkpoint fails, and the
-  model plans the rest from there.
-- It needs `[mission.checks] arm`, the argument that names a skill's hand, and an SRDF arm group with
-  the hand's name in its own, or the only one that `[mission] hands` leaves for it. A robot without
-  MoveIt, and things the world model does not hold, are not judged.
+- When a walk ends where the next step's hand does not get to its thing, its checkpoint fails, and
+  the model plans the rest from there.
+- It needs `[mission.checks] arm`, the argument that names a skill's hand, and an SRDF arm group
+  with the hand's name in its own, or the only one that `[mission] hands` leaves for it. A robot
+  without MoveIt, and things the world model does not hold, are not judged.
 
 | Key | Default | |
 |---|---|---|
@@ -933,10 +933,10 @@ Doctor tab show a server that did not connect.
 
 ## Builtin tools
 
-Every robot gets `list_places`, `robot_state`, `geofence`, `ask` and `stop`. `stop` is always allowed,
-armed or not, because it only makes the robot do less; it cancels the goals NervROS sent itself
-too. `look` comes with `[look]`, `segment` with
-`[segment]`, and `run_mission` with `[mission]`.
+Every robot gets `list_places`, `robot_state`, `geofence`, `ask` and `stop`. `stop` is always
+allowed, armed or not, because it only makes the robot do less; it cancels the goals NervROS sent
+itself too. `look` comes with `[look]`, `segment` with `[segment]`, and `run_mission` with
+`[mission]`.
 
 The rest are the checks you would run yourself before blaming the model:
 

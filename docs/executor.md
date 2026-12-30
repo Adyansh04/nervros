@@ -247,11 +247,11 @@ whether the balance controller is active, with some hysteresis, and says why in 
     that says how long the skill takes, in seconds, as a wait's `seconds`: its step then has that
     long and 30 s more, which is what the approval card says, rather than the whole
     `max_duration_s`.
-- **`approach`** says how a skill brings the base up to what it handles, as a pick that walks up to a
-  table does: `{"m": 1.0, "edge_m": 0.2, "to_m": 0.36, "ahead_deg": 35}`. It moves the base at most
-  `m`, no nearer than `edge_m` to the edge of what the thing stands on, leaves the thing at most `to_m`
-  ahead of the base's centre, and starts with it at most `ahead_deg` to a side. NervROS judges by it,
-  with the arm's own model, whether the hand will get there
+- **`approach`** says how a skill brings the base up to what it handles, as a pick that walks up to
+  a table does: `{"m": 1.0, "edge_m": 0.2, "to_m": 0.36, "ahead_deg": 35}`. It moves the base at
+  most `m`, no nearer than `edge_m` to the edge of what the thing stands on, leaves the thing at
+  most `to_m` ahead of the base's centre, and starts with it at most `ahead_deg` to a side. NervROS
+  judges by it, with the arm's own model, whether the hand will get there
   ([profile](profile.md#moveit)). A skill without it leaves the base where it stands.
 - **Outputs.** `outputs` lists what a skill hands on, typed like an argument; plans give the
   step an `id` and a later argument the whole value `{id.output}`, which the planner compiles to
@@ -342,8 +342,8 @@ to fix the tree by. The codes: `TOO_LARGE`, `HASH_MISMATCH`, `INCLUDE_FORBIDDEN`
 
 ## Goal checks
 
-After a mission succeeds, checkpoints or not, the agent checks the plan's `goal` against the robot and the world
-model, and tells the model which predicates hold:
+After a mission succeeds, checkpoints or not, the agent checks the plan's `goal` against the robot
+and the world model, and tells the model which predicates hold:
 
 - `at(place)`;
 - `holding(arm, object)`, from `RobotState`;
