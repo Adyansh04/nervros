@@ -363,13 +363,13 @@ What the viewer draws beyond the world model, each optional:
 |---|---|
 | `plan` | `{ topic, type }`: the `nav_msgs/msg/Path` the navigation stack follows, Nav2's `/plan` |
 | `camera_info` | `{ topic, type }`: the `[look]` camera's `sensor_msgs/msg/CameraInfo` |
-| `urdf` | the robot's URDF file, relative to the profile |
+| `urdf` | the robot's URDF file, relative to the profile; without it the robot's own `/robot_description` |
 
 - With `camera_info`, the camera frame is drawn in the world where the camera is, as a frustum
   placed by TF from `[ros] base_frame` to the image's frame. Without it, the frame is drawn on its
   own.
-- With `urdf`, the robot is drawn as its model, posed by TF: the model's root from
-  `[ros] base_frame`, and each joint that is not fixed from its parent link to its child link.
+- The robot is drawn as its model, posed by TF: the model's root from `[ros] base_frame`, and each
+  joint that is not fixed from its parent link to its child link.
   `package://` meshes are found through `ROS_PACKAGE_PATH` or `AMENT_PREFIX_PATH`. The robot's
   heading arrow is drawn either way.
 - Every camera in `[look]` gets its own view, with the detector's boxes on its frames.
@@ -384,22 +384,58 @@ type = "visualization_msgs/msg/MarkerArray"
 namespaces = ["viewpoint", "visited"]     # a marker array's namespaces to draw; all when left out
 hidden = false                            # starts hidden
 group = "World model"                     # its heading in the Layers tab; one by its type otherwise
+color = [76, 201, 196]                    # one of the viewer's own otherwise
+style = "costmap"                         # for a type that can be drawn in more than one way
 ```
 
-| Type | Drawn as |
+A layer that is off is not subscribed to, so it costs nothing. The Layers tab shows how often each
+one that is on comes in and, when it is not on the map, why: no message yet, a frame TF does not
+place, a type that is not installed.
+
+| Types | Drawn as |
 |---|---|
-| `nav_msgs/msg/OccupancyGrid` | Its occupied cells, over the map in the layer's colour. With `style = "costmap"`, a Nav2 costmap's costs: inflation from faint blue to indigo, the inscribed radius in violet, obstacles in coral, free cells clear. A grid in another frame, as a local costmap in `odom`, is placed by TF. |
-| `visualization_msgs/msg/MarkerArray` | Each marker by its type: arrows, cubes, spheres, cylinders, lines, point lists, triangle lists and text. Every message is taken, so markers added and deleted bit by bit add up as in RViz, and a marker's `lifetime` ends it. Mesh markers are left out. |
-| `sensor_msgs/msg/LaserScan` | Points in the map, by TF from the scan's frame. |
-| `geometry_msgs/msg/PolygonStamped` | A closed outline on the map, by TF from its frame: a collision monitor's polygon as it shows it (`visualize: true`). The Layers tab names it beside its colour. |
+| `nav_msgs/OccupancyGrid`, `nav2_msgs/Costmap`, `nav_msgs/GridCells` | Occupied cells over the map in the layer's colour, with the patches of `<topic>_updates` laid in. With `style = "costmap"`, a Nav2 costmap's costs: inflation from faint blue to indigo, the inscribed radius in violet, obstacles in coral. |
+| `visualization_msgs/Marker`, `MarkerArray` | Every marker type, meshes and arrow strips included. Every message is taken, so markers add up as in RViz, a `lifetime` ends one and `frame_locked` moves one with its frame. |
+| `visualization_msgs/InteractiveMarkerUpdate` | The markers and their handles, which cannot be dragged here. |
+| `sensor_msgs/PointCloud2`, `PointCloud` | Points, at most 60 000, in their `rgb`, else by intensity, else by height; `style` is `flat`, `height` or the field to colour by. |
+| `sensor_msgs/LaserScan`, `MultiEchoLaserScan`, `Range` | Points (`style = "intensity"` colours them), and a range sensor's beam. |
+| `sensor_msgs/Image`, `CompressedImage` | A view of its own beside the cameras. With a `camera_info` beside the topic, also in the world, a depth image as the points it saw. |
+| `sensor_msgs/CameraInfo` | The camera's frustum. |
+| `nav2_msgs/VoxelGrid`, `octomap_msgs/Octomap`, `grid_map_msgs/GridMap` | Cubes by height, and a surface (`style` names the grid map's layer). |
+| `nav_msgs/Path`, `Odometry`, `Goals`; `geometry_msgs/PoseStamped`, `PoseArray`, `PoseWithCovarianceStamped`, `PointStamped`, `PolygonStamped`, `TransformStamped`; `nav2_msgs/ParticleCloud` | Lines, arrows (`style = "axes"` for axes) and outlines; a covariance as an ellipsoid of two standard deviations. |
+| `geometry_msgs/WrenchStamped`, `TwistStamped`, `AccelStamped`, `Vector3Stamped`; `sensor_msgs/Imu`, `MagneticField` | An arrow and an arc, with how much each is. |
+| `sensor_msgs/Temperature`, `FluidPressure`, `RelativeHumidity`, `Illuminance` | The reading where it was taken. |
+| `vision_msgs/Detection3DArray`, `BoundingBox3DArray` and the single ones | Boxes, named and coloured by class. |
+| `moveit_msgs/PlanningScene`, `CollisionObject` | The obstacles, and what the robot holds. |
+| `moveit_msgs/DisplayRobotState`, `DisplayTrajectory` | A ghost of the robot in that state, or playing that motion. |
+| `sensor_msgs/JointState` | The effort in each joint as a ring, red near its limit. |
+| `tf2_msgs/TFMessage`, `std_msgs/String` with a URDF | TF's frames, and another robot's model. |
 
-`color = [r, g, b]` gives a layer its colour; the viewer picks one otherwise.
+**A type of another project** needs no code. Its interface package is enough: NervROS reads the
+definition and draws the poses, points and sizes it finds. Build NervROS with the package in
+`NERVROS_EXTRA_IDL_PACKAGES` so that it can subscribe to the type. Where the guess is not what you
+want, say which fields to use:
 
-The Layers tab lists the layers under headings (Robot, Navigation, Arms, World model, Sensors), each
-with its colour, and also switches the viewer's own drawings: the map, coverage, rooms, objects,
-trail, plan, zones (keep-out and slow), MoveIt's obstacles, the robot model and the detector's
-boxes. Object names start hidden, since a
-furnished room buries the map in them; hovering a box names it either way.
+```toml
+[[viz.layer]]
+name = "Tracks"
+topic = "/tracker/tracks"
+type = "my_tracker_msgs/msg/TrackArray"
+draw = "boxes"            # points, arrows, axes, lines, boxes, spheres or text
+each = "tracks"           # the list with an entry for each shape
+pose = "state.pose"       # an entry's pose, position or list of points
+size = "size"             # a vector or one number, m
+label = "class_name"
+```
+
+In the app, the strip's **Topics** tab lists every topic of the robot; a press on one draws it, and
+the window keeps it for the next session.
+
+The Layers tab also switches the viewer's own drawings: the map, coverage, rooms, objects, trail,
+plan, zones (keep-out and slow), MoveIt's obstacles, the robot model, TF's frames, the detector's
+boxes, the ghost that plays a plan before you approve it, and the values beside the robot. Object
+names start hidden, since a furnished room buries the map in them; hovering a box names it either
+way.
 
 ### `[mission]`
 

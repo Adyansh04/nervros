@@ -221,3 +221,11 @@ robot-specific lives in NervROS.
   mission runs.
 - **[Integrations](docs/integrations.md):** Nav2 and MoveIt, the motions NervROS runs itself, and
   adding another stack.
+
+## Credits
+
+The window is drawn with [egui](https://github.com/emilk/egui) around the
+[Rerun](https://github.com/rerun-io/rerun) viewer. Its letters are
+[Inter](https://github.com/rsms/inter) by Rasmus Andersson (SIL Open Font License), and what is
+coloured by a value uses Google's
+[Turbo](https://research.google/blog/turbo-an-improved-rainbow-colormap-for-visualization/).

@@ -51,26 +51,63 @@ source scripts/ros-env.sh
 cargo run -p nervros-gui -- --profile profiles/example/nervros.toml
 ```
 
-![The window: chat, 3D world and cameras, dock](https://github.com/user-attachments/assets/9eec2421-b032-4b1c-a02a-eea5fff4b536)
+- **Top bar:** the robot, what it does now with its steps as one bar, and the state of ROS, the
+  mission executor, the model and what it cost. On the right: the arming switch (until you arm it,
+  the agent can look and answer but not act), **View**, **Pause** or **Resume** while a mission runs
+  (if the executor can pause one), and **Stop mission**, which is always there.
+- **Chat, left:** Enter sends, Shift+Enter adds a line, Esc stops the reply. Over the message field
+  are things to ask and the plans you kept as buttons. A plan waits for you in the chat with its
+  steps, each in a box that unfolds.
+- **Views, middle:** the 3D world (map, rooms, objects, the robot, where it walked and is about to
+  walk) and the cameras with the detector's marks.
+- **Strip, under the views:** the mission's steps in time, the agent's log, how the map grows, plots,
+  every topic of the robot, and the pictures it looked at. The time bar above it marks what
+  happened.
+- **Right side:** Mission, Tree, Approvals, World, Robot, Layers, Library, Events, Agent and Doctor
+  (Ctrl+1 to Ctrl+0), and Find for everything else. A dot marks a tab that wants a look. Doctor also
+  drafts the robot's self-description.
+- **Line at the bottom:** whether the agent is working, how full the model's context is, how much of
+  it came from the model server's cache, and the frame meter when it is on.
 
-https://github.com/user-attachments/assets/e0dc93d4-d7a2-4946-a151-456be8fdfe14
+### What it does before you ask
 
-- **Top bar:** the robot, and the state of ROS, the mission executor and the model. On the right:
-  the arming switch (until you arm it, the agent can look and answer but not act),
-  **Reset layout**, **Follow robot**, **Edit world** (when the profile has a world editor),
-  **Dock**, **Pause** or **Resume** while a mission runs (if the executor can pause one), and
-  **Stop mission**, which is always there. A **Mission paused** chip shows while a mission is
-  paused.
-- **Chat, left:** Enter sends, Shift+Enter adds a line, and Esc stops the reply.
-- **Viewer, middle:** the 3D world (map, rooms, objects, the robot, where it walked and where it
-  is about to walk), the cameras with the detector's marks, and below them the mission's steps
-  over time, the agent's log and plots. It is one timeline you can scrub back.
-- **Dock, right:** Mission, Tree, Approvals, World, Robot, Layers, Library, Events, Agent and
-  Doctor (Ctrl+1 to Ctrl+0). A dot marks a tab that wants a look: amber on Approvals while a
-  request waits, green on Tree while a mission runs, red on Doctor when a check failed. Doctor
-  also drafts the robot's self-description.
-- **Status bar:** whether the agent is working, how full the model's context is, and how much of
-  it came from the model server's cache.
+- **A ghost of the robot** walks a plan on the map, and moves its arms to the poses the plan names,
+  while the plan waits for your word.
+- **Beside the robot** the map says how fast it goes, its charge, what it holds and the values you
+  asked to be plotted.
+- **It calls you** with a sound when it waits for you or something failed, and with a desktop notice
+  while the window is not in front.
+
+### Pointing at something
+
+Type `@` and a few letters to name a thing, a room or a place: it lights up on the map. Or click it
+on the map and write "this one" or "here"; the message then says what you picked. The target button
+beside the message field holds a camera's picture still: draw around something, press **This one**,
+and the picture goes with your message.
+
+### Looking back
+
+Press or drag the time bar: the views, the plots and the chat show that moment, and **Back to live**
+returns. In the strip's **Pictures**, two pictures from the same spot can be laid over each other
+with a seam to drag, to see what changed.
+
+### Any topic
+
+The strip's **Topics** lists every topic with its type, how often it comes and how much. A press on
+one draws it in the world as RViz would; the Layers tab switches it off again and says why one is
+not on the map. [`[[viz.layer]]`](profile.md#viz) lists the types, and how a type of your own is
+drawn without code.
+
+### Arranging it
+
+**View** has it all: follow the robot, every camera large (or double-click a camera), the strip and
+the right side, a second window with the plan or a camera for another screen, the size from 80 to
+160 %, high contrast, presenter mode (larger, without ids, costs and logs) and the frame meter.
+F1 to F4 bring back four arrangements of the window, and Shift with one of them keeps the present
+one there. Hold `?` and every button shows its key.
+
+With NervROS open for several robots, each window shows all of them in a strip: what each does and
+which waits for you. A press brings that robot's window to the front.
 
 ## Asking what it sees
 
@@ -334,7 +371,7 @@ progress finishes first. "Resume" (or "continue", "carry on", "go on") lets it g
 a place starts again, and a straight move or a turn does only what was left of it.
 
 The window's **Pause** button and the plan card's do the same, as in the clip: the card reads
-"Paused · started 12 s ago" and the top bar shows **Mission paused**.
+"Paused · started 12 s ago" and the top bar says **Paused**.
 
 <details>
 <summary>The rules</summary>
@@ -554,8 +591,8 @@ send:
 > **NervROS:** O47 is a large grey metal desk with multiple drawers on both sides, located in room
 > R4 (the office). It measures 2.0m x 0.9472m x 0.88m …
 
-**Follow robot** in the top bar keeps the 3D view on the robot as it moves. With it off, the view
-frames the whole map.
+**Follow the robot in 3D** in the View menu keeps the 3D view on the robot as it moves. With it off,
+the view frames the whole map.
 
 ## Commands without the model
 
@@ -579,10 +616,14 @@ robot. `/look`, `/places` and `/explore` send their request to the agent. In the
 | `/layout` | Puts the viewer's panes back |
 | `/edit` | Opens the world editor |
 | `/live` | Goes back to the live view after **Show in 3D** |
-| `/robot`, `/world`, `/tree`, `/approvals`, `/events`, `/layers` | Opens that tab of the dock |
+| `/point` | Holds a camera's picture still to draw around something |
+| `/wall` | Shows every camera large, or the world again |
+| `/topics`, `/plots` | Opens that part of the strip |
+| `/present`, `/contrast`, `/larger`, `/smaller`, `/meter` | Presenter mode, high contrast, the size, the frame meter |
+| `/robot`, `/world`, `/tree`, `/approvals`, `/events`, `/layers` | Opens that tab |
 | `/doctor` | Checks the setup again and opens Doctor |
 | `/models`, `/missions` | Opens Agent, or Library |
-| `/dock` | Shows or hides the dock |
+| `/dock` | Shows or hides the right side |
 
 ## Driving by hand
 
@@ -1100,8 +1141,8 @@ until you save, and a save reaches the running world model at once.
 
 https://github.com/user-attachments/assets/16d1316a-7224-4e26-82a0-24da0d23bfec
 
-**Edit world** in the top bar (or `/edit`) puts the editor in place of the 3D view: the floor plan
-with every room and object, and in the dock the selection and a list to review, most doubtful
+**Editor** on the right side (or `/edit`) puts the editor in place of the 3D view: the floor plan
+with every room and object, and on the right the selection and a list to review, most doubtful
 first. Here the list has one entry: R7, typed "living room" from its objects at a score of 0.30.
 It is the study, so: pick it, type "study" in **Type**, then **Set type**, **Mark checked** and
 **Save**.
@@ -1447,6 +1488,13 @@ $ nervros-cli --profile scenarios/bench/nervros.toml eval scenarios/bench/suite.
 | Esc | Stops the reply |
 | Ctrl+Shift+S | Stops the mission |
 | Ctrl+K | Opens the command palette |
-| Ctrl+1 to Ctrl+0 | Opens the dock's tabs, in the bar's order |
+| Ctrl+1 to Ctrl+0 | Opens the tabs of the right side, in their order |
+| `?`, held | Shows the key of every button |
+| F1 to F4, Shift+F1 to F4 | Brings an arrangement of the window back; keeps the present one there |
+| Ctrl+Shift+F, W, L | Follows the robot; every camera large; back to live |
+| Ctrl+Shift+J, D | Shows or hides the strip; the right side |
+| Ctrl+Shift+O | Holds a camera's picture still to draw around something |
+| Ctrl+Shift+P, H, U | Presenter mode; high contrast; the frame meter |
+| Ctrl + and -, Ctrl+Shift+0 | Larger and smaller; the usual size |
 | W S, A D, Q E | Drives by hand: ahead and back, turn, sideways (Robot tab, Drive on) |
 | Ctrl+M, held | Talks: the speech node listens until you let go ([`[voice]`](profile.md#voice)) |
