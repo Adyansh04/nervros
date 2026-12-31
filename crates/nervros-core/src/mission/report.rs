@@ -1,16 +1,16 @@
 //! What the model reads when a mission ends.
 
 use std::fmt::Write as _;
-use std::sync::atomic::Ordering;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::check::Observed;
 use super::execution::Ended;
+use super::measured::failed_as;
 use super::plan::Compiled;
 use super::plan::PlannedStep;
-use super::{Missions, Outcome, SERVICE_TIMEOUT, check, hands};
-use crate::profile::WorldConfig;
+use super::{Missions, Outcome, check, hands};
+use crate::lock;
 
 /// What was found out about a mission once it ended, for its report.
 #[derive(Clone, Copy)]
@@ -23,12 +23,20 @@ pub(super) struct Evidence<'a> {
     pub(super) moves: &'a [String],
     /// The cameras' check of the goals.
     pub(super) camera: &'a [String],
+    /// What its steps found and handed on.
+    pub(super) found: &'a [String],
     /// Steps that failed while the mission went on.
     pub(super) passed_over: &'a [String],
+    /// Steps nobody could say did their work.
+    pub(super) unjudged: &'a [String],
+    /// What was measured over the failed step.
+    pub(super) measured: &'a [String],
     /// Objects the plan did not name that moved or went missing.
     pub(super) changes: &'a [String],
     /// When the mission began, seconds on the robot's clock.
     pub(super) began_s: f64,
+    /// Whether it was for what the operator asked, whose failed missions are counted.
+    pub(super) asked: bool,
 }
 
 /// The history's newest events a world diff reads: room for the moves among what was only seen.
@@ -93,6 +101,54 @@ pub(super) fn should_have_left<'c>(
 }
 
 impl Missions {
+    /// Adds to `report` what failed, why, and what happened to its object; how many missions of the
+    /// request have failed, this one among them, or 1 for one the operator did not ask for.
+    fn say_failure(
+        &self,
+        report: &mut String,
+        compiled: &Compiled,
+        ended: &Ended,
+        evidence: &Evidence<'_>,
+    ) -> usize {
+        let (step, reason) = (ended.step.as_str(), ended.reason.as_str());
+        let failed = compiled.steps.iter().find(|s| s.id == step);
+        let n = if evidence.asked {
+            let mut failures = lock(&self.run_failures);
+            failures.push(failed.map_or_else(String::new, |s| failed_as(s, ended)));
+            failures.len()
+        } else {
+            1
+        };
+        let what = failed.map_or_else(String::new, |s| format!(" {}", s.summary));
+        // With no step named, the failure is the mission's as a whole.
+        if step.is_empty() {
+            let _ = write!(report, " Failed: {reason}.");
+        } else {
+            let _ = write!(report, " Failed at {step}{what}: {reason}.");
+        }
+        // The table below says where its object is.
+        if evidence.measured.is_empty()
+            && let Some(line) = failed.and_then(|s| check::last_seen(s, evidence.seen))
+        {
+            let _ = write!(report, " The world model: {line}.");
+        }
+        if !evidence.story.is_empty() {
+            let _ = write!(
+                report,
+                " What happened to it: {}.",
+                evidence.story.join(". ")
+            );
+        }
+        if !evidence.moves.is_empty() {
+            let _ = write!(
+                report,
+                " Earlier missions with it: {}.",
+                evidence.moves.join("; ")
+            );
+        }
+        n
+    }
+
     /// What the model reads when a mission ends: how it went, the goal checks or why it failed,
     /// where its object was last seen and which earlier missions took it, what else changed, and
     /// what the hands hold now.
@@ -148,40 +204,34 @@ impl Missions {
                 );
             }
         } else {
-            let n = self.run_failures.fetch_add(1, Ordering::SeqCst) + 1;
-            let failed = compiled.steps.iter().find(|s| s.id == step);
-            let what = failed.map_or_else(String::new, |s| format!(" {}", s.summary));
-            // With no step named, the failure is the mission's as a whole.
-            if step.is_empty() {
-                let _ = write!(report, " Failed: {reason}.");
-            } else {
-                let _ = write!(report, " Failed at {step}{what}: {reason}.");
-            }
-            if let Some(line) = failed.and_then(|s| check::last_seen(s, evidence.seen)) {
-                let _ = write!(report, " The world model: {line}.");
-            }
-            if !evidence.story.is_empty() {
-                let _ = write!(
-                    report,
-                    " What happened to it: {}.",
-                    evidence.story.join(". ")
-                );
-            }
-            if !evidence.moves.is_empty() {
-                let _ = write!(
-                    report,
-                    " Earlier missions with it: {}.",
-                    evidence.moves.join("; ")
-                );
-            }
-            next = if n > self.config.max_replans {
+            let n = self.say_failure(&mut report, compiled, ended, evidence);
+            next = if n > self.config.max_replans as usize {
                 "This request has failed too often: do not retry. Tell the operator what went \
                  wrong and what would help."
+            } else if evidence.asked && n > self.replans() {
+                if let Some(guard) = self.guard.get() {
+                    guard.end_request(
+                        "the operator said that a failure ends this, and it failed: tell them what \
+                         went wrong, and wait for their word",
+                    );
+                }
+                "The operator said that a failure ends this: run nothing more. Find out why \
+                 (robot_state, look, log_tail) and tell them what went wrong and what would help."
             } else {
-                "Find out why (robot_state, look, log_tail) and say it in one sentence. If a \
-                 changed plan can work, run it now: the operator approves it. If not, say what is \
-                 needed."
+                "Find out why (robot_state, look, log_tail) and say it in one sentence. If the \
+                 operator said what to do when it fails, do only that. If not, and a changed plan \
+                 can work, run it now: the operator approves it. Otherwise say what is needed."
             };
+        }
+        if !evidence.found.is_empty() {
+            let _ = write!(report, " Its steps found: {}.", evidence.found.join("; "));
+        }
+        if !evidence.unjudged.is_empty() {
+            let _ = write!(
+                report,
+                " Nobody could check the work of {}: say so, never that it is done.",
+                evidence.unjudged.join("; ")
+            );
         }
         if !evidence.changes.is_empty() {
             let _ = write!(
@@ -192,6 +242,12 @@ impl Missions {
         }
         if let Some(hands) = hands_now(evidence.seen) {
             let _ = write!(report, " Now {hands}.");
+        }
+        if !evidence.measured.is_empty() {
+            let _ = write!(report, "\nMeasured over {step}:");
+            for line in evidence.measured {
+                let _ = write!(report, "\n- {line}");
+            }
         }
         // What the model should do next goes on its own line, after what happened.
         if !next.is_empty() {
@@ -204,8 +260,8 @@ impl Missions {
     /// What happened to the objects `query` names, a line each, from the world model's history;
     /// none when the profile names no history service or it does not answer.
     pub(crate) async fn object_story(&self, query: &str) -> Vec<String> {
-        let events = self.object_events(query, 0.0).await;
-        check::story(&events, self.robot().ros_now_s())
+        let events = self.world.events_of(query, 0.0).await;
+        check::story(&events, &self.observe().await)
     }
 
     /// Objects the plan did not name that moved or went missing since `since_s` on the robot's
@@ -230,18 +286,17 @@ impl Missions {
         self.changes(since_s, &[]).await
     }
 
-    /// Objects but `leave_out` that moved or went missing since `since_s`, at most
+    /// Objects but `leave_out` that moved or went missing for good since `since_s`, at most
     /// [`MOST_CHANGES`] lines and the rest counted.
     async fn changes(&self, since_s: f64, leave_out: &[&str]) -> Result<Vec<String>, String> {
-        let all = self.try_object_events("", since_s, CHANGE_EVENTS).await?;
+        let all = self.world.events("", since_s, CHANGE_EVENTS).await?;
         // The newest come back: at the cap, older moves may be missing from the lines.
         let capped = all.len() >= usize::try_from(CHANGE_EVENTS).unwrap_or(usize::MAX);
-        let events: Vec<Value> = all
+        let events: Vec<Value> = check::lasting(all)
             .into_iter()
-            .filter(|e| matches!(e["kind"].as_str(), Some("moved" | "missing")))
             .filter(|e| !leave_out.contains(&e["id"].as_str().unwrap_or_default()))
             .collect();
-        let mut lines = check::story(&events, self.robot().ros_now_s());
+        let mut lines = check::story(&events, &self.observe().await);
         if lines.len() > MOST_CHANGES {
             let more = lines.len() - MOST_CHANGES;
             lines.truncate(MOST_CHANGES);
@@ -251,49 +306,5 @@ impl Missions {
             lines.push("maybe more before these".to_owned());
         }
         Ok(lines)
-    }
-
-    /// What happened to the objects `query` names since `since_s` on the robot's clock (zero for
-    /// all that is kept), oldest first, as the world model's `ObjectEvent`s; none when it keeps no
-    /// history or does not answer.
-    pub(crate) async fn object_events(&self, query: &str, since_s: f64) -> Vec<Value> {
-        self.try_object_events(query, since_s, 30)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::info!(error = %e, "no object history");
-                Vec::new()
-            })
-    }
-
-    /// As [`Self::object_events`], or why the world model did not say.
-    ///
-    /// # Errors
-    ///
-    /// The profile names no history service, or it did not answer.
-    async fn try_object_events(
-        &self,
-        query: &str,
-        since_s: f64,
-        most: u32,
-    ) -> Result<Vec<Value>, String> {
-        let service = self
-            .profile
-            .world
-            .as_ref()
-            .and_then(|w| w.history.as_ref())
-            .ok_or("the world model keeps no history")?;
-        // `builtin_interfaces/Time` takes whole seconds as an int32, not a float.
-        let sec = i32::try_from(crate::vision::millis(since_s) / 1000).unwrap_or(i32::MAX);
-        let request = json!({
-            "query": query,
-            "since": {"sec": sec, "nanosec": 0},
-            "max_events": most
-        });
-        let reply = self
-            .robot
-            .call(service, WorldConfig::HISTORY_TYPE, request, SERVICE_TIMEOUT)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(reply["events"].as_array().cloned().unwrap_or_default())
     }
 }

@@ -51,6 +51,47 @@ pub(super) enum Answer {
     Disarm,
     /// Check these arguments instead, and wait again.
     Edit(Value),
+    /// Not this, but what these words say.
+    Change(String),
+}
+
+/// What a message typed while an approval waits says to it: a plain yes or no, or what to change.
+pub(super) fn typed(text: &str) -> Answer {
+    const YES: [&str; 14] = [
+        "yes",
+        "y",
+        "ok",
+        "okay",
+        "sure",
+        "go",
+        "approve",
+        "approved",
+        "yep",
+        "yeah",
+        "go ahead",
+        "do it",
+        "yes please",
+        "yes go ahead",
+    ];
+    const NO: [&str; 7] = ["no", "n", "nope", "deny", "dont", "do not", "no thanks"];
+    let plain: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect();
+    let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    if YES.contains(&plain.as_str()) {
+        Answer::Approve
+    } else if NO.contains(&plain.as_str()) {
+        Answer::Deny
+    } else {
+        Answer::Change(text.trim().to_owned())
+    }
+}
+
+/// Whether a message is a plain yes: "ok", "go ahead".
+pub(in crate::agent) fn is_yes(text: &str) -> bool {
+    matches!(typed(text), Answer::Approve)
 }
 
 /// How an approval ended, for its trace span.
@@ -60,6 +101,7 @@ fn outcome_word(outcome: Result<(), NotApproved>) -> &'static str {
         Err(NotApproved::Denied) => "denied",
         Err(NotApproved::Disarmed) => "disarmed",
         Err(NotApproved::Unanswered) => "unanswered",
+        Err(NotApproved::Changed) => "changed",
     }
 }
 
@@ -154,14 +196,7 @@ impl Shared {
                     rx = self.listen(id, acts);
                 }
                 Ok(Ok(Answer::AllowForSession)) => {
-                    let scope = allowance(name, &approved.args);
-                    lock(&self.allowed).insert(scope.clone());
-                    self.emit(Event::Notice {
-                        text: format!(
-                            "`{scope}` runs without asking for the rest of this session, except \
-                             what moves the robot"
-                        ),
-                    });
+                    self.allow(allowance(name, &approved.args));
                     break Ok(());
                 }
                 Ok(Ok(Answer::Edit(edited))) => {
@@ -206,6 +241,10 @@ impl Shared {
                         Err(_) => {}
                     }
                 }
+                Ok(Ok(Answer::Change(words))) => {
+                    *lock(&self.changed) = words;
+                    break Err(NotApproved::Changed);
+                }
                 Ok(Ok(Answer::Disarm)) => break Err(NotApproved::Disarmed),
                 Err(_) => break Err(NotApproved::Unanswered),
                 Ok(Ok(Answer::Deny) | Err(_)) => break Err(NotApproved::Denied),
@@ -220,7 +259,6 @@ impl Shared {
         outcome.map(|()| approved)
     }
 
-    /// Keeps approval `id` where the next session finds it if this one ends first.
     /// The tool's check of an operator's edit, refused as well when the profile's rules forbid it:
     /// they hold for an edit as for the call it replaces.
     async fn check_edit(
@@ -256,6 +294,7 @@ impl Shared {
         deny(edited).or_else(|| tool.rule_view(edited).and_then(|view| deny(&view)))
     }
 
+    /// Keeps approval `id` where the next session finds it if this one ends first.
     fn keep_waiting(&self, id: u64, tool: &Arc<dyn Tool>, name: &str, reason: &str, args: &Value) {
         if self.config.pending_file.is_none() {
             return;
@@ -308,6 +347,22 @@ impl Shared {
         if let Some(asked) = lock(&self.approvals).remove(&id) {
             let _ = asked.answer.send(answer);
         }
+    }
+
+    /// Lets `scope`, an [`allowance`], run without asking for the rest of the session.
+    fn allow(&self, scope: String) {
+        self.emit(Event::Notice {
+            text: format!(
+                "`{scope}` runs without asking for the rest of this session, except what moves the \
+                 robot"
+            ),
+        });
+        lock(&self.allowed).insert(scope);
+    }
+
+    /// The request asked last, if one waits.
+    pub(super) fn newest_request(&self) -> Option<u64> {
+        lock(&self.approvals).keys().max().copied()
     }
 
     /// Turns down every request that would act on the robot, as disarming does.

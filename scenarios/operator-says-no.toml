@@ -1,6 +1,6 @@
 # The operator turns down three plans in a row: the third refusal tells the model to stop acting
 # and ask, and no mission runs. (The same plan sent a third time would be refused as a loop.)
-say = ["Walk forward."]
+say = ["Walk forward, far enough to see the table."]
 approve = false
 
 [[model]]

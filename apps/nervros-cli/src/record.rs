@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use futures::StreamExt as _;
 use nervros_core::profile::Profile;
-use nervros_core::ros_tools::{BULK_TYPES, param_value};
+use nervros_core::ros_tools::BULK_TYPES;
 use nervros_ros::{GraphDetail, RobotPort};
 use serde_json::{Map, Value, json};
 
@@ -84,20 +84,28 @@ pub(crate) async fn record(profile_path: &Path, out: &Path) -> Result<()> {
     let named = profile_topics(&profile);
     doc.insert("rates".into(), rates(&robot, &graph, &named).await);
     doc.insert("topics".into(), messages(&robot, &graph, &named).await);
-    let (services, actions) = executor(&robot, &profile).await;
-    doc.insert("services".into(), services);
+    let (mut services, actions) = executor(&robot, &profile).await;
+    services.extend(nervros_core::integrations::states(&profile, robot.as_ref()).await);
+    doc.insert("services".into(), Value::Object(services));
     doc.insert("actions".into(), actions);
     doc.insert("frames".into(), frames(&robot, &profile, out).await?);
     if let Some(motion) = motion(&profile, &doc) {
         doc.insert("motion".into(), motion);
     }
-    if let Ok(pose) = robot.transform(&profile.ros.map_frame, &profile.ros.base_frame) {
-        let (x, y, yaw) = pose.planar();
-        doc.insert(
-            "transforms".into(),
-            json!([{"parent": profile.ros.map_frame, "child": profile.ros.base_frame, "x": x, "y": y, "yaw": yaw}]),
-        );
-    }
+    // Where it stands, and where on it the arms' plans are drawn.
+    let arms = nervros_core::integrations::planning_frame(&profile, robot.as_ref()).await;
+    let base = &profile.ros.base_frame;
+    let frames = [(&profile.ros.map_frame, Some(base)), (base, arms.as_ref())];
+    let transforms: Vec<Value> = frames
+        .into_iter()
+        .filter_map(|(parent, child)| {
+            let child = child.filter(|c| *c != parent)?;
+            let pose = robot.transform(parent, child).ok()?;
+            let ((x, y, yaw), z) = (pose.planar(), pose.translation[2]);
+            Some(json!({"parent": parent, "child": child, "x": x, "y": y, "z": z, "yaw": yaw}))
+        })
+        .collect();
+    doc.insert("transforms".into(), json!(transforms));
     let text = toml::to_string_pretty(&without_nulls(Value::Object(doc)))
         .context("writing the recording as TOML")?;
     let header = format!(
@@ -181,6 +189,39 @@ async fn first_frame(robot: &Arc<dyn RobotPort>, topic: &str) -> Result<image::R
     Ok(frame.to_rgb()?)
 }
 
+/// The skills of the recorded catalog.
+fn skills(doc: &Map<String, Value>, catalog: &str) -> Vec<Value> {
+    doc.get("services")
+        .and_then(|s| s.get(catalog))
+        .and_then(|c| c["catalog_json"].as_str())
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(|c| c["skills"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// The skills that fill and empty the hands, by the effects the recorded catalog gives them:
+/// `holding(arm, object_id)` and `hand_empty(arm)`, whose words are the skill's arguments.
+fn hands(doc: &Map<String, Value>, catalog: &str, state: &str) -> Value {
+    let (mut takes, mut empties) = (Vec::new(), Vec::new());
+    for skill in skills(doc, catalog) {
+        for effect in skill["effects"].as_array().into_iter().flatten() {
+            let Some((what, words)) = effect.as_str().and_then(|e| e.split_once('(')) else {
+                continue;
+            };
+            let mut words = words.trim_end_matches(')').split(',').map(str::trim);
+            let (hand, object) = (words.next(), words.next());
+            match what.trim() {
+                "holding" => {
+                    takes.push(json!({"skill": skill["name"], "hand": hand, "object": object}));
+                }
+                "hand_empty" => empties.push(json!({"skill": skill["name"], "hand": hand})),
+                _ => {}
+            }
+        }
+    }
+    json!({"state": state, "takes": takes, "empties": empties})
+}
+
 /// The arguments of the skills that move the base, other than the walk and the turn, from the
 /// recorded catalog: a step sends the recording to the place or station one of them holds.
 fn destinations(
@@ -192,17 +233,8 @@ fn destinations(
         checks.walk.as_ref().map(|w| w.skill.as_str()),
         checks.turn.as_ref().map(|t| t.skill.as_str()),
     ];
-    let skills = doc
-        .get("services")
-        .and_then(|s| s.get(catalog))
-        .and_then(|c| c["catalog_json"].as_str())
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .map(|c| c["skills"].clone())
-        .unwrap_or_default();
-    let names: BTreeSet<String> = skills
-        .as_array()
-        .into_iter()
-        .flatten()
+    let names: BTreeSet<String> = skills(doc, catalog)
+        .iter()
         .filter(|s| s["risk"] == "motion" && !skip.contains(&s["name"].as_str()))
         .flat_map(|s| s["args"].as_array().cloned().unwrap_or_default())
         .filter_map(|a| a["name"].as_str().map(str::to_owned))
@@ -273,6 +305,7 @@ fn motion(profile: &Profile, doc: &Map<String, Value>) -> Option<Value> {
         })),
         "places": places,
         "destinations": destinations(doc, &mission.catalog, checks),
+        "hands": hands(doc, &mission.catalog, &mission.state),
     }))
 }
 
@@ -368,29 +401,22 @@ async fn node_params(
         .iter()
         .filter_map(|n| n.as_str().map(str::to_owned))
         .collect();
-    let values = call(
-        "get_parameters",
-        "rcl_interfaces/srv/GetParameters",
-        json!({"names": names}),
-    )
-    .await?;
+    let values = nervros_core::integrations::get_each(robot.as_ref(), &node, &names)
+        .await
+        .ok()?;
     let described = call(
         "describe_parameters",
         "rcl_interfaces/srv/DescribeParameters",
         json!({"names": names}),
     )
     .await;
-    let values = values["values"].as_array().cloned().unwrap_or_default();
     let descriptors = described
         .and_then(|d| d["descriptors"].as_array().cloned())
         .unwrap_or_default();
     let mut out = Map::new();
-    for (i, name) in names.iter().enumerate() {
-        let value = match values.get(i).map(param_value) {
-            _ if nervros_core::ros_tools::masked(&masked, name) => json!("(hidden)"),
-            Some(v) if has_credentials(&v) => json!("(hidden)"),
-            v => v.unwrap_or_default(),
-        };
+    for (i, (name, (value, _))) in names.iter().zip(values).enumerate() {
+        let hidden = nervros_core::ros_tools::masked(&masked, name) || has_credentials(&value);
+        let value = if hidden { json!("(hidden)") } else { value };
         if value.is_null() {
             continue;
         }
@@ -525,11 +551,11 @@ async fn messages(
 
 /// The mission executor's services and action: its catalog as it is, and answers that accept every
 /// plan and finish every mission.
-async fn executor(robot: &Arc<dyn RobotPort>, profile: &Profile) -> (Value, Value) {
+async fn executor(robot: &Arc<dyn RobotPort>, profile: &Profile) -> (Map<String, Value>, Value) {
     let mut services = Map::new();
     let mut actions = Map::new();
     let Some(m) = &profile.mission else {
-        return (Value::Object(services), Value::Object(actions));
+        return (services, Value::Object(actions));
     };
     if let Ok(catalog) = robot
         .call(
@@ -573,7 +599,7 @@ async fn executor(robot: &Arc<dyn RobotPort>, profile: &Profile) -> (Value, Valu
             "result": {"outcome": 0, "failed_node": "", "failed_step_id": "", "failure_reason": "", "diagnostics_json": "[]", "elapsed_s": 1.0},
         }),
     );
-    (Value::Object(services), Value::Object(actions))
+    (services, Value::Object(actions))
 }
 
 #[cfg(test)]
@@ -636,6 +662,8 @@ mod tests {
             {"name": "GoToTarget", "risk": "motion", "args": [{"name": "target"}]},
             {"name": "WalkStraight", "risk": "motion", "args": [{"name": "distance_m"}]},
             {"name": "FindInView", "risk": "observe", "args": [{"name": "phrase"}]},
+            {"name": "PickObject", "effects": ["holding(arm, object_id)"]},
+            {"name": "PlaceOn", "effects": ["on(X, surface_id)", "hand_empty(arm)"]},
         ]});
         let mut doc = Map::new();
         doc.insert(
@@ -647,6 +675,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(destinations(&doc, "/x/catalog", &checks), ["target"]);
+        assert_eq!(
+            hands(&doc, "/x/catalog", "/x/state"),
+            json!({"state": "/x/state",
+                   "takes": [{"skill": "PickObject", "hand": "arm", "object": "object_id"}],
+                   "empties": [{"skill": "PlaceOn", "hand": "arm"}]})
+        );
         assert!(has_credentials(&json!("https://me:pw@example.org/x")));
         assert!(!has_credentials(&json!("https://example.org/a@b")));
     }

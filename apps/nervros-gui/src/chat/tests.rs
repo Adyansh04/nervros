@@ -3,9 +3,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use egui_kittest::SnapshotOptions;
 use egui_kittest::kittest::Queryable as _;
-use egui_kittest::{Harness, SnapshotOptions};
 use nervros_core::mission::Outcome;
+use nervros_core::mission::check::{Judged, Work};
 use nervros_core::mission::plan::{PlannedStep, StepArg};
 use nervros_core::mission::preview::PreviewStep;
 use nervros_core::mission::sanity::Concern;
@@ -18,7 +19,22 @@ use super::approval::time_left;
 use super::report::report_text;
 use super::*;
 use crate::plan_edit;
-use crate::testkit::{compare, style_for_tests};
+use crate::testkit::compare;
+use crate::theme;
+
+#[test]
+fn arguments_read_as_words_and_hold_all_they_say() {
+    let said = |value| super::view::in_words(&value);
+    assert_eq!(said(serde_json::json!(["R2", "R6"])), "R2, R6");
+    assert_eq!(
+        said(serde_json::json!([[1.5, 2], [3, 4]])),
+        "(1.5, 2), (3, 4)"
+    );
+    let rule = serde_json::json!({"what": {"does": "pick"}});
+    assert_eq!(said(rule), "what: (does: pick)");
+    let edits = serde_json::json!([{"room_name": "study"}, {"label": null}]);
+    assert_eq!(said(edits), "room name: study\nlabel: null");
+}
 
 pub(crate) fn sample() -> Chat {
     let mut chat = Chat::default();
@@ -36,6 +52,7 @@ pub(crate) fn sample() -> Chat {
         tool: "look".to_owned(),
         status: Status::Succeeded,
         message: "2 marks: 1 shelf, 2 cardboard box".to_owned(),
+        data: Arc::default(),
         ms: 427,
     });
     chat.apply(&Event::Reply {
@@ -126,13 +143,11 @@ fn condensing_up_to_a_message_keeps_the_ones_after_it() {
     }
     let sent = Rc::new(RefCell::new(Vec::new()));
     let seen = Rc::clone(&sent);
-    let mut harness = Harness::builder()
-        .with_size(egui::vec2(440.0, 400.0))
-        .build_ui(move |ui| {
-            let mut actions = Vec::new();
-            chat.show(ui, Duration::from_mins(10), &mut actions);
-            seen.borrow_mut().extend(actions);
-        });
+    let mut harness = crate::testkit::harness(egui::vec2(440.0, 400.0), move |ui| {
+        let mut actions = Vec::new();
+        chat.show(ui, Duration::from_mins(10), &mut actions);
+        seen.borrow_mut().extend(actions);
+    });
     harness.run();
     harness.get_by_label("Where is the mug?").click_secondary();
     harness.run();
@@ -152,16 +167,14 @@ fn the_approval_cards_buttons_answer_their_own_request() {
     for (button, wanted) in [("Approve", Command::Approve(7)), ("Deny", Command::Deny(7))] {
         let mut chat = sample();
         // Answered by the click alone: the card stays until the session says so.
-        chat.reopen(&[7], false);
+        chat.reopen(&[7], &[], false);
         let sent = Rc::new(RefCell::new(Vec::new()));
         let seen = Rc::clone(&sent);
-        let mut harness = Harness::builder()
-            .with_size(egui::vec2(440.0, 600.0))
-            .build_ui(move |ui| {
-                let mut actions = Vec::new();
-                chat.show(ui, Duration::from_mins(10), &mut actions);
-                seen.borrow_mut().extend(actions);
-            });
+        let mut harness = crate::testkit::harness(egui::vec2(440.0, 600.0), move |ui| {
+            let mut actions = Vec::new();
+            chat.show(ui, Duration::from_mins(10), &mut actions);
+            seen.borrow_mut().extend(actions);
+        });
         harness.run();
         harness.get_by_label(button).click();
         harness.run();
@@ -178,8 +191,94 @@ fn the_approval_cards_buttons_answer_their_own_request() {
 fn a_request_the_session_no_longer_has_is_not_left_answerable() {
     let mut chat = sample();
     assert_eq!(chat.pending().count(), 1);
-    chat.reopen(&[], false);
+    chat.reopen(&[], &[], false);
     assert_eq!(chat.pending().count(), 0, "its request is gone");
+}
+
+fn asked(id: u64, text: &str) -> (u64, nervros_core::asks::Question) {
+    let question = nervros_core::asks::Question {
+        text: text.to_owned(),
+        choices: Vec::new(),
+        why: nervros_core::asks::Why::Model,
+    };
+    (id, question)
+}
+
+#[test]
+fn a_question_the_window_missed_is_shown_and_one_that_waits_no_more_is_closed() {
+    let mut chat = Chat::default();
+    let (id, question) = asked(1, "Which mug?");
+    chat.apply(&Event::Asked { id, question });
+    chat.reopen(&[], &[asked(2, "How far?")], true);
+    chat.reopen(&[], &[asked(2, "How far?")], true);
+    let shown: Vec<_> = chat
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Ask(a) => Some((a.id, a.answer.is_none())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [(1, false), (2, true)]);
+}
+
+/// A plan of no steps, by its hash, and the mission that runs it once it has started.
+fn planned(chat: &mut Chat, hash: &str, by_job: bool, mission: Option<&str>) {
+    chat.apply(&Event::MissionPlanned {
+        hash: hash.to_owned(),
+        intent: format!("plan {hash}"),
+        steps: Vec::new(),
+        worst_case_s: 60.0,
+        concerns: Vec::new(),
+        by_job,
+    });
+    if let Some(id) = mission {
+        chat.apply(&Event::MissionStarted {
+            id: id.to_owned(),
+            hash: hash.to_owned(),
+        });
+    }
+}
+
+#[test]
+fn forgetting_keeps_the_cards_of_what_runs_or_waits_for_the_operator() {
+    let mut chat = sample();
+    planned(&mut chat, "a1", false, Some("m1"));
+    let (id, question) = asked(3, "Which mug?");
+    chat.apply(&Event::Asked { id, question });
+    chat.apply(&Event::StartedAfresh);
+    let kinds: Vec<_> = chat
+        .items
+        .iter()
+        .map(|i| match i {
+            Item::Notice(_) => "notice",
+            Item::Approval(_) => "approval",
+            Item::Plan(_) => "plan",
+            Item::Ask(_) => "question",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["notice", "approval", "plan", "question"]);
+    assert!(chat.latest_plan().is_some_and(PlanCard::running));
+    // Its end still finds the card.
+    chat.apply(&Event::MissionPaused {
+        id: "m1".to_owned(),
+        paused: true,
+    });
+    assert!(chat.latest_plan().is_some_and(PlanCard::paused));
+}
+
+#[test]
+fn forgetting_drops_an_ended_job_mission_and_keeps_a_running_one() {
+    for (mission, kept) in [(Some("m1"), true), (None, false)] {
+        let mut chat = sample();
+        planned(&mut chat, "j1", true, mission);
+        chat.apply(&Event::StartedAfresh);
+        assert_eq!(chat.latest_plan().is_some(), kept);
+        planned(&mut chat, "b2", false, Some("m2"));
+        let newest = chat.latest_plan().map(|p| p.hash.as_str());
+        assert_eq!(newest, Some("b2"), "the newer of two that run");
+    }
 }
 
 /// A harness drawing `chat` on the panel background, cropped to what it draws.
@@ -189,19 +288,15 @@ fn render(chat: Chat, name: &str) {
 
 /// As [`render`], with `setup` run on the context first, such as to open an editor.
 fn render_with(chat: Chat, name: &str, setup: impl FnOnce(&egui::Context)) {
-    let mut harness = Harness::builder()
-        .wgpu()
-        .with_size(egui::vec2(440.0, 800.0))
-        .build_ui(move |ui| {
-            Frame::new()
-                .fill(theme::BG)
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    // Long, so the countdown reads the same however slowly the test runs.
-                    chat.show(ui, Duration::from_mins(10), &mut Vec::new());
-                });
-        });
-    style_for_tests(&harness.ctx);
+    let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| {
+        Frame::new()
+            .fill(theme::pan())
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                // Long, so the countdown reads the same however slowly the test runs.
+                chat.show(ui, Duration::from_mins(10), &mut Vec::new());
+            });
+    });
     setup(&harness.ctx);
     harness.run();
     harness.fit_contents();
@@ -352,18 +447,14 @@ fn snapshot_tree_tab() {
     let mut plan = chat.latest_plan().cloned().unwrap();
     // A start still to come reads as 0 s: the clock would differ on every run.
     plan.started = Some(std::time::Instant::now() + std::time::Duration::from_hours(1));
-    let mut harness = Harness::builder()
-        .wgpu()
-        .with_size(egui::vec2(440.0, 600.0))
-        .build_ui(move |ui| {
-            Frame::new()
-                .fill(theme::BG)
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    super::tree_tab(ui, Some(&plan), true, &mut Vec::new());
-                });
-        });
-    style_for_tests(&harness.ctx);
+    let mut harness = crate::testkit::harness(egui::vec2(440.0, 600.0), move |ui| {
+        Frame::new()
+            .fill(theme::pan())
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                super::tree_tab(ui, Some(&plan), true, &mut Vec::new());
+            });
+    });
     harness.run_steps(3);
     harness.fit_contents();
     compare(&mut harness, "tree_tab", &SnapshotOptions::new());
@@ -600,6 +691,7 @@ fn a_plan_its_call_refused_says_it_did_not_run() {
         tool: "schedule".to_owned(),
         status: Status::Failed,
         message: "the operator asked for 3 times in all".to_owned(),
+        data: Arc::default(),
         ms: 5,
     });
     assert_eq!(
@@ -674,13 +766,13 @@ fn a_scene_checks_doubt_reads_without_its_fences() {
         }],
         by_job: false,
     });
-    let mut harness = Harness::builder()
-        .with_size(egui::vec2(440.0, 800.0))
-        .build_ui(move |ui| chat.show(ui, Duration::from_mins(10), &mut Vec::new()));
+    let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| {
+        chat.show(ui, Duration::from_mins(10), &mut Vec::new());
+    });
     harness.run();
     assert!(
         harness
-            .query_by_label("no tray is in view from here")
+            .query_by_value("no tray is in view from here")
             .is_some()
     );
 }
@@ -701,11 +793,15 @@ fn a_patrol_card_says_patrol() {
             summary: String::new(),
         },
     });
-    let mut harness = Harness::builder()
-        .with_size(egui::vec2(440.0, 800.0))
-        .build_ui(move |ui| chat.show(ui, Duration::from_mins(10), &mut Vec::new()));
+    let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| {
+        chat.show(ui, Duration::from_mins(10), &mut Vec::new());
+    });
     harness.run();
-    assert!(harness.query_by_label("Patrol").is_some());
+    assert!(
+        harness
+            .query_by_label("Patrol: living_room, bedroom")
+            .is_some()
+    );
     assert!(harness.query_by_label("Search").is_none());
 }
 
@@ -713,9 +809,9 @@ fn a_patrol_card_says_patrol() {
 fn arming_first_keeps_the_suggestions() {
     let mut chat = Chat::default();
     chat.apply(&Event::Armed { armed: true });
-    let mut harness = Harness::builder()
-        .with_size(egui::vec2(440.0, 800.0))
-        .build_ui(move |ui| chat.show(ui, Duration::from_mins(10), &mut Vec::new()));
+    let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| {
+        chat.show(ui, Duration::from_mins(10), &mut Vec::new());
+    });
     harness.run();
     assert!(harness.query_by_label("What do you see?").is_some());
 }
@@ -782,11 +878,30 @@ fn snapshot_mission() {
             elapsed_s: 0.0,
         });
     }
+    chat.apply(&Event::StepJudged {
+        id: "m1".to_owned(),
+        step: "s1".to_owned(),
+        judged: Judged {
+            work: Work::Done,
+            detail: "0.12 m from O17's edge".to_owned(),
+            unseen: false,
+        },
+    });
     chat.apply(&Event::MissionFinished {
         id: "m1".to_owned(),
         outcome: Outcome::Failure,
         failed_step: "s2".to_owned(),
         reason: "the grasp slipped".to_owned(),
+        measured: [
+            "right hand closed by: 0.02 rad before, 1.18 at its farthest (closed on nothing), 0.03 \
+             after (open)",
+            "right hand: held nothing before, holds nothing now",
+            "red mug O17: at (1.24, 0.80, 0.75) before, there still (last seen 2 s ago in the \
+             kitchen, on table O4)",
+            "the same step again: may help once, O17 is still where it was",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
         elapsed_s: 94.0,
         outputs: serde_json::Map::new(),
         by_job: false,
@@ -800,8 +915,68 @@ fn snapshot_mission() {
 }
 
 #[test]
+fn snapshot_questions_with_pictures_amounts_and_an_answer() {
+    use nervros_core::asks::{Choice, Question, Why};
+    let mut mug = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(120, 90, image::Rgb([176, 58, 46]))
+        .write_to(&mut mug, image::ImageFormat::Jpeg)
+        .unwrap();
+    let choice = |label: &str, object: &str| Choice {
+        label: label.to_owned(),
+        object: object.to_owned(),
+        picture: (!object.is_empty()).then(|| Arc::new(mug.get_ref().clone())),
+    };
+    let ask = |id, text: &str, choices: Vec<Choice>, why| Event::Asked {
+        id,
+        question: Question {
+            text: text.to_owned(),
+            choices,
+            why,
+        },
+    };
+    let mut chat = Chat::default();
+    let far = ["0.5 m", "1 m", "2 m"]
+        .map(|label| choice(label, ""))
+        .to_vec();
+    chat.apply(&ask(
+        1,
+        "How far? (walk straight forward)",
+        far.clone(),
+        Why::NotSaid,
+    ));
+    chat.apply(&Event::Answered {
+        id: 1,
+        answer: Some("1 m".to_owned()),
+    });
+    let mugs = vec![
+        choice("red mug on the dining table in the kitchen (R1)", "O17"),
+        choice("red mug on the desk in the office (R2)", "O31"),
+    ];
+    chat.apply(&ask(2, "Which red mug do you mean?", mugs, Why::SeveralFit));
+    chat.apply(&ask(
+        3,
+        "How far? (walk straight backward)",
+        far,
+        Why::NotSaid,
+    ));
+    let ways = [
+        "Keep the rule: bring it to another room",
+        "Remove the bedroom rule for this mug and then bring it to the bedroom as you asked",
+        "Only this once",
+    ];
+    chat.apply(&ask(
+        4,
+        "You asked never to carry the red mug into the bedroom. How to go on?",
+        ways.map(|label| choice(label, "")).to_vec(),
+        Why::Model,
+    ));
+    render(chat, "chat_questions");
+}
+
+#[test]
 fn snapshot_plan_with_records_and_a_preview_warning() {
     use nervros_core::mission::ledger::Track;
+    use nervros_core::mission::{HandReach, Reached};
     let mut chat = Chat::default();
     chat.apply(&Event::User {
         turn: 1,
@@ -830,24 +1005,40 @@ fn snapshot_plan_with_records_and_a_preview_warning() {
                 "GoToPlace(place=dining_table_side)",
                 Some(track(8, 8, Some(21.0), None)),
             ),
-            step(
-                "s2",
-                "PickObject(object_id=mug_4, arm=left)",
-                Some(track(
-                    1,
-                    3,
-                    Some(44.0),
-                    Some("nothing called mug_4 on /objects"),
-                )),
-            ),
+            PlannedStep {
+                reach: Some(HandReach {
+                    how: Reached::Well,
+                    said: "the left hand gets to mug mug_4 from where s1 ends".to_owned(),
+                }),
+                ..step(
+                    "s2",
+                    "PickObject(object_id=mug_4, arm=left)",
+                    Some(track(
+                        1,
+                        3,
+                        Some(44.0),
+                        Some("nothing called mug_4 on /objects"),
+                    )),
+                )
+            },
             step("s3", "GoToPlace(place=office_desk_tray)", None),
-            step("s4", "PlaceInto(container_id=tray_1, arm=left)", None),
+            PlannedStep {
+                reach: Some(HandReach {
+                    how: Reached::Barely,
+                    said:
+                        "the left hand only just gets to tray O261 from where s3 ends: it stands \
+                           0.31 m in from the edge of the desk on that side"
+                            .to_owned(),
+                }),
+                ..step("s4", "PlaceInto(container_id=tray_1, arm=left)", None)
+            },
         ],
         worst_case_s: 1500.0,
         concerns: Vec::new(),
         by_job: false,
     });
     let preview = |id: &str, note: &str| PreviewStep {
+        joints: std::collections::BTreeMap::new(),
         id: id.to_owned(),
         goal: None,
         path: Vec::new(),
@@ -1054,18 +1245,14 @@ fn snapshot_review() {
         "one card per object"
     );
     // The running card's spinner repaints every frame: a fixed number of frames, not `run`.
-    let mut harness = Harness::builder()
-        .wgpu()
-        .with_size(egui::vec2(440.0, 800.0))
-        .build_ui(move |ui| {
-            Frame::new()
-                .fill(theme::BG)
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    chat.show(ui, Duration::from_mins(10), &mut Vec::new());
-                });
-        });
-    style_for_tests(&harness.ctx);
+    let mut harness = crate::testkit::harness(egui::vec2(440.0, 800.0), move |ui| {
+        Frame::new()
+            .fill(theme::pan())
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                chat.show(ui, Duration::from_mins(10), &mut Vec::new());
+            });
+    });
     harness.run_steps(4);
     harness.fit_contents();
     compare(&mut harness, "chat_review", &SnapshotOptions::new());

@@ -8,24 +8,28 @@
 
 mod check;
 mod motion;
+mod reach;
 mod scene;
 mod settings;
 pub(crate) mod srdf;
 mod status;
+mod urdf;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nervros_ros::RobotPort;
+use nervros_ros::{RobotPort, Transform};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Goals, Integration, NativeSkill, Parts, get_params, resolve};
+use super::{Asked, Goals, Integration, NativeSkill, Parts, get_params, resolve};
 use crate::doctor::Check;
+use crate::mission::hands::Hands;
 use crate::profile::Profile;
 use crate::tools::Tool;
+use reach::Workspace;
 use srdf::Srdf;
 
 const READ_WAIT: Duration = Duration::from_secs(3);
@@ -99,6 +103,24 @@ impl MoveItConfig {
         let namespace = self.move_group.rsplit_once('/').map_or("", |(ns, _)| ns);
         resolve(namespace, name)
     }
+
+    /// The frame plans are drawn in: the profile's, or else the SRDF's.
+    fn frame(&self, srdf: &Srdf) -> Option<String> {
+        self.planning_frame
+            .clone()
+            .or_else(|| srdf.root_frame.clone())
+    }
+}
+
+/// The frame MoveIt plans in, read from `move_group` where the profile does not give it; none
+/// when neither says.
+pub(crate) async fn planning_frame(config: &MoveItConfig, robot: &dyn RobotPort) -> Option<String> {
+    if config.planning_frame.is_some() {
+        return config.planning_frame.clone();
+    }
+    let names = ["robot_description_semantic".to_owned()];
+    let values = get_params(robot, &config.move_group, &names).await.ok()?;
+    config.frame(&Srdf::parse(values.first()?.0.as_str()?).ok()?)
 }
 
 /// What MoveIt's tools share: the robot, where MoveIt is, and its SRDF once read.
@@ -107,6 +129,8 @@ pub(crate) struct Arms {
     profile: Profile,
     robot: Arc<dyn RobotPort>,
     srdf: Mutex<Option<Arc<Srdf>>>,
+    /// Where each arm's hand gets to, sampled once.
+    spaces: tokio::sync::OnceCell<Arc<BTreeMap<String, Workspace>>>,
     session: OnceLock<crate::session::SessionHandle>,
     settings: Mutex<settings::Settings>,
     /// Where the settings are kept, if anywhere.
@@ -176,6 +200,24 @@ impl Arms {
         Ok(srdf)
     }
 
+    /// Where the hand of each arm gets to, by the arm's group: sampled off the async threads the
+    /// first time it is asked for.
+    pub(crate) async fn spaces(&self) -> Result<&Arc<BTreeMap<String, Workspace>>, String> {
+        let sampled = self.spaces.get_or_try_init(|| async {
+            let srdf = self.srdf().await?;
+            let sample = move || {
+                let arms = srdf.arms().into_iter().map(|g| g.name.clone());
+                arms.filter_map(|arm| Workspace::of(&srdf, &arm).map(|space| (arm, space)))
+                    .collect()
+            };
+            tokio::task::spawn_blocking(sample)
+                .await
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
+        });
+        sampled.await
+    }
+
     /// Each joint's position now.
     pub(crate) async fn joints(&self) -> Result<BTreeMap<String, f64>, String> {
         let topic = &self.config.joint_states;
@@ -195,14 +237,10 @@ impl Arms {
 
     /// The frame MoveIt plans in.
     pub(crate) fn planning_frame(&self, srdf: &Srdf) -> Result<String, String> {
-        self.config
-            .planning_frame
-            .clone()
-            .or_else(|| srdf.root_frame.clone())
-            .ok_or_else(|| {
-                "the profile gives no [moveit] planning_frame and the SRDF has no virtual joint"
-                    .to_owned()
-            })
+        self.config.frame(srdf).ok_or_else(|| {
+            "the profile gives no [moveit] planning_frame and the SRDF has no virtual joint"
+                .to_owned()
+        })
     }
 
     /// A `moveit_msgs/msg/RobotState` of these joints, over the state MoveIt keeps.
@@ -314,7 +352,12 @@ impl Arms {
                 .into_iter()
                 .flatten()
                 .find(|o| o["id"].as_str() == Some(id))
-                .ok_or_else(|| format!("the world model has no object `{id}`"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "the world model has no object `{id}`, so where it is is not known here; a \
+                         skill whose arguments name it can still find and take it"
+                    )
+                })?;
             let p = &found["pose"]["position"];
             let label = found["label"].as_str().unwrap_or(id).to_owned();
             // Its centre is inside it: a tall bottle's would put the hand in the bottle.
@@ -447,6 +490,16 @@ impl Arms {
         Ok((srdf, group, planning, tip))
     }
 
+    /// The arm of the hand called `hand`: the one with its name, or the only one `hands` gives it.
+    fn arm_of<'s>(srdf: &'s Srdf, hands: &Hands, hand: &str) -> Option<&'s srdf::Group> {
+        if let Ok(group) = Self::group_named(srdf, hand) {
+            return Some(group);
+        }
+        let arms = srdf.arms().into_iter();
+        let mut its = arms.filter(|g| hands.of_group(&g.name) == hand);
+        its.next().filter(|_| its.next().is_none())
+    }
+
     /// The group an operator's name means: `right_arm`, or `right` for the one arm group with it.
     pub(crate) fn group_named<'s>(srdf: &'s Srdf, wanted: &str) -> Result<&'s srdf::Group, String> {
         let wanted = wanted.trim();
@@ -535,6 +588,25 @@ pub(crate) fn error_words(code: i64) -> &'static str {
     }
 }
 
+/// Whether the same arm move again may help after `code`, and why.
+pub(crate) fn another_try(code: i64) -> Option<(bool, &'static str)> {
+    Some(match code {
+        -31 => (
+            false,
+            "the arm cannot reach it from here: move the base first",
+        ),
+        -12 => (
+            false,
+            "the arm would touch something there: move the base, or clear the scene",
+        ),
+        -10 | -17 | -26 => (false, "the arm has to come free first"),
+        -14 | -16 => (false, "it asks for a pose the arm cannot take"),
+        -1 | -2 | -6 => (true, "the planner is random and may find a way next time"),
+        -3 => (true, "once what moved in is out of the way"),
+        _ => return None,
+    })
+}
+
 /// The procedures MoveIt's faults call for.
 pub(crate) const PROCEDURES: [&str; 1] = [include_str!("moveit/procedures/arm-cannot-reach.md")];
 
@@ -583,6 +655,7 @@ impl MoveIt {
             profile: parts.profile.clone(),
             robot: Arc::clone(parts.robot),
             srdf: Mutex::new(None),
+            spaces: tokio::sync::OnceCell::new(),
             session: OnceLock::new(),
             settings: Mutex::new(kept),
             settings_file,
@@ -641,6 +714,13 @@ impl Integration for MoveIt {
 
     fn attach(&self, session: &crate::session::SessionHandle) {
         let _ = self.arms.session.set(session.clone());
+        // Sampled now rather than in the first plan's time; a MoveIt not up yet is asked again then.
+        let arms = Arc::clone(&self.arms);
+        tokio::spawn(async move {
+            if let Err(why) = arms.spaces().await {
+                tracing::info!(%why, "where the arms get to is not known yet");
+            }
+        });
     }
 
     fn natives(&self) -> Vec<Arc<dyn NativeSkill>> {
@@ -655,6 +735,40 @@ impl Integration for MoveIt {
             .into_iter()
             .filter_map(|(arm, pose)| Some((arm, pose?)))
             .collect()
+    }
+
+    async fn pose_joints(&self, arm: &str, pose: &str) -> Option<BTreeMap<String, f64>> {
+        let asked = json!({"group": arm, "pose": pose});
+        let (srdf, group, planning, _) = self.arms.parts(&asked).await.ok()?;
+        match self
+            .arms
+            .goal(&asked, &srdf, &group, &planning)
+            .await
+            .ok()?
+        {
+            Goal::Pose(_, joints) => Some(joints),
+            Goal::Point(..) => None,
+        }
+    }
+
+    async fn reach(&self) -> Option<crate::mission::ReachFn> {
+        let srdf = self.arms.srdf().await.ok()?;
+        let spaces = Arc::clone(self.arms.spaces().await.ok()?);
+        let base = &self.arms.profile.ros.base_frame;
+        // The base in each arm's frame as the robot stands now: a waist may lean.
+        let bases: BTreeMap<String, Transform> = spaces
+            .iter()
+            .filter_map(|(arm, space)| {
+                let base = self.arms.robot.transform(&space.frame, base).ok()?;
+                Some((arm.clone(), base))
+            })
+            .collect();
+        let mission = self.arms.profile.mission.as_ref();
+        let hands = mission.map(|m| m.hands.clone()).unwrap_or_default();
+        Some(Arc::new(move |hand, at| {
+            let arm = &Arms::arm_of(&srdf, &hands, hand)?.name;
+            Some(spaces.get(arm)?.reached(bases.get(arm)?.apply(at)))
+        }))
     }
 
     async fn stop(&self) -> Vec<String> {
@@ -681,6 +795,16 @@ impl Integration for MoveIt {
             )],
         }
     }
+}
+
+/// The calls that say how MoveIt stands: its scene, and whether the arms touch something now.
+pub(crate) fn asked(config: &MoveItConfig) -> [Asked; 2] {
+    let now = json!({"robot_state": {"is_diff": true}});
+    let valid = config.name("check_state_validity");
+    [
+        scene::scene_asked(config),
+        (valid, "moveit_msgs/srv/GetStateValidity", now),
+    ]
 }
 
 /// Whether `move_group` runs.
@@ -730,5 +854,32 @@ mod tests {
         );
         let none = Arms::group_named(&srdf, "arm").unwrap_err();
         assert!(none.contains("left_arm, right_arm"), "{none}");
+    }
+
+    #[test]
+    fn a_hand_with_a_name_of_its_own_is_on_the_arm_the_profile_gives_it() {
+        let arm = |groups: &str, hands: &Hands, hand: &str| {
+            let srdf = Srdf::parse(&format!(r#"<robot name="r">{groups}</robot>"#)).unwrap();
+            Arms::arm_of(&srdf, hands, hand).map(|g| g.name.clone())
+        };
+        let group = |name: &str| {
+            format!(r#"<group name="{name}"><chain base_link="t" tip_link="p"/></group>"#)
+        };
+        let gripper = std::collections::BTreeMap::from([(
+            "gripper".to_owned(),
+            crate::mission::hands::Side::Right,
+        )]);
+        let gripper = Hands::try_from(gripper).unwrap();
+        let one = group("manipulator");
+        assert_eq!(
+            arm(&one, &gripper, "gripper").as_deref(),
+            Some("manipulator")
+        );
+        let two = [group("left_arm"), group("right_arm")].concat();
+        let sides = Hands::default();
+        assert_eq!(arm(&two, &sides, "left").as_deref(), Some("left_arm"));
+        assert_eq!(arm(&two, &sides, "tail"), None);
+        let which = [group("front"), group("rear")].concat();
+        assert_eq!(arm(&which, &sides, "right"), None, "either may be it");
     }
 }

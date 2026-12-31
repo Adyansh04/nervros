@@ -1,0 +1,20 @@
+# Nobody said how far: the operator is asked before the plan is shown, and their answer goes into it
+# without another call of the model.
+say = ["Walk forward."]
+
+[[model]]
+call = "run_mission"
+args = { intent = "walk forward", steps = [{ skill = "WalkStraight", args = [{ name = "direction", value = "forward" }, { name = "distance_m", value = "1" }] }] }
+
+[[model]]
+reply = "Walking forward half a metre."
+
+[[model]]
+reply = "I walked half a metre forward."
+
+[expect]
+steps = ["WalkStraight(distance_m=0.5)"]
+not_steps = ["WalkStraight(distance_m=1)"]
+asked = true
+mission = "success"
+approvals_max = 1

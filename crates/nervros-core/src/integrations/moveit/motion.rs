@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::{Arms, CLEAR_SHARE, Goal, error_words, point_constraints};
 use crate::builtins::triple;
-use crate::integrations::{Control, Goals, NativeSkill, run_goal};
+use crate::integrations::{Control, Failed, Goals, NativeSkill, run_goal};
 
 const ARM_S: f64 = 60.0;
 const CALL_WAIT: Duration = Duration::from_secs(10);
@@ -68,7 +68,7 @@ impl Motions {
         group: &str,
         (constraints, path): (Value, Option<Value>),
         ctl: &Control,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failed> {
         let goal = json!({
             "request": self.arms.plan_request(group, &constraints, path, &json!({"is_diff": true})),
             "planning_options": {
@@ -92,7 +92,7 @@ impl Motions {
     }
 
     /// Moves the hand of `group` straight by `along` in the planning frame.
-    async fn line(&self, group: &str, along: [f64; 3], ctl: &Control) -> Result<(), String> {
+    async fn line(&self, group: &str, along: [f64; 3], ctl: &Control) -> Result<(), Failed> {
         let path = self.arms.straight(group, along).await?;
         let share = path["fraction"].as_f64().unwrap_or(0.0);
         if share < CLEAR_SHARE {
@@ -102,12 +102,14 @@ impl Motions {
                 return Err(format!(
                     "the arm starts in a collision ({touching}): move it clear first, as to one \
                      of its named poses"
-                ));
+                )
+                .into());
             }
             return Err(format!(
                 "only {:.0}% of the way is clear of collisions or within reach",
                 share * 100.0
-            ));
+            )
+            .into());
         }
         let action = self.arms.config.name("execute_trajectory");
         let goal = json!({"trajectory": path["solution"], "controller_names": []});
@@ -165,9 +167,9 @@ impl Motions {
     }
 
     /// Runs `motion` with the arms the executor lends, given back however it ends.
-    async fn lent<F>(&self, max_s: f64, motion: F) -> Result<(), String>
+    async fn lent<F>(&self, max_s: f64, motion: F) -> Result<(), Failed>
     where
-        F: Future<Output = Result<(), String>> + Send,
+        F: Future<Output = Result<(), Failed>> + Send,
     {
         let Some(service) = &self.lend else {
             // An executor that lends nothing would not know NervROS moves its arms.
@@ -175,7 +177,7 @@ impl Motions {
                 return Err(
                     "this robot's executor has no `lend` service in `[mission]`, so NervROS may \
                      not move the arms it holds"
-                        .to_owned(),
+                        .into(),
                 );
             }
             return motion.await;
@@ -199,7 +201,8 @@ impl Motions {
             return Err(format!(
                 "the executor kept the arms: {}",
                 lent["reason"].as_str().unwrap_or("no reason given")
-            ));
+            )
+            .into());
         }
         // Given back even when the step is dropped part way, as a timeout does; otherwise given
         // back before the next step, which may be the executor's. Either way only once MoveIt's
@@ -295,12 +298,15 @@ fn full_hand(held: &str) -> String {
 }
 
 /// A finished MoveIt goal, or what went wrong in words.
-fn ended(r: &GoalResult) -> Result<(), String> {
+fn ended(r: &GoalResult) -> Result<(), Failed> {
     let code = r.result["error_code"]["val"].as_i64().unwrap_or(0);
     match r.status {
         GoalStatus::Succeeded if code == 1 => Ok(()),
-        GoalStatus::Canceled => Err("MoveIt's move was cancelled".to_owned()),
-        _ => Err(format!("MoveIt: {}", error_words(code))),
+        GoalStatus::Canceled => Err("MoveIt's move was cancelled".into()),
+        _ => Err(Failed {
+            why: format!("MoveIt: {}", error_words(code)),
+            code: format!("moveit:{code}"),
+        }),
     }
 }
 
@@ -358,7 +364,7 @@ struct Native {
 }
 
 impl Native {
-    async fn arm_to(&self, arm: &str, pose: &str, ctl: &Control) -> Result<(), String> {
+    async fn arm_to(&self, arm: &str, pose: &str, ctl: &Control) -> Result<(), Failed> {
         let m = &self.shared;
         let (srdf, group, planning, _) = m.arms.parts(&json!({"group": arm})).await?;
         let Goal::Pose(_, at) = m
@@ -366,7 +372,7 @@ impl Native {
             .goal(&json!({"pose": pose}), &srdf, &group, &planning)
             .await?
         else {
-            return Err(format!("`{pose}` is not a named pose of {group}"));
+            return Err(format!("`{pose}` is not a named pose of {group}").into());
         };
         m.lent(
             ARM_S,
@@ -375,7 +381,7 @@ impl Native {
         .await
     }
 
-    async fn hand_to(&self, arm: &str, target: &str, ctl: &Control) -> Result<(), String> {
+    async fn hand_to(&self, arm: &str, target: &str, ctl: &Control) -> Result<(), Failed> {
         let m = &self.shared;
         let (_, group, planning, tip) = m.arms.parts(&json!({"group": arm})).await?;
         let (at, _) = m.arms.point(&target_args(target), &planning).await?;
@@ -386,7 +392,7 @@ impl Native {
             .await
     }
 
-    async fn grip(&self, arm: &str, state: &str, ctl: &Control) -> Result<(), String> {
+    async fn grip(&self, arm: &str, state: &str, ctl: &Control) -> Result<(), Failed> {
         let m = &self.shared;
         let srdf = m.arms.srdf().await?;
         let group = Arms::group_named(&srdf, arm)?.name.clone();
@@ -406,7 +412,7 @@ impl Native {
         // Any state can loosen a grip, pinch_ready as much as open: putting down is a place's.
         let held = m.arms.holding(&group).await?;
         if !held.is_empty() {
-            return Err(full_hand(&held));
+            return Err(full_hand(&held).into());
         }
         m.lent(
             ARM_S,
@@ -499,7 +505,7 @@ impl NativeSkill for Native {
         &self,
         args: &BTreeMap<String, String>,
         ctl: &Control,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<BTreeMap<String, String>, Failed> {
         let arg = |name: &str| args.get(name).map_or("", |v| v.trim());
         match self.kind {
             Kind::ArmTo => self.arm_to(arg("arm"), arg("pose"), ctl).await,
@@ -560,7 +566,11 @@ mod tests {
             status: GoalStatus::Aborted,
             result: json!({"error_code": {"val": -1}}),
         };
-        assert_eq!(ended(&aborted), Err("MoveIt: no plan was found".to_owned()));
+        let failed = ended(&aborted).unwrap_err();
+        assert_eq!(
+            (failed.why.as_str(), failed.code.as_str()),
+            ("MoveIt: no plan was found", "moveit:-1")
+        );
         let done = GoalResult {
             status: GoalStatus::Succeeded,
             result: json!({"error_code": {"val": 1}}),

@@ -8,10 +8,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::Instrument as _;
 
-use super::approval::Answer;
+use super::approval::{Answer, typed};
 use super::calls::Caller;
 use super::config::PULSE_PERIOD;
-use super::event::{Command, Event};
+use super::event::{Command, Event, is_stop_word};
 use super::turn::{Origin, TurnFlags, limited, run_turn, turn_span};
 use super::window::{COMPACT_ROOM, Condense, compact, room_for};
 use super::{Shared, save};
@@ -47,6 +47,8 @@ pub(super) async fn actor(
     let mut dropped_reports = 0_usize;
     // Nobody asked for a report's reply, so a message sent during one waits for it, not refused.
     let (mut answering_report, mut queued) = (false, None::<String>);
+    // The conversation is dropped once the reply under way is given.
+    let mut afresh = false;
     let start = |turn: u64, origin: Origin, history: &History| {
         let span = turn_span(turn, &origin);
         let task = run_turn(
@@ -83,11 +85,43 @@ pub(super) async fn actor(
             }
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break };
+                // "Stop" in a card's line answers nothing: it stops the robot wherever it is typed.
+                let cmd = match cmd {
+                    Command::Answer { text, .. } | Command::Change { text, .. }
+                        if is_stop_word(&text) => Command::StopMission,
+                    cmd => cmd,
+                };
+                let typed_now = matches!(cmd, Command::User(_));
+                let cmd = match cmd {
+                    Command::Begin(text) => Command::User(text),
+                    cmd => cmd,
+                };
                 match cmd {
                     Command::User(text) => {
                         // The operator speaking is a new say on what they want.
                         shared.denials.store(0, Ordering::SeqCst);
                         lock(&shared.denied).clear();
+                        // What waits on the operator takes what they type: the newest question,
+                        // else the newest request.
+                        let asks = shared.config.asks.as_ref().filter(|_| typed_now);
+                        if let Some(said) = asks.and_then(|a| a.answer(None, &text)) {
+                            lock(&shared.steer_heard).push(said);
+                            continue;
+                        }
+                        if let Some(id) = shared.newest_request().filter(|_| typed_now) {
+                            let answer = typed(&text);
+                            let changes = matches!(answer, Answer::Change(_));
+                            if let Some((turn, _)) = running.as_ref().filter(|_| changes) {
+                                lock(&shared.steer_heard).push(text.clone());
+                                shared.emit(Event::Steer { turn: *turn, text: text.clone() });
+                            }
+                            // A card a click raised has no turn to change it in: the words begin one.
+                            let begins = changes && running.is_none();
+                            shared.answer(id, if begins { Answer::Deny } else { answer });
+                            if !begins {
+                                continue;
+                            }
+                        }
                         if let Some((turn, _)) = &running {
                             if answering_report {
                                 if queued.is_none() {
@@ -107,6 +141,8 @@ pub(super) async fn actor(
                         running = Some(start(turns, Origin::User(text), &history));
                         answering_report = false;
                     }
+                    // Taken as the operator's words above.
+                    Command::Begin(_) => {}
                     Command::Note(text) => {
                         // The newest few: they wait for the operator's next message.
                         let mut notes = lock(&shared.notes);
@@ -117,6 +153,7 @@ pub(super) async fn actor(
                     }
                     Command::Resync => shared.emit(Event::Open {
                         approvals: lock(&shared.approvals).keys().copied().collect(),
+                        questions: shared.config.asks.as_ref().map(|a| a.open()).unwrap_or_default(),
                         turn: running.is_some(),
                     }),
                     Command::Report(text) => {
@@ -142,6 +179,10 @@ pub(super) async fn actor(
                             handle.abort();
                             cut_off(&shared, &mut history);
                             shared.emit(Event::TurnFinished { turn });
+                            // What was forgotten in the turn goes, also when its reply is cut off.
+                            if std::mem::take(&mut afresh) {
+                                drop_conversation(&shared, &mut history);
+                            }
                         }
                         if mission {
                             operator_runs.drain(..).for_each(|h| h.abort());
@@ -187,10 +228,35 @@ pub(super) async fn actor(
                         // Whose reasoning it holds is not kept: the next model starts without it.
                         *lock(&shared.answered_by) = None;
                     }
+                    Command::StartAfresh if running.is_some() => afresh = true,
+                    Command::StartAfresh => drop_conversation(&shared, &mut history),
                     Command::Approve(id) => shared.answer(id, Answer::Approve),
                     Command::AllowForSession(id) => shared.answer(id, Answer::AllowForSession),
                     Command::Deny(id) => shared.answer(id, Answer::Deny),
                     Command::Edit { id, args } => shared.answer(id, Answer::Edit(args)),
+                    Command::Change { id, text } => {
+                        if let Some((turn, _)) = &running {
+                            lock(&shared.steer_heard).push(text.clone());
+                            shared.emit(Event::Steer { turn: *turn, text: text.clone() });
+                            shared.answer(id, Answer::Change(text));
+                        } else {
+                            shared.answer(id, Answer::Deny);
+                            turns += 1;
+                            running = Some(start(turns, Origin::User(text), &history));
+                            answering_report = false;
+                        }
+                    }
+                    Command::Answer { id, text } => {
+                        let asks = shared.config.asks.as_ref();
+                        if let Some(said) = asks.and_then(|a| a.answer(Some(id), &text)) {
+                            lock(&shared.steer_heard).push(said);
+                        }
+                    }
+                    Command::TurnDown(id) => {
+                        if let Some(asks) = &shared.config.asks {
+                            asks.turn_down(id);
+                        }
+                    }
                     Command::Run { tool, args } => match registry.get(&tool).cloned() {
                         Some(tool) => {
                             let shared = Arc::clone(&shared);
@@ -221,6 +287,9 @@ pub(super) async fn actor(
                         cut_off(&shared, &mut history);
                     }
                     shared.emit(Event::TurnFinished { turn });
+                    if std::mem::take(&mut afresh) {
+                        drop_conversation(&shared, &mut history);
+                    }
                 }
                 // What the operator said that no tool result carried goes in a turn of its own.
                 let unread = std::mem::take(&mut *lock(&shared.steer));
@@ -236,6 +305,14 @@ pub(super) async fn actor(
             }
         }
     }
+}
+
+/// Ends the conversation so far: the model reads none of it again, and its file is emptied.
+fn drop_conversation(shared: &Shared, history: &mut History) {
+    *history = History::default();
+    save(shared, history);
+    *lock(&shared.answered_by) = None;
+    shared.emit(Event::StartedAfresh);
 }
 
 /// Condenses the conversation as a turn of its own, so a stop is never held up by a summary.
@@ -261,6 +338,9 @@ fn halt(shared: &Arc<Shared>, robot: bool) {
     let pending: Vec<u64> = lock(&shared.approvals).keys().copied().collect();
     for id in pending {
         shared.answer(id, Answer::Deny);
+    }
+    if let Some(asks) = &shared.config.asks {
+        asks.drop_all();
     }
     let stop = shared.stop.as_ref().filter(|_| robot);
     if robot {

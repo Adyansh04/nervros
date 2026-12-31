@@ -1,10 +1,10 @@
-//! Plans: the path the robot follows, a plan's preview, the robot's trail, and the steps' states.
+//! Plans: the path the robot follows, a plan's preview, and the robot's trail.
 
 use nervros_core::mission::preview::PreviewStep;
 use rerun::RecordingStream;
 use serde_json::Value;
 
-use crate::{PREVIEW_PATH, f32s, put, put_static, xyz};
+use crate::{PREVIEW_PATH, f32s, put, xyz};
 
 /// The path the navigation stack is following, from a `nav_msgs/msg/Path`.
 pub(super) fn draw_plan(rec: &RecordingStream, path: &str, msg: &Value) {
@@ -17,7 +17,7 @@ pub(super) fn draw_plan(rec: &RecordingStream, path: &str, msg: &Value) {
             [x, y, 0.05]
         })
         .collect();
-    put_static(
+    put(
         rec,
         path,
         &rerun::LineStrips3D::new([points])
@@ -85,27 +85,11 @@ pub(super) fn draw_trail(rec: &RecordingStream, path: &str, msg: &Value) {
             [x, y, 0.03]
         })
         .collect();
-    put_static(
+    put(
         rec,
         path,
         &rerun::LineStrips3D::new([points])
             .with_radii([0.015])
             .with_colors([rerun::Color::from_rgb(90, 170, 255)]),
     );
-}
-
-/// How a mission step's states look on the "Mission" timeline.
-pub(super) fn step_states() -> rerun::StateConfiguration {
-    rerun::StateConfiguration::new()
-        .with_values([
-            "running", "success", "failure", "stopped", "skipped", "idle",
-        ])
-        .with_colors([
-            rerun::Color::from_rgb(235, 170, 40),
-            rerun::Color::from_rgb(70, 180, 90),
-            rerun::Color::from_rgb(220, 80, 60),
-            rerun::Color::from_rgb(120, 130, 150),
-            rerun::Color::from_rgb(140, 140, 150),
-            rerun::Color::from_rgb(90, 90, 100),
-        ])
 }

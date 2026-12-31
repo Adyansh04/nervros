@@ -96,6 +96,10 @@ pub struct Skill {
     pub resources: Vec<String>,
     /// Its own timeout; a step may ask for less, never more.
     pub max_duration_s: f64,
+    /// The argument that says how long it takes, s, as a wait's does: its step then has that long
+    /// and a little more, unless the plan gives it a timeout of its own.
+    #[serde(default)]
+    pub lasts: Option<String>,
     /// Whether running it twice does no more than running it once. One that is not (a straight
     /// walk, a turn, a pick) may not be retried: a retry would repeat what it already did.
     #[serde(default = "idempotent_unless_said")]
@@ -115,6 +119,39 @@ pub struct Skill {
     /// skill of the name; empty for the executor's own.
     #[serde(default)]
     pub native: String,
+    /// Whether a mission can wait after it for its work to be judged. Unsaid, as in the executor's
+    /// own catalog, it is as the profile says of the executor.
+    #[serde(default)]
+    pub checkpoint: Option<bool>,
+    /// How much nearer to its thing it brings the base itself, as a pick that walks up to a table;
+    /// none for a skill that leaves the base where it stands.
+    #[serde(default)]
+    pub approach: Option<Approach>,
+}
+
+/// How a skill brings the base up to what it handles.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct Approach {
+    /// The farthest it moves the base, m.
+    pub m: f64,
+    /// How near the base's centre gets to the edge of what the thing stands on, m.
+    #[serde(default)]
+    pub edge_m: f64,
+    /// The farthest ahead of the base's centre it leaves its thing, m.
+    #[serde(default = "arms_length")]
+    pub to_m: f64,
+    /// How far to a side of the robot's heading the thing may be when it starts, degrees.
+    #[serde(default = "anywhere")]
+    pub ahead_deg: f64,
+}
+
+const fn anywhere() -> f64 {
+    180.0
+}
+
+/// Farther ahead than any hand is used.
+const fn arms_length() -> f64 {
+    1.5
 }
 
 /// One input of a skill, or one of its outputs.
@@ -142,6 +179,10 @@ pub struct Arg {
     /// detector knows: what an earlier step found may stand in for one.
     #[serde(default)]
     pub narrowed: bool,
+    /// The value it has when nobody says, as a turn is a quarter turn unless told otherwise. An
+    /// amount without one is the operator's to give.
+    #[serde(default)]
+    pub default: Option<String>,
     /// Filled in by the planner instead of the model, as `label(<arg>)`: the world model's label
     /// of the object another argument names.
     #[serde(default)]

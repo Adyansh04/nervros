@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Arms, num};
+use crate::integrations::Asked;
 use crate::tools::{Assessment, Resource, Risk, Tool, ToolOutcome, ToolSpec};
 
 const CALL_WAIT: Duration = Duration::from_secs(5);
@@ -32,6 +33,14 @@ const MOVED_M: f64 = 0.01;
 const TURNED_RAD: f64 = 0.02;
 /// `PlanningSceneComponents`: object names and geometry, and what the arms hold.
 const OBJECTS_AND_HELD: u64 = 8 | 16 | 4;
+
+/// The call for MoveIt's planning scene, its objects and what the arms hold.
+pub(super) fn scene_asked(config: &super::MoveItConfig) -> Asked {
+    let request = json!({"components": {"components": OBJECTS_AND_HELD}});
+    let service = config.name("get_planning_scene");
+    (service, "moveit_msgs/srv/GetPlanningScene", request)
+}
+
 /// `CollisionObject` operations.
 const ADD: u8 = 0;
 const REMOVE: u8 = 1;
@@ -344,15 +353,10 @@ impl Scene {
 
     /// MoveIt's planning scene: its objects and what the arms hold.
     async fn scene(&self) -> Result<Value, String> {
-        let service = self.arms.config.name("get_planning_scene");
+        let (service, ty, request) = scene_asked(&self.arms.config);
         self.arms
             .robot
-            .call(
-                &service,
-                "moveit_msgs/srv/GetPlanningScene",
-                json!({"components": {"components": OBJECTS_AND_HELD}}),
-                CALL_WAIT,
-            )
+            .call(&service, ty, request, CALL_WAIT)
             .await
             .map_err(|e| format!("MoveIt's planning scene did not answer: {e}"))
     }

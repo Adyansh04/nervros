@@ -11,6 +11,7 @@ use nervros_ros::RobotPort;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 
+use crate::asks::Pictures;
 use crate::llm::{ImageFormat, ImageInput};
 use crate::profile::EditorConfig;
 use crate::tools::{Assessment, Risk, Sight, Tool, ToolOutcome, ToolSpec};
@@ -329,6 +330,11 @@ impl EditorClient {
         }
     }
 
+    /// Object `id`, such as `O12`, as it was seen best; none without a picture of it.
+    async fn best_view(&self, id: &str) -> Option<Vec<u8>> {
+        self.crop(id.strip_prefix('O')?.parse().ok()?).await.ok()?
+    }
+
     /// The saved floor plan, as a greyscale PNG.
     ///
     /// # Errors
@@ -339,6 +345,13 @@ impl EditorClient {
             .send(self.http.get(format!("{}/api/map.png", self.base)))
             .await?;
         body(response, MOST_BODY).await
+    }
+}
+
+#[async_trait]
+impl Pictures for EditorClient {
+    async fn picture(&self, id: &str) -> Option<Vec<u8>> {
+        self.best_view(id).await
     }
 }
 
@@ -482,13 +495,19 @@ impl Tool for ReviewWorld {
 pub struct InspectObject {
     spec: ToolSpec,
     editor: Arc<EditorClient>,
+    /// The running world model's own pictures, for when no editor has the object.
+    kept: Option<Arc<dyn Pictures>>,
     snapshots: Arc<SnapshotStore>,
 }
 
 impl InspectObject {
-    /// The tool over an editor.
+    /// The tool over an editor, with `kept` in its place for what the editor cannot show.
     #[must_use]
-    pub fn new(editor: Arc<EditorClient>, snapshots: Arc<SnapshotStore>) -> Self {
+    pub fn new(
+        editor: Arc<EditorClient>,
+        kept: Option<Arc<dyn Pictures>>,
+        snapshots: Arc<SnapshotStore>,
+    ) -> Self {
         let spec = ToolSpec::new(
             "inspect_object",
             "One object of the saved world: its label, name, the detector's votes, sightings, \
@@ -505,12 +524,23 @@ impl InspectObject {
         Self {
             spec,
             editor,
+            kept,
             snapshots,
         }
     }
 
     async fn run(&self, args: &Value) -> Result<ToolOutcome, String> {
         let id = object_id(&args["id"]).ok_or("`id` is an object such as \"O12\"")?;
+        let question = args["question"].as_str();
+        match self.saved(id, question).await {
+            Ok(out) => Ok(out),
+            // No editor runs, or the world it serves was saved before the object came.
+            Err(why) => self.live(id, question).await.ok_or(why),
+        }
+    }
+
+    /// The object as the editor's saved world has it.
+    async fn saved(&self, id: u64, question: Option<&str>) -> Result<ToolOutcome, String> {
         let world = self.editor.world().await.map_err(|e| e.to_string())?;
         let object = world["objects"]
             .as_array()
@@ -532,7 +562,7 @@ impl InspectObject {
             v.as_str()
                 .map_or(Value::Null, |t| json!(crate::tools::world_label(t)))
         };
-        let mut data = json!({
+        let mut out = ToolOutcome::ok(json!({
             "id": format!("O{id}"), "label": fenced(&object["label"]), "name": fenced(&object["name"]),
             "caption": object["caption"].as_str().map_or(Value::Null, |t| json!(crate::tools::from_world(&crate::tools::clip(t, 300)))),
             "votes": votes, "sightings": object["observations"],
@@ -540,44 +570,57 @@ impl InspectObject {
             "centre": object["centre"], "yaw": object["yaw"], "state": object["state"],
             "removed_by": object["removed_by"], "checked": object["checked"],
             "box_set_by_hand": object["box_pinned"], "review": reasons,
-        });
-        let (mut images, mut sight) = (Vec::new(), None);
-        match self.editor.crop(id).await.map_err(|e| e.to_string())? {
-            Some(jpeg) => {
-                let size = image::ImageReader::new(std::io::Cursor::new(&jpeg))
-                    .with_guessed_format()
-                    .ok()
-                    .and_then(|r| r.into_dimensions().ok())
-                    .unwrap_or((0, 0));
-                // A view canopy kept from some earlier moment: no frame stamp to give it.
-                let snapshot = self.snapshots.store(jpeg.clone(), size, 0.0, Vec::new());
-                data["snapshot"] = json!(snapshot.id);
-                sight = Some(Sight {
-                    image: ImageInput {
-                        bytes: jpeg,
-                        format: ImageFormat::Jpeg,
-                    },
-                    ask: args["question"].as_str().map(|q| {
-                        format!(
-                            "{q}\n\nThis is the camera's best view of O{id}, which the world model \
-                             calls a {}. The grey around it is masked out.",
-                            object["label"].as_str().unwrap_or("thing")
-                        )
-                    }),
-                });
-                images.push(snapshot.image.clone());
-            }
-            None => data["view"] = json!("canopy kept no view of it"),
-        }
-        let mut out = ToolOutcome::ok(data);
-        out.message = if images.is_empty() {
-            format!("O{id}: no view of it")
+        }));
+        if let Some(jpeg) = self.editor.crop(id).await.map_err(|e| e.to_string())? {
+            let ask = question.map(|q| {
+                format!(
+                    "{q}\n\nThis is the camera's best view of O{id}, which the world model calls a \
+                     {}. The grey around it is masked out.",
+                    object["label"].as_str().unwrap_or("thing")
+                )
+            });
+            self.show(&mut out, jpeg, ask).await;
+            out.message = format!("O{id}; the user sees the camera's view of it");
         } else {
-            format!("O{id}; the user sees the camera's view of it")
-        };
-        out.images = images;
-        out.sight = sight;
+            out.data["view"] = json!("canopy kept no view of it");
+            out.message = format!("O{id}: no view of it");
+        }
         Ok(out)
+    }
+
+    /// The object as the running world model last saw it well; none without a picture of it.
+    async fn live(&self, id: u64, question: Option<&str>) -> Option<ToolOutcome> {
+        let id = format!("O{id}");
+        let jpeg = self.kept.as_ref()?.picture(&id).await?;
+        let mut out = ToolOutcome::ok(json!({"id": id}));
+        let ask = question.map(|q| format!("{q}\n\nThis is the camera's best view of {id}."));
+        self.show(&mut out, jpeg, ask).await;
+        out.message = format!(
+            "{id}; the user sees the camera's best view of it. find_objects has its label, size \
+             and place"
+        );
+        Some(out)
+    }
+
+    /// Puts a view into `out`: for the operator, and for the model with what to `ask` about it.
+    async fn show(&self, out: &mut ToolOutcome, jpeg: Vec<u8>, ask: Option<String>) {
+        // A view the world model kept from some earlier moment: no frame stamp to give it.
+        let snapshot = match self.snapshots.keep(jpeg.clone(), 0.0, Vec::new()).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                tracing::warn!(error = %e, "a kept view is no picture");
+                return;
+            }
+        };
+        out.data["snapshot"] = json!(snapshot.id);
+        out.images.push(snapshot.image.clone());
+        out.sight = Some(Sight {
+            image: ImageInput {
+                bytes: jpeg,
+                format: ImageFormat::Jpeg,
+            },
+            ask,
+        });
     }
 }
 
@@ -790,10 +833,11 @@ impl Tool for WorldEdits {
     }
 }
 
-/// The four editor tools.
+/// The four editor tools; `kept` shows objects when no editor does.
 #[must_use]
 pub fn tools(
     editor: &Arc<EditorClient>,
+    kept: Option<Arc<dyn Pictures>>,
     robot: &Arc<dyn RobotPort>,
     snapshots: &Arc<SnapshotStore>,
 ) -> Vec<Arc<dyn Tool>> {
@@ -801,6 +845,7 @@ pub fn tools(
         Arc::new(ReviewWorld::new(Arc::clone(editor))),
         Arc::new(InspectObject::new(
             Arc::clone(editor),
+            kept,
             Arc::clone(snapshots),
         )),
         Arc::new(EditWorld::new(Arc::clone(editor))),
@@ -916,6 +961,40 @@ mod tests {
             "{}",
             refused.message
         );
+    }
+
+    /// A world model that keeps a picture of O7 alone.
+    struct OnlyO7;
+
+    #[async_trait]
+    impl Pictures for OnlyO7 {
+        async fn picture(&self, id: &str) -> Option<Vec<u8>> {
+            let view = image::RgbImage::new(16, 12);
+            (id == "O7").then(|| crate::vision::jpeg(&view).unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_object_no_editor_shows_comes_from_the_running_world_model() {
+        let ask = json!({"id": "O7", "question": "What colour is it?"});
+        // Only O3 was saved, and then no editor runs at all.
+        let saved: Answer = Arc::new(|_, _| (200, json!({"objects": [{"id": 3}]})));
+        let down: Answer = Arc::new(|_, _| (500, json!({"error": "no world"})));
+        for answer in [saved, down] {
+            let (editor, _) = stub(answer).await;
+            let tool = InspectObject::new(
+                editor,
+                Some(Arc::new(OnlyO7)),
+                Arc::new(SnapshotStore::default()),
+            );
+            let seen = tool.call(ask.clone()).await;
+            assert_eq!(seen.images.len(), 1, "{}", seen.message);
+            let sight = seen.sight.unwrap();
+            assert!(sight.ask.unwrap().starts_with("What colour is it?"));
+            let unseen = tool.call(json!({"id": "O8"})).await;
+            assert_eq!(unseen.status, crate::tools::Status::Failed);
+            assert!(!unseen.message.is_empty());
+        }
     }
 
     #[tokio::test]

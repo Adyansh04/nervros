@@ -15,6 +15,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/OpenGoals.msg"
   "msg/RobotState.msg"
   "msg/StepPreview.msg"
+  "srv/Checkpoint.srv"
   "srv/DefineSkill.srv"
   "srv/ForgetSkill.srv"
   "srv/GetCatalog.srv"

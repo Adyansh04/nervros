@@ -1,6 +1,8 @@
-//! Nav2's motions as mission steps NervROS runs itself: walks, routes, turns, straight walks, waits
-//! and docking, for a robot whose executor has no skill of the name or that has no executor. They
-//! take the names an executor's skills would, so plans read the same either way.
+//! Nav2's motions as mission steps NervROS runs itself: walks, routes, turns, straight walks, waits,
+//! docking and following, for a robot whose executor has no skill of the name or that has no
+//! executor. They take the names an executor's skills would, so plans read the same either way.
+
+mod follow;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -14,11 +16,11 @@ use super::Nav2Config;
 use super::shapes::{self, Shapes};
 use crate::builtins::triple;
 use crate::integrations::{
-    Again, Control, Goals, NativeSkill, Spot, run_goal, stamped, stand_at, turns,
+    Again, Control, Failed, Goals, NativeSkill, Spot, run_goal, stamped, stand_at, turns,
 };
 use crate::mission::catalog::GO_TO_PLACE;
 use crate::places::Places;
-use crate::profile::Profile;
+use crate::profile::{Profile, WorldConfig};
 use crate::zones::Zones;
 
 /// The action that goes through poses without stopping, and its type.
@@ -31,6 +33,13 @@ const READ_WAIT: Duration = Duration::from_secs(3);
 const WALK_S: f64 = 240.0;
 const TURN_S: f64 = 60.0;
 const STRAIGHT_S: f64 = 60.0;
+/// The longest one step follows something, and how long it does unless told, s.
+const FOLLOW_S: f64 = 1800.0;
+const FOLLOW_USUAL_S: f64 = 600.0;
+/// Past its own time, a step that follows has this long to let go of the base, s.
+const FOLLOW_SPARE_S: f64 = 30.0;
+/// The last word of a step that follows, for one that ends with its target's walk.
+const IT_STOPS: &str = "it_stops";
 /// The longest straight walk one step takes, as executors' walks keep it.
 const STRAIGHT_MAX_M: f64 = 2.0;
 /// Points along a straight walk tested for a slow zone, after its start.
@@ -56,6 +65,7 @@ enum Kind {
     Wait,
     Dock,
     Undock,
+    Follow,
 }
 
 /// What the motions share.
@@ -100,6 +110,7 @@ impl Motions {
             Kind::TurnInPlace,
             Kind::WalkStraight,
             Kind::Wait,
+            Kind::Follow,
         ];
         if world {
             kinds.push(Kind::GoToTarget);
@@ -159,7 +170,7 @@ impl Motions {
         stamped(&self.profile.ros.map_frame, x, y, yaw)
     }
 
-    async fn walk(&self, pose: Value, ctl: &Control) -> Result<(), String> {
+    async fn walk(&self, pose: Value, ctl: &Control) -> Result<(), Failed> {
         self.clear_of_zones(&pose)?;
         let goal = json!({"pose": pose, "behavior_tree": ""});
         // Paused, the walk stops; resumed, it sets out for the same pose again.
@@ -168,21 +179,60 @@ impl Motions {
         self.send(types, goal, ctl, Some(&again)).await.map(|_| ())
     }
 
+    /// Walks through `places`, separated by commas, without stopping at them, and stops at the last.
+    async fn walk_route(&self, places: &str, ctl: &Control) -> Result<(), Failed> {
+        let (route, names) = self.route(places).await?;
+        let through: Vec<(f64, f64)> = route.iter().map(|&(x, y, _)| (x, y)).collect();
+        let _shown = self.show(&format!("through {names}"), &through);
+        // Nav2 ends a route at once when the robot already stands at its end, as a round
+        // does: such a route walks the rest first, then back to its end.
+        let (way, end) = match route.split_last() {
+            Some((&(x, y, yaw), rest))
+                if !rest.is_empty()
+                    && self
+                        .here()
+                        .is_some_and(|(hx, hy, _)| (x - hx).hypot(y - hy) < ROUND_M) =>
+            {
+                (rest.to_vec(), Some((x, y, yaw)))
+            }
+            _ => (route, None),
+        };
+        let poses: Vec<Value> = way
+            .into_iter()
+            .map(|(x, y, yaw)| self.pose(x, y, yaw))
+            .collect();
+        let goal = self.shapes.route(poses);
+        self.send(THROUGH_POSES, goal, ctl, Some(&route_left))
+            .await?;
+        if let Some((x, y, yaw)) = end {
+            self.walk(self.pose(x, y, yaw), ctl).await?;
+        }
+        Ok(())
+    }
+
     /// Walks to `goal` by the way the robot's route graph gives: through points along it, with
     /// Nav2's planner between them, so that the walk goes round what the graph does not know of and
     /// keeps Nav2's recoveries, which tracking the route's own path does not.
-    async fn walk_graph(&self, goal: Value, ctl: &Control) -> Result<(), String> {
+    async fn walk_graph(&self, goal: Value, ctl: &Control) -> Result<(), Failed> {
         self.clear_of_zones(&goal)?;
         let asked = json!({"goal": goal, "use_poses": true, "use_start": false});
         let types = ("compute_route", "nav2_msgs/action/ComputeRoute");
-        let route = self.send(types, asked, ctl, None).await?;
+        let route = self
+            .send(types, asked, ctl, None)
+            .await
+            .map_err(|failed| match failed {
+                // The route server aborts without a word while it has no lanes.
+                f if f == failed_with(0) => failed_with(NO_LANES),
+                f => f,
+            })?;
         let path = &route["path"];
         // A route's edges are the graph's, which Nav2's keep-out filter never sees.
         if let Some(zone) = self.crossed(path, &goal) {
             return Err(format!(
                 "the route graph's way there would {zone}: go with {GO_TO_PLACE}, which plans \
                  around it"
-            ));
+            )
+            .into());
         }
         let mut poses: Vec<Value> = along_lane(path)
             .into_iter()
@@ -259,7 +309,7 @@ impl Motions {
         goal: Value,
         ctl: &Control,
         again: Option<Again<'_>>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Failed> {
         let action = self.config.name(name);
         let types = (action.as_str(), action_type);
         ended(run_goal(self.robot.as_ref(), &self.goals, types, goal, ctl, again).await?)
@@ -303,11 +353,12 @@ impl Motions {
         ))
     }
 
-    /// The poses a route passes through: each a place or a room, in order, facing on along it.
-    async fn route(&self, names: &str) -> Result<Vec<(f64, f64, f64)>, String> {
+    /// The poses a route passes through, each a place or a room, in order, facing on along it; and
+    /// what the operator calls them.
+    async fn route(&self, names: &str) -> Result<(Vec<(f64, f64, f64)>, String), String> {
         let ctx = (&self.profile, self.places.as_ref(), self.robot.as_ref());
         let mut from = self.here().map(|(x, y, _)| (x, y));
-        let mut out = Vec::new();
+        let (mut out, mut called) = (Vec::new(), Vec::new());
         for name in names
             .split([',', ';'])
             .map(str::trim)
@@ -332,11 +383,12 @@ impl Motions {
                 .unwrap_or_else(|| from.map_or(0.0, |(fx, fy)| (spot.y - fy).atan2(spot.x - fx)));
             out.push((spot.x, spot.y, yaw));
             from = Some((spot.x, spot.y));
+            called.push(spot.what);
         }
         if out.is_empty() {
             return Err("the route names no places".to_owned());
         }
-        Ok(out)
+        Ok((out, called.join(", ")))
     }
 }
 
@@ -384,16 +436,37 @@ impl Drop for Shown<'_> {
 }
 
 /// A finished Nav2 goal: its result, or what went wrong in words.
-fn ended(r: GoalResult) -> Result<Value, String> {
+fn ended(r: GoalResult) -> Result<Value, Failed> {
     let msg = r.result["error_msg"].as_str().unwrap_or_default().trim();
     let code = r.result["error_code"].as_u64().unwrap_or(0);
-    match r.status {
-        GoalStatus::Succeeded if r.result["success"].as_bool() != Some(false) => Ok(r.result),
-        GoalStatus::Canceled => Err("Nav2 cancelled it".to_owned()),
-        _ if !msg.is_empty() => Err(format!("Nav2: {msg}")),
-        _ => Err(format!("Nav2: {}", error_words(code))),
+    let why = match r.status {
+        GoalStatus::Succeeded if r.result["success"].as_bool() != Some(false) => {
+            return Ok(r.result);
+        }
+        GoalStatus::Canceled => return Err("Nav2 cancelled it".into()),
+        _ if !msg.is_empty() => format!("Nav2: {msg}"),
+        _ => return Err(failed_with(code)),
+    };
+    Err(Failed {
+        why,
+        ..failed_with(code)
+    })
+}
+
+/// A failure with Nav2's `code`, 0 for none.
+fn failed_with(code: u64) -> Failed {
+    Failed {
+        why: format!("Nav2: {}", error_words(code)),
+        code: if code == 0 {
+            String::new()
+        } else {
+            format!("nav2:{code}")
+        },
     }
 }
+
+/// Nav2's code for a route server without a graph.
+const NO_LANES: u64 = 402;
 
 /// Nav2's error codes in words: the navigators pass on their planner's and controller's.
 fn error_words(code: u64) -> &'static str {
@@ -410,7 +483,7 @@ fn error_words(code: u64) -> &'static str {
         208 => "no path reaches it",
         703 | 723 => "something is in the way",
         724 => "it was asked for something it cannot do",
-        402 => "no route graph is loaded",
+        NO_LANES => "no route graph is loaded",
         403 => "the route graph has no node near the start or the goal",
         405 => "the route graph has no way there",
         901 => "no such dock",
@@ -421,6 +494,29 @@ fn error_words(code: u64) -> &'static str {
         906 => "it is docked but not charging",
         _ => "it failed",
     }
+}
+
+/// Whether the same walk again may help after `code`, and why.
+pub(crate) fn another_try(code: u64) -> Option<(bool, &'static str)> {
+    Some(match code {
+        204 | 206 => (
+            false,
+            "the goal itself is no place to stand: choose another",
+        ),
+        208 | 405 => (false, "the way is blocked: clear it, or go another way"),
+        NO_LANES => (
+            false,
+            "the route server has no lanes yet: it gets them with the world model's next save",
+        ),
+        203 | 205 => (
+            false,
+            "the robot stands where Nav2 cannot start: step clear, or localise",
+        ),
+        703 | 723 => (false, "something is in the way"),
+        104..=107 | 207 | 404 | 701 | 721 => (true, "it was slow or stuck, not shut out"),
+        102 | 202 | 401 | 702 | 722 => (true, "once the robot knows where it is again"),
+        _ => return None,
+    })
 }
 
 fn number(args: &BTreeMap<String, String>, name: &str) -> Result<f64, String> {
@@ -554,12 +650,43 @@ impl NativeSkill for Native {
                 base,
                 60.0,
             ),
+            Kind::Follow => {
+                let usual = self.shared.config.follow.distance_m;
+                (
+                    "Follow",
+                    "Walk behind something that moves, a person or a thing, and stay a set distance \
+                     from it. It stands when the target stands and looks for one it has lost. For \
+                     \"follow me\" the target is person. To go to something that stands still, go \
+                     to it.",
+                    json!([
+                        {"name": "target", "type": "string",
+                         "description": "What to follow: what it is in plain words, such as person or cart; its id in the world model; or a TF frame that tracks it."},
+                        {"name": "distance_m", "type": "string", "format": "number", "min": 0.6, "max": 5.0,
+                         "default": usual.to_string(),
+                         "description": format!("How far to stay from it, in metres; {usual} unless the operator says.")},
+                        {"name": "seconds", "type": "string", "format": "number", "min": 5, "max": FOLLOW_S,
+                         "default": FOLLOW_USUAL_S.to_string(),
+                         "description": format!("For how long at most, in seconds; {FOLLOW_USUAL_S} unless the operator says.")},
+                        {"name": "until", "type": "string", "enum": ["told", IT_STOPS],
+                         "description": "told: until the operator stops the robot or the time is over; it_stops: also once the target has walked and then stood still for a while"},
+                    ]),
+                    json!([{"name": "target_at", "type": "string",
+                            "description": "Where on the map the target was last seen, x;y in metres."}]),
+                    json!([]),
+                    base,
+                    FOLLOW_S + FOLLOW_SPARE_S,
+                )
+            }
         };
-        json!({
+        let mut skill = json!({
             "name": name, "description": description, "args": args, "outputs": outputs,
             "requires": [], "effects": effects, "resources": resources, "risk": "motion",
             "idempotent": false, "max_duration_s": max, "template": name, "native": "Nav2",
-        })
+        });
+        if matches!(self.kind, Kind::Wait | Kind::Follow) {
+            skill["lasts"] = json!("seconds");
+        }
+        skill
     }
 
     fn needs(&self) -> Vec<String> {
@@ -573,7 +700,27 @@ impl NativeSkill for Native {
             Kind::Wait => Vec::new(),
             Kind::Dock => vec![name("dock_robot")],
             Kind::Undock => vec![name("undock_robot")],
+            Kind::Follow => vec![name("navigate_to_pose"), name("spin")],
         }
+    }
+
+    async fn check(&self, args: &BTreeMap<String, String>) -> Option<String> {
+        if self.kind != Kind::Follow {
+            return None;
+        }
+        let m = &self.shared;
+        let target = args.get("target").map_or("", |v| v.trim());
+        if m.has_frame(target) {
+            return None;
+        }
+        let service = match m.tracker(target) {
+            Ok(tracker) => &tracker.service,
+            Err(why) => return Some(why),
+        };
+        let types = WorldConfig::TRACK_TYPE;
+        let there = m.robot.service_available(service, types, READ_WAIT).await;
+        (!there)
+            .then(|| format!("{service} is not running, so nothing can keep `{target}` in sight"))
     }
 
     async fn preview(&self, args: &BTreeMap<String, String>) -> Option<Value> {
@@ -600,15 +747,17 @@ impl NativeSkill for Native {
                 (Some(at), Vec::new(), note)
             }
             Kind::WalkRoute => {
-                let route = m.route(arg("places")).await.ok()?;
-                let note = format!(
-                    "goes through {} without stopping; Nav2 plans the way between",
-                    arg("places")
-                );
+                let (route, names) = m.route(arg("places")).await.ok()?;
+                let note =
+                    format!("goes through {names} without stopping; Nav2 plans the way between");
                 (route.last().copied(), route, note)
             }
             Kind::Wait => (None, Vec::new(), format!("waits {} s", arg("seconds"))),
             Kind::Dock => (None, Vec::new(), format!("docks at {}", arg("dock"))),
+            Kind::Follow => {
+                let note = format!("follows {} at {} m", arg("target"), arg("distance_m"));
+                (None, Vec::new(), note)
+            }
             _ => return None,
         };
         let map = &m.profile.ros.map_frame;
@@ -624,7 +773,7 @@ impl NativeSkill for Native {
         &self,
         args: &BTreeMap<String, String>,
         ctl: &Control,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<BTreeMap<String, String>, Failed> {
         let m = &self.shared;
         let arg = |name: &str| args.get(name).map_or("", |v| v.trim());
         let none = BTreeMap::new();
@@ -650,30 +799,7 @@ impl NativeSkill for Native {
                 Ok(BTreeMap::from([("target_id".to_owned(), id)]))
             }
             Kind::WalkRoute => {
-                let route = m.route(arg("places")).await?;
-                let through: Vec<(f64, f64)> = route.iter().map(|&(x, y, _)| (x, y)).collect();
-                let _shown = m.show(&format!("through {}", arg("places")), &through);
-                // Nav2 ends a route at once when the robot already stands at its end, as a round
-                // does: such a route walks the rest first, then back to its end.
-                let (way, end) = match route.split_last() {
-                    Some((&(x, y, yaw), rest))
-                        if !rest.is_empty()
-                            && m.here()
-                                .is_some_and(|(hx, hy, _)| (x - hx).hypot(y - hy) < ROUND_M) =>
-                    {
-                        (rest.to_vec(), Some((x, y, yaw)))
-                    }
-                    _ => (route, None),
-                };
-                let poses: Vec<Value> = way
-                    .into_iter()
-                    .map(|(x, y, yaw)| m.pose(x, y, yaw))
-                    .collect();
-                let goal = m.shapes.route(poses);
-                m.send(THROUGH_POSES, goal, ctl, Some(&route_left)).await?;
-                if let Some((x, y, yaw)) = end {
-                    m.walk(m.pose(x, y, yaw), ctl).await?;
-                }
+                m.walk_route(arg("places"), ctl).await?;
                 Ok(none)
             }
             Kind::TurnInPlace => {
@@ -699,9 +825,8 @@ impl NativeSkill for Native {
             }
             Kind::Wait => {
                 let seconds = number(args, "seconds")?.clamp(0.0, 600.0);
-                wait(Duration::from_secs_f64(seconds), ctl)
-                    .await
-                    .map(|()| none)
+                wait(Duration::from_secs_f64(seconds), ctl).await?;
+                Ok(none)
             }
             // Paused, the docking stops; resumed, it starts again, as a walk does.
             Kind::Dock => {
@@ -718,6 +843,19 @@ impl NativeSkill for Native {
                 m.send(types, goal, ctl, Some(&same_again))
                     .await
                     .map(|_| none)
+            }
+            Kind::Follow => {
+                let wanted = follow::Wanted {
+                    target: arg("target"),
+                    distance_m: number(args, "distance_m")?,
+                    seconds: number(args, "seconds")?.clamp(0.0, FOLLOW_S),
+                    until_it_stops: arg("until") == IT_STOPS,
+                };
+                let seen = m.follow(wanted, ctl).await?;
+                Ok(seen
+                    .map(|(x, y)| ("target_at".to_owned(), format!("{x:.1};{y:.1}")))
+                    .into_iter()
+                    .collect())
             }
         }
     }
@@ -876,23 +1014,25 @@ mod tests {
             status: GoalStatus::Aborted,
             result,
         };
+        let failed = ended(aborted(json!({"error_code": 208, "error_msg": ""}))).unwrap_err();
+        assert_eq!(failed.why, "Nav2: no path reaches it");
+        assert_eq!(failed.code, "nav2:208");
         assert_eq!(
-            ended(aborted(json!({"error_code": 208, "error_msg": ""}))),
-            Err("Nav2: no path reaches it".to_owned())
+            crate::integrations::another_try(&failed.code).map(|(helps, _)| helps),
+            Some(false)
         );
+        let occupied = json!({"error_code": 208, "error_msg": "Goal occupied"});
         assert_eq!(
-            ended(aborted(
-                json!({"error_code": 208, "error_msg": "Goal occupied"})
-            )),
-            Err("Nav2: Goal occupied".to_owned())
+            ended(aborted(occupied)).unwrap_err().why,
+            "Nav2: Goal occupied"
         );
         let docked_not_charging = GoalResult {
             status: GoalStatus::Succeeded,
             result: json!({"success": false, "error_code": 906, "error_msg": ""}),
         };
         assert_eq!(
-            ended(docked_not_charging),
-            Err("Nav2: it is docked but not charging".to_owned())
+            ended(docked_not_charging).unwrap_err().why,
+            "Nav2: it is docked but not charging"
         );
     }
 
@@ -937,11 +1077,17 @@ mod tests {
             .iter()
             .map(|x| json!({"pose": {"position": {"x": x, "y": 0.0}}}))
             .collect();
+        // Without lanes the route server aborts, and leaves its error code at 0.
+        let status = if poses.is_empty() {
+            GoalStatus::Aborted
+        } else {
+            GoalStatus::Succeeded
+        };
         let fake = Arc::new(
             nervros_ros::fake::FakeRobot::new()
                 .with_action("/compute_route", move |_| nervros_ros::fake::ScriptedRun {
                     result: Ok(GoalResult {
-                        status: GoalStatus::Succeeded,
+                        status,
                         result: json!({"path": {"poses": poses.clone()}, "error_code": 0}),
                     }),
                     ..Default::default()
@@ -1018,8 +1164,21 @@ mod tests {
             .run(&args, &Control { stop, paused })
             .await
             .unwrap_err();
-        assert!(why.contains("wet floor"), "{why}");
+        assert!(why.why.contains("wet floor"), "{why:?}");
         assert_eq!(sent(&fake), ["/compute_route"]);
+    }
+
+    #[tokio::test]
+    async fn a_route_server_without_lanes_is_said_to_have_none() {
+        let (walk, _fake) = along_the_graph(&[], before_and_after()[0]);
+        let (_stop, stop) = tokio::sync::watch::channel(false);
+        let (_pause, paused) = tokio::sync::watch::channel(false);
+        let args = BTreeMap::from([("target".to_owned(), "far".to_owned())]);
+        let failed = walk.run(&args, &Control { stop, paused }).await;
+        assert_eq!(failed, Err(failed_with(NO_LANES)));
+        assert_eq!(failed_with(NO_LANES).code, "nav2:402");
+        let (helps, why) = another_try(NO_LANES).unwrap();
+        assert!(!helps && why.contains("no lanes yet"), "{why}");
     }
 
     #[tokio::test]

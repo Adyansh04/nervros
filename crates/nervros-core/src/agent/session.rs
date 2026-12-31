@@ -24,14 +24,17 @@ mod config;
 mod event;
 #[cfg(test)]
 mod tests;
+mod toolset;
 mod turn;
 mod window;
 
 use actor::actor;
 use approval::Asked;
+pub(super) use approval::is_yes;
 pub use approval::{Unanswered, take_unanswered};
 pub use config::{EVENT_BACKLOG, PULSE_PERIOD, Pulse, SessionConfig};
 pub use event::{Command, Event, NotApproved, is_stop_word, only_pause_word, pause_word};
+pub(crate) use toolset::FIND_TOOL;
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
@@ -63,6 +66,8 @@ struct Shared {
     allowed: Mutex<HashSet<String>>,
     /// Requests waiting on the operator, by approval id, as `pending_file` keeps them.
     waiting: Mutex<BTreeMap<u64, Unanswered>>,
+    /// What the operator said to change, from an approval to the call that asked for it.
+    changed: Mutex<String>,
     guard: Arc<Guard>,
     /// The robot's stop: always allowed, whoever asks and however busy the turn.
     stop: Option<Arc<dyn Tool>>,
@@ -191,6 +196,7 @@ impl Session {
             waited_ms: AtomicU64::new(0),
             allowed: Mutex::default(),
             waiting: Mutex::default(),
+            changed: Mutex::default(),
             guard,
             stop,
             to_save,

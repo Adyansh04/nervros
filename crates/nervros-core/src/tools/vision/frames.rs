@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use nervros_ros::{Frame, RobotPort};
 use serde_json::{Value, json};
 
-use super::{Detections, parse_detections};
+use super::{Detections, Instance, parse_detections};
 use crate::profile::{CameraConfig, LookConfig, TopicRef};
 
 /// The most one camera's kept frames may hold, bytes: a 640x480 colour camera at 30 Hz keeps 7 s
@@ -141,6 +141,8 @@ pub struct Camera {
     pub(crate) max_age: Duration,
     /// The service asked for new detections when the newest are older.
     pub(crate) refresh: Option<String>,
+    /// What the world model calls the robot whose camera it is.
+    pub(crate) asker: String,
     /// At most this many marks, the surest first: a mark's number means one thing in every tool.
     pub(crate) max_marks: usize,
 }
@@ -209,8 +211,8 @@ impl Camera {
             let mut look = std::pin::pin!(self.ask_to_look(robot, service));
             loop {
                 let there = self.matched(robot, topic, &shown(), Duration::ZERO).await;
-                if let Ok((dets, frame, age)) = there {
-                    return (dets, frame, age, None);
+                if let Ok(there) = there {
+                    return self.surest(there);
                 }
                 tokio::select! {
                     looked = &mut look => {
@@ -231,7 +233,7 @@ impl Camera {
             // A detector may publish less often than any fixed wait; detections older than
             // max_age are refused anyway.
             let missed = match self.matched(robot, topic, &newest, self.max_age).await {
-                Ok((dets, frame, age)) => return (dets, frame, age, None),
+                Ok(there) => return self.surest(there),
                 Err(missed) => missed,
             };
             if !missed.may_pass || tokio::time::Instant::now() >= deadline {
@@ -241,8 +243,34 @@ impl Camera {
         }
     }
 
-    /// The newest detections and the kept frame they were cut from, with that frame's age against
-    /// `newest`, waiting up to `wait` for a first message.
+    /// As many of the detections as get a mark, the surest.
+    fn surest(
+        &self,
+        (mut dets, frame, age): (Detections, Arc<Frame>, f64),
+    ) -> (Detections, Arc<Frame>, f64, Option<String>) {
+        dets.instances.truncate(self.max_marks);
+        (dets, frame, age, None)
+    }
+
+    /// The newest frame its detector has looked through, with all that it found there.
+    ///
+    /// # Errors
+    ///
+    /// Why there is none of late.
+    pub(crate) async fn looked_through(
+        &self,
+        robot: &dyn RobotPort,
+    ) -> Result<(Arc<Frame>, Vec<Instance>), String> {
+        let topic = self.config.detections.as_ref();
+        let topic = topic.ok_or_else(|| format!("the {} camera has no detector", self.name))?;
+        let newest = self.newest()?;
+        let found = self.matched(robot, topic, &newest, Duration::ZERO).await;
+        let (dets, frame, _) = found.map_err(|missed| missed.why)?;
+        Ok((frame, dets.instances))
+    }
+
+    /// The newest detections, the surest first, and the kept frame they were cut from, with that
+    /// frame's age against `newest`, waiting up to `wait` for a first message.
     async fn matched(
         &self,
         robot: &dyn RobotPort,
@@ -277,7 +305,6 @@ impl Camera {
             Missed::for_now("the frame the detections came from is no longer kept".to_owned())
         })?;
         dets.instances.sort_by(|a, b| b.score.total_cmp(&a.score));
-        dets.instances.truncate(self.max_marks);
         Ok((dets, frame, age))
     }
 
@@ -285,7 +312,7 @@ impl Camera {
     /// detector's answers to the frames it takes are out before this returns.
     async fn ask_to_look(&self, robot: &dyn RobotPort, service: &str) -> Result<(), String> {
         let request = json!({
-            "robot": "",
+            "robot": self.asker,
             "cameras": [self.name],
             "also": [],
             "save": false,
@@ -342,13 +369,15 @@ fn keep(
 pub struct Cameras(Vec<Camera>);
 
 impl Cameras {
-    /// Starts keeping frames of every camera. Must be called inside a tokio runtime.
+    /// Starts keeping frames of every camera of the robot the world model calls `asker`. Must be
+    /// called inside a tokio runtime.
     ///
     /// # Errors
     ///
     /// An image subscription could not be created.
     pub fn start(
         look: &LookConfig,
+        asker: &str,
         robot: &Arc<dyn RobotPort>,
     ) -> Result<Arc<Self>, nervros_ros::RosError> {
         let mut cameras = Vec::new();
@@ -366,6 +395,7 @@ impl Cameras {
                 detected,
                 max_age: look.max_age,
                 refresh: look.refresh.clone(),
+                asker: asker.to_owned(),
                 max_marks: look.max_marks,
             });
         }

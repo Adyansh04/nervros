@@ -41,7 +41,7 @@ pub(super) async fn zones(rec: RecordingStream, zones: Arc<Zones>, layer: Layer)
         }
         let version = *changes.borrow();
         if last != Some(version) {
-            draw_zones(&rec, &layer.path, &zones.all(), &mut drawn);
+            draw_zones(&rec, &layer.path, &zones.in_force(), &mut drawn);
             last = Some(version);
         }
     }

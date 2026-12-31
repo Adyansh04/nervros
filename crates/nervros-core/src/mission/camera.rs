@@ -394,7 +394,7 @@ mod tests {
             "image = \"/camera\"\ndetections = { topic = \"/masks\", type = \"canopy_msgs/msg/InstanceMaskArray\" }\n",
         )
         .unwrap();
-        let cameras = Cameras::start(&look, &robot).unwrap();
+        let cameras = Cameras::start(&look, "", &robot).unwrap();
         tokio::task::yield_now().await;
         let snapshots = Arc::new(SnapshotStore::default());
         let vision = Vision {

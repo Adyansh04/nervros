@@ -18,7 +18,8 @@ impl NativeSkill for Counting {
             "name": self.name, "description": "a test motion",
             "args": [{"name": "how", "type": "string"}],
             "outputs": [{"name": "said", "type": "string"}],
-            "resources": ["base"], "max_duration_s": 30.0, "template": self.name,
+            "resources": ["base"], "max_duration_s": f64::max(30.0, self.secs + 1.0),
+            "template": self.name,
         })
     }
 
@@ -31,14 +32,14 @@ impl NativeSkill for Counting {
         &self,
         args: &BTreeMap<String, String>,
         ctl: &Control,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<BTreeMap<String, String>, crate::integrations::Failed> {
         let n = self.runs.fetch_add(1, Ordering::SeqCst);
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs_f64(self.secs)) => {}
-            () = ctl.until_stopped() => return Err("stopped".to_owned()),
+            () = ctl.until_stopped() => return Err("stopped".into()),
         }
         if n < self.fails {
-            return Err(format!("failed run {n}"));
+            return Err(format!("failed run {n}").into());
         }
         Ok(BTreeMap::from([(
             "said".to_owned(),
@@ -101,6 +102,51 @@ fn a_tree_nervros_wrote_reads_as_its_steps_and_their_wrappers() {
         steps[0].xml
     );
     assert_eq!(steps[1].args["how"], "{s1_said}");
+}
+
+/// A mission of one native step with a checkpoint after it, and a retry.
+const CHECKED: &str = r#"<root BTCPP_format="4" main_tree_to_execute="Mission">
+  <BehaviorTree ID="Mission">
+    <Sequence name="mission">
+      <RetryUntilSuccessful num_attempts="2"><Sequence name="checked_s1"><Timeout msec="5000"><SubTree ID="Walk" name="s1_Walk" how="slowly" said="{s1_said}"/></Timeout><Checkpoint name="check_s1" step="s1"/></Sequence></RetryUntilSuccessful>
+    </Sequence>
+  </BehaviorTree>
+</root>"#;
+
+#[tokio::test]
+async fn a_native_step_that_did_not_do_its_work_runs_again_and_then_fails() {
+    let walk = native("Walk", 0, 0.0);
+    let c = composite(vec![Arc::clone(&walk) as Arc<dyn NativeSkill>]);
+    assert!(parse(CHECKED).unwrap()[0].checked);
+    let goal = json!({"mission_id": "m1", "tree_xml": CHECKED, "tree_sha256": sha(CHECKED)});
+    let mut mission = c
+        .send_goal(EXECUTE, EXECUTE_TYPE, goal, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let answer = |verdict: u8| {
+        let request = json!({"mission_id": "m1", "step_id": "s1", "verdict": verdict,
+                             "reason": "it stands 2 m short"});
+        c.call(CHECKPOINT, "", request, Duration::from_secs(1))
+    };
+    let mut asked = 0;
+    while let Some(feedback) = mission.feedback.recv().await {
+        let event = &feedback["events"][0];
+        if event["name"] == "check_s1" && event["status"] == 1 {
+            asked += 1;
+            assert_eq!(feedback["outputs_json"], r#"{"s1_said":"slowly done"}"#);
+            assert_eq!(answer(1).await.unwrap()["ok"], true);
+        }
+    }
+    let ended = mission.result.await.unwrap().unwrap().result;
+    assert_eq!((asked, walk.runs.load(Ordering::SeqCst)), (2, 2));
+    assert_eq!(ended["outcome"], json!(OUTCOME_FAILURE));
+    assert_eq!(ended["failed_step_id"], "s1");
+    assert_eq!(ended["failure_reason"], "it stands 2 m short");
+    assert_eq!(
+        answer(0).await.unwrap()["ok"],
+        false,
+        "nobody waits any more"
+    );
 }
 
 #[test]
@@ -230,11 +276,19 @@ async fn run(c: &Composite, tree: &str) -> (Value, Vec<Value>) {
         .unwrap();
     let Goal {
         mut feedback,
-        result,
+        mut result,
         ..
     } = goal;
-    let result = result.await.unwrap().unwrap().result;
     let mut events = Vec::new();
+    // Read as it comes: a long mission's feedback fills its channel.
+    let result = loop {
+        tokio::select! {
+            r = &mut result => break r.unwrap().unwrap().result,
+            Some(fb) = feedback.recv() => {
+                events.extend(fb["events"].as_array().cloned().unwrap_or_default());
+            }
+        }
+    };
     while let Ok(fb) = feedback.try_recv() {
         events.extend(fb["events"].as_array().cloned().unwrap_or_default());
     }
@@ -304,6 +358,39 @@ async fn a_stop_ends_a_native_step_as_cancelled_and_the_state_names_the_mission(
         .await
         .unwrap();
     assert_eq!(idle["mission_id"], "");
+}
+
+#[test]
+fn the_executors_feedback_carries_what_was_handed_on_before_its_stretch() {
+    let Value::Object(before) = json!({"s1_target_id": "O17"}) else {
+        unreachable!()
+    };
+    let fb = json!({"elapsed_s": 2.0, "outputs_json": r#"{"s2_object_id": "mug_4"}"#});
+    let passed = passed_on(fb, 10.0, &before);
+    assert_eq!(passed["elapsed_s"], 12.0);
+    let all: Value = serde_json::from_str(passed["outputs_json"].as_str().unwrap()).unwrap();
+    assert_eq!(all, json!({"s1_target_id": "O17", "s2_object_id": "mug_4"}));
+    let first = json!({"elapsed_s": 1.0});
+    assert_eq!(passed_on(first.clone(), 0.0, &Map::new()), first);
+}
+
+#[tokio::test]
+async fn a_skill_that_needs_no_checkpoint_gets_none() {
+    let skill = |name: &str, checkpoint: Value| json!({"name": name, "template": name, "max_duration_s": 30.0, "checkpoint": checkpoint});
+    let catalog = json!({"catalog_version": "v1", "skills": [
+        skill("Pick", Value::Null), skill("Wave", json!(false))]});
+    let robot = FakeRobot::new().with_service("/x/get_catalog", move |_| {
+        Ok(json!({"catalog_json": catalog.to_string()}))
+    });
+    let real = MissionConfig {
+        checkpoint: Some("/x/checkpoint".to_owned()),
+        ..real_config()
+    };
+    let c = Composite::new(Arc::new(robot), Some(real), Vec::new());
+    let reply = c.call(CATALOG, "", json!({}), CALL_WAIT).await.unwrap();
+    let served: Value = serde_json::from_str(reply["catalog_json"].as_str().unwrap()).unwrap();
+    assert_eq!(served["skills"][0]["checkpoint"], true);
+    assert_eq!(served["skills"][1]["checkpoint"], false);
 }
 
 #[tokio::test]
@@ -476,7 +563,6 @@ async fn a_native_walk_borrows_the_base_from_the_executor_and_gives_it_back() {
 </root>"#;
     let (result, _) = run(&c, tree).await;
     assert_eq!(result["outcome"], 0, "{result}");
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let asked: Vec<(Value, Value)> = lends
         .lock()
         .unwrap()
@@ -489,7 +575,7 @@ async fn a_native_walk_borrows_the_base_from_the_executor_and_gives_it_back() {
             (json!(true), json!(["base"])),
             (json!(false), json!(["base"]))
         ],
-        "borrowed for the walk, and given back"
+        "borrowed for the walk, and back before the mission goes on"
     );
     kept.store(true, Ordering::SeqCst);
     let (result, _) = run(&c, tree).await;
@@ -505,6 +591,141 @@ async fn a_native_walk_borrows_the_base_from_the_executor_and_gives_it_back() {
         walk.runs.load(Ordering::SeqCst),
         1,
         "no walk without the base"
+    );
+}
+
+/// The composite over an executor that lends the base for `lends` requests and then no more, with
+/// a walk of 65 s; and the requests it had.
+fn lending(lends: usize) -> (Composite, Arc<std::sync::Mutex<Vec<bool>>>) {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let heard = Arc::clone(&asked);
+    let catalog = json!({"catalog_version": "v1", "skills": []});
+    let robot = FakeRobot::new()
+        .with_topic("/x/robot_state", free_state())
+        .with_service("/x/get_catalog", move |_| {
+            Ok(json!({"catalog_json": catalog.to_string()}))
+        })
+        .with_service("/x/lend", move |r| {
+            let mut heard = heard.lock().unwrap();
+            heard.push(r["lend"] == true);
+            Ok(json!({"granted": heard.len() <= lends, "reason": "the robot has fallen"}))
+        });
+    let mut real = real_config();
+    real.lend = Some("/x/lend".to_owned());
+    let walk = native("Walk", 0, 65.0);
+    (
+        Composite::new(Arc::new(robot), Some(real), vec![walk]),
+        asked,
+    )
+}
+
+const LONG_WALK: &str = r#"<root BTCPP_format="4" main_tree_to_execute="Mission">
+  <BehaviorTree ID="Mission">
+    <Sequence name="mission">
+      <SubTree ID="Walk" name="s1_Walk" how="slowly" said="{s1_said}"/>
+    </Sequence>
+  </BehaviorTree>
+</root>"#;
+
+#[tokio::test(start_paused = true)]
+async fn a_long_native_walk_keeps_the_base_lent() {
+    let (c, asked) = lending(usize::MAX);
+    let (result, _) = run(&c, LONG_WALK).await;
+    assert_eq!(result["outcome"], 0, "{result}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(*asked.lock().unwrap(), [true, true, true, false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_base_the_executor_takes_back_ends_the_walk() {
+    let (c, asked) = lending(1);
+    let (result, _) = run(&c, LONG_WALK).await;
+    assert_eq!(result["outcome"], OUTCOME_CANCELED, "{result}");
+    let why = result["failure_reason"].as_str().unwrap();
+    assert!(
+        why.contains("took the base back: the robot has fallen"),
+        "{why}"
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(*asked.lock().unwrap(), [true, true, false]);
+}
+
+/// A walk that never arrives, whose server takes 200 ms to let go of its goal.
+struct Endless {
+    robot: Arc<FakeRobot>,
+    goals: Arc<Goals>,
+}
+
+/// Keeps a goal open for a while after it was dropped, as a slow cancel does.
+struct LetsGoLate(Option<crate::integrations::Tracked>);
+
+impl Drop for LetsGoLate {
+    fn drop(&mut self) {
+        let open = self.0.take();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(open);
+        });
+    }
+}
+
+#[async_trait]
+impl NativeSkill for Endless {
+    fn skill(&self) -> Value {
+        json!({"name": "Walk", "description": "never arrives", "args": [{"name": "how"}],
+               "resources": ["base"], "max_duration_s": 0.2, "template": "Walk"})
+    }
+
+    async fn run(
+        &self,
+        _args: &BTreeMap<String, String>,
+        _ctl: &Control,
+    ) -> Result<BTreeMap<String, String>, crate::integrations::Failed> {
+        let goal = self.robot.send_goal("/walk", "t", json!({}), CALL_WAIT);
+        let goal = goal.await.unwrap();
+        let _open = LetsGoLate(Some(self.goals.track("/walk", &goal)));
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_walk_that_ran_out_of_time_keeps_the_base_until_its_goal_has_ended() {
+    let goals = Arc::new(Goals::default());
+    let still_open = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (asked, open) = (Arc::clone(&still_open), Arc::clone(&goals));
+    let catalog = json!({"catalog_version": "v1", "skills": []});
+    let robot = FakeRobot::new()
+        .with_topic("/x/robot_state", free_state())
+        .with_service("/x/get_catalog", move |_| {
+            Ok(json!({"catalog_json": catalog.to_string()}))
+        })
+        .with_action("/walk", |_| nervros_ros::fake::ScriptedRun {
+            step: Duration::from_hours(1),
+            ..nervros_ros::fake::ScriptedRun::default()
+        })
+        .with_service("/x/lend", move |r| {
+            if r["lend"] == false {
+                asked.lock().unwrap().push(open.open().len());
+            }
+            Ok(json!({"granted": true}))
+        });
+    let robot = Arc::new(robot);
+    let real = MissionConfig {
+        lend: Some("/x/lend".to_owned()),
+        ..real_config()
+    };
+    let walk = Arc::new(Endless {
+        robot: Arc::clone(&robot),
+        goals: Arc::clone(&goals),
+    });
+    let c = Composite::new(robot, Some(real), vec![walk]).with_goals(goals);
+    let tree = LONG_WALK.replace(r#" said="{s1_said}""#, "");
+    let (result, _) = run(&c, &tree).await;
+    assert_eq!(result["outcome"], OUTCOME_TIMEOUT, "{result}");
+    assert_eq!(
+        *still_open.lock().unwrap(),
+        [0],
+        "given back after the goal"
     );
 }
 

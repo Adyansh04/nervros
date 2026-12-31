@@ -119,11 +119,102 @@ pub(crate) fn tint(img: &mut RgbImage, inst: &Instance, colour: [u8; 3]) {
     }
 }
 
-/// Draws the marks: a tinted mask where there is one, a box outline, and a numbered badge.
+/// Whether a region covers a pixel: its mask, or its box where it has none.
+pub(crate) fn inside(region: &Instance, x: u32, y: u32) -> bool {
+    let (bx, by, bw, bh) = region.bbox;
+    if x < bx || y < by || x >= bx.saturating_add(bw) || y >= by.saturating_add(bh) {
+        return false;
+    }
+    region
+        .mask
+        .as_ref()
+        .is_none_or(|m| m[((y - by) * bw + (x - bx)) as usize] != 0)
+}
+
+/// Pixels on a region's edge: inside, with a pixel one or two away along a row or a column that
+/// is not. Eight looks a pixel rather than the 25 of the whole square, for the same outline.
+fn edge(region: &Instance, x: u32, y: u32) -> bool {
+    const AROUND: [(i64, i64); 8] = [
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-2, 0),
+        (2, 0),
+        (0, -2),
+        (0, 2),
+    ];
+    AROUND.iter().any(|(dx, dy)| {
+        match (
+            u32::try_from(i64::from(x) + dx),
+            u32::try_from(i64::from(y) + dy),
+        ) {
+            (Ok(nx), Ok(ny)) => !inside(region, nx, ny),
+            _ => true,
+        }
+    })
+}
+
+/// Draws a region's edge, two pixels wide, and gives back its topmost pixel. What it covers keeps its own
+/// colour, which a model may be asked for.
+pub(crate) fn outline(
+    img: &mut RgbImage,
+    region: &Instance,
+    colour: [u8; 3],
+) -> Option<(u32, u32)> {
+    let (bx, by, bw, bh) = region.bbox;
+    let mut top = None;
+    for y in by..by.saturating_add(bh).min(img.height()) {
+        for x in bx..bx.saturating_add(bw).min(img.width()) {
+            if inside(region, x, y) {
+                top.get_or_insert((x, y));
+                if edge(region, x, y) {
+                    img.put_pixel(x, y, Rgb(colour));
+                }
+            }
+        }
+    }
+    top
+}
+
+/// Makes what a region covers unrecognisable: every block of the image it reaches into takes one colour, its
+/// mean, so that the blocks at its edge hide a rim round it as well.
+pub(crate) fn blur(img: &mut RgbImage, region: &Instance) {
+    let (bx, by, bw, bh) = region.bbox;
+    // An eighth of somebody standing is about as much as their head.
+    let block = (bw.max(bh) / 8).max(12);
+    let right = bx.saturating_add(bw).min(img.width());
+    let bottom = by.saturating_add(bh).min(img.height());
+    for y0 in (by - by % block..bottom).step_by(block as usize) {
+        for x0 in (bx - bx % block..right).step_by(block as usize) {
+            let xs = x0..(x0 + block).min(img.width());
+            let ys = y0..(y0 + block).min(img.height());
+            let pixels = || ys.clone().flat_map(|y| xs.clone().map(move |x| (x, y)));
+            if !pixels().any(|(x, y)| inside(region, x, y)) {
+                continue;
+            }
+            let count = (xs.len() * ys.len()) as u64;
+            let sums = pixels().fold([0_u64; 3], |mut sums, (x, y)| {
+                for (sum, channel) in sums.iter_mut().zip(img.get_pixel(x, y).0) {
+                    *sum += u64::from(channel);
+                }
+                sums
+            });
+            let mean = Rgb(sums.map(|sum| u8::try_from(sum / count).unwrap_or(u8::MAX)));
+            for (x, y) in pixels() {
+                img.put_pixel(x, y, mean);
+            }
+        }
+    }
+}
+
+/// Draws the marks: the edge of its mask where there is one, a box, and a numbered badge.
 pub fn draw_marks(img: &mut RgbImage, instances: &[Instance]) {
     for (i, inst) in instances.iter().enumerate() {
         let colour = PALETTE[i % PALETTE.len()];
-        tint(img, inst, colour);
+        if inst.mask.is_some() {
+            outline(img, inst, colour);
+        }
         let (bx, by, bw, bh) = inst.bbox;
         let (left, top) = (i64::from(bx), i64::from(by));
         // Drawn within the image only, however large the box.

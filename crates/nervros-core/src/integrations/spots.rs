@@ -83,7 +83,7 @@ pub(crate) async fn stand_at(
     let (profile, _, robot) = known;
     let service = profile.world.as_ref().and_then(|w| w.approach.as_deref());
     let approach = match service {
-        Some(service) => approach(robot, service, &thing.id).await,
+        Some(service) => approach(robot, service, profile.named_to_world(), &thing.id).await,
         None => None,
     };
     let (x, y, yaw) = match (approach, thing.reach_m) {
@@ -100,10 +100,27 @@ pub(crate) async fn stand_at(
     Ok(Spot { x, y, yaw, what })
 }
 
-/// Where the world model says a robot can stand for room or object `id`, facing it; `None` when it
-/// knows no such spot or does not answer.
-async fn approach(robot: &dyn RobotPort, service: &str, id: &str) -> Option<(f64, f64, f64)> {
-    let request = json!({"target": id, "room": "", "standoff": 0.0});
+/// Where the world model has the robot stand for the room `id`: for one it cannot stand in, a spot
+/// before it; `None` when it knows none.
+pub(crate) async fn before(
+    profile: &Profile,
+    robot: &dyn RobotPort,
+    id: &str,
+) -> Option<(f64, f64)> {
+    let service = profile.world.as_ref()?.approach.as_deref()?;
+    let (x, y, _) = approach(robot, service, profile.named_to_world(), id).await?;
+    Some((x, y))
+}
+
+/// Where the world model says the robot it calls `asker` can stand for room or object `id`, facing
+/// it; `None` when it knows no such spot or does not answer.
+async fn approach(
+    robot: &dyn RobotPort,
+    service: &str,
+    asker: &str,
+    id: &str,
+) -> Option<(f64, f64, f64)> {
+    let request = json!({"target": id, "room": "", "standoff": 0.0, "robot": asker});
     match robot
         .call(service, WorldConfig::APPROACH_TYPE, request, READ_WAIT)
         .await
@@ -326,6 +343,19 @@ mod tests {
         let table = json!({"object": "O1"});
         assert_eq!(stand(APPROACH, room).await, Ok((4.0, 5.0, None)));
         assert_eq!(stand(APPROACH, table).await, Ok((4.0, 1.5, Some(-1.5))));
+    }
+
+    #[tokio::test]
+    async fn one_of_several_robots_asks_by_the_name_the_world_model_has_for_it() {
+        let named = format!("{APPROACH}\nrobot = \"lifter\"");
+        for (extra, name) in [(APPROACH, ""), (named.as_str(), "lifter")] {
+            let (profile, robot) = (profile(extra), robot());
+            let places = Places::new(&profile, None);
+            let args = json!({"object": "O1"});
+            let spot = stand_at(&args, (&profile, &places, &robot), None).await;
+            assert!(spot.is_ok(), "{spot:?}");
+            assert_eq!(robot.calls()[0].1["robot"], name);
+        }
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@
 //! file names a model, so switching provider is a config edit.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -117,6 +118,10 @@ pub struct Privacy {
 /// One model on one provider.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a key of the models file, true or false by itself"
+)]
 pub struct ModelConfig {
     /// Referenced by roles.
     pub id: String,
@@ -152,6 +157,65 @@ pub struct ModelConfig {
     /// The request field `max_tokens` goes out in, where the API names it otherwise: OpenAI's
     /// reasoning models take only `max_completion_tokens`.
     pub max_tokens_field: Option<String>,
+    /// The agent's tools it is given, by name or pattern (`nav_*`), for a model that chooses badly
+    /// among many; all of them when empty.
+    #[serde(default)]
+    pub tool_list: Vec<String>,
+    /// It can look up the tools `tool_list` leaves out, and call them.
+    #[serde(default = "yes")]
+    pub tool_search: bool,
+    /// What it is told beyond the rules every model gets: what it, or this robot with it, gets
+    /// wrong.
+    #[serde(default)]
+    pub advice: String,
+    /// Requests and the calls they should lead to, told after `advice`.
+    #[serde(default)]
+    pub examples: Vec<Example>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A request and what the model should do with it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Example {
+    /// What the operator says.
+    pub ask: String,
+    /// The call, or calls, as the model writes them: `recall {"query": "keys"}`.
+    pub call: String,
+}
+
+/// How the agent works with one model: its tools, and what it is told beyond the shared rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelSettings {
+    /// As [`ModelConfig::tool_list`].
+    pub tool_list: Vec<String>,
+    /// As [`ModelConfig::tool_search`].
+    pub tool_search: bool,
+    /// The advice and the examples, as the model reads them; empty for none.
+    pub advice: String,
+}
+
+impl From<&ModelConfig> for ModelSettings {
+    fn from(model: &ModelConfig) -> Self {
+        let mut advice = model.advice.trim().to_owned();
+        if !model.examples.is_empty() {
+            if !advice.is_empty() {
+                advice.push_str("\n\n");
+            }
+            advice.push_str("What the operator says, and what you call:");
+            for example in &model.examples {
+                let _ = write!(advice, "\n- \"{}\": {}", example.ask, example.call);
+            }
+        }
+        Self {
+            tool_list: model.tool_list.clone(),
+            tool_search: model.tool_search,
+            advice,
+        }
+    }
 }
 
 /// A shared daily budget.

@@ -8,10 +8,13 @@
 //! and when it ends the model gets a report with the outcome and the goal checks.
 
 pub mod advice;
+pub(crate) mod amounts;
 pub mod camera;
 pub mod catalog;
 pub mod check;
+mod checkpoint;
 pub(crate) mod composite;
+mod corrections;
 pub mod digest;
 pub mod goals;
 pub mod hands;
@@ -21,23 +24,27 @@ pub mod learn;
 pub mod ledger;
 pub mod plan;
 pub mod preview;
+pub mod rules;
 pub mod sanity;
 pub(crate) mod schedule;
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nervros_ros::{Publisher, RobotPort};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use self::catalog::Catalog;
 use self::ledger::Ledger;
-use self::plan::Compiled;
+use self::plan::{Compiled, PlannedStep};
 use self::sanity::Critic;
 use crate::lock;
+use crate::memory::WorldMemory;
+use crate::memory::worth::{Kind, Trials};
 use crate::profile::{MissionConfig, Profile};
 use crate::session::{Event, SessionHandle};
 use crate::tools::Tool;
@@ -45,13 +52,20 @@ use crate::tools::Tool;
 mod awaited;
 mod execution;
 mod fence;
+mod measured;
 mod planning;
+mod questions;
+mod reach;
 mod report;
+mod stance;
 #[cfg(test)]
 mod tests;
 mod tool;
 
 pub use awaited::{MissionEnd, NotRun};
+pub(crate) use execution::settled_state;
+pub(crate) use reach::thing_at;
+pub use reach::{HandReach, ReachFn};
 use tool::RunMission;
 
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -75,7 +89,7 @@ const LIVENESS: Duration = Duration::from_secs(5);
 /// lost: a crashed executor sends no result, and its mission would hold the slot for good.
 const LOST_AFTER: u32 = 6;
 const EXECUTE: &str = "nervros_interfaces/action/ExecuteMission";
-const STATE: &str = "nervros_interfaces/msg/RobotState";
+pub(crate) const STATE: &str = "nervros_interfaces/msg/RobotState";
 const HEARTBEAT: &str = "nervros_interfaces/msg/Heartbeat";
 const STATUSES: [&str; 5] = ["idle", "running", "success", "failure", "skipped"];
 
@@ -260,6 +274,8 @@ impl Drop for Claim<'_> {
 /// Plans, the running mission and the counters that stop endless retries.
 pub struct Missions {
     robot: Arc<dyn RobotPort>,
+    /// What the world model remembers of its objects.
+    world: WorldMemory,
     /// The profile's places and the remembered ones.
     places: Arc<crate::places::Places>,
     profile: Profile,
@@ -275,8 +291,8 @@ pub struct Missions {
     /// Told whenever the slot is freed.
     freed: tokio::sync::Notify,
     plan_failures: AtomicU32,
-    /// Missions of the operator's latest request that failed.
-    run_failures: AtomicU32,
+    /// How each failed mission of the operator's latest request failed.
+    run_failures: Mutex<Vec<String>>,
     /// The operator's messages in this session.
     said: AtomicU32,
     /// The plan that ran last in this request, and how it ended: run again unchanged on the
@@ -292,6 +308,35 @@ pub struct Missions {
     ledger: OnceLock<Arc<Ledger>>,
     /// What the operator said last: the request a mission is for.
     request: Mutex<String>,
+    /// Failed steps are reported without what was measured over them.
+    unmeasured: AtomicBool,
+    /// Nothing is said of how well the hands get to what a plan is about.
+    unreached: AtomicBool,
+    /// Skills kept from the planner, for an eval to say what they are worth.
+    left_out: Mutex<Vec<String>>,
+    /// The robot's taught skills stay as they are, however missions with them end.
+    taught_stay: AtomicBool,
+    /// All they said in this session, the newest part of it.
+    heard: Mutex<String>,
+    /// Whether a mission of the request has succeeded since the model's last turn ended.
+    succeeded: AtomicBool,
+    /// Whether the operator's next words go on with the request: the agent's last ones asked them
+    /// something, or the harness says them for them.
+    goes_on: AtomicBool,
+    /// What tools found for the request, the newest of it.
+    results: Mutex<Vec<Arc<Value>>>,
+    /// The amounts of the request's plans that the operator was asked for.
+    settled: Mutex<Vec<questions::Settled>>,
+    /// What they were asked to choose between, by what they call it, and answered in words of
+    /// their own.
+    told: Mutex<std::collections::BTreeSet<String>>,
+    /// The steps the last few jobs have done, by the job.
+    done: Mutex<Vec<(String, Vec<PlannedStep>)>>,
+    /// The objects that need no asking about: those the operator chose, and those missions of this
+    /// session dealt with.
+    meant: Mutex<std::collections::BTreeSet<String>>,
+    /// Where the operator is asked what only they know.
+    asks: OnceLock<Arc<crate::asks::Asks>>,
     /// A second opinion on the model's plans, when a model has the role.
     critic: OnceLock<Arc<dyn Critic>>,
     /// A stronger model to ask when the model's plans keep failing, when one has the role.
@@ -299,7 +344,7 @@ pub struct Missions {
     /// The camera's view of a mission's end, when the robot has a camera and a vision model.
     vision: OnceLock<camera::Vision>,
     /// Where the arms are among their named poses, when the robot has an arm stack.
-    arm_poses: OnceLock<Arc<dyn ArmPoses>>,
+    arms: OnceLock<Arc<dyn Arms>>,
     /// Whose resource locks a running mission holds, so no other act overlaps it.
     guard: OnceLock<Arc<crate::guard::Guard>>,
     /// Whether a plan for this request already went back for not matching the operator's words:
@@ -314,15 +359,44 @@ pub struct Missions {
     drafts: learn::Drafts,
     /// The operator's goals, judged after every mission.
     goals: OnceLock<Arc<goals::Goals>>,
+    /// The operator's standing rules, which every plan keeps to.
+    rules: OnceLock<Arc<rules::Rules>>,
+    /// What trials showed of the taught skills and the programs.
+    trials: OnceLock<Arc<Trials>>,
+    /// The plans the operator is asked to approve, and the one they had changed.
+    turned: Mutex<corrections::Turned>,
     /// Fixes proposed after a step failed again, when a model drafts them.
     inbox: OnceLock<Arc<inbox::Inbox>>,
 }
 
-/// Where the robot's arms are among their named poses, for the goal checks after a mission.
+/// What the robot's arms are at and get to, for the checks before and after a mission.
 #[async_trait::async_trait]
-pub trait ArmPoses: Send + Sync {
+pub trait Arms: Send + Sync {
     /// The named pose each arm group is at; an arm between poses is left out.
     async fn arm_poses(&self) -> std::collections::BTreeMap<String, String>;
+
+    /// The joints an arm has at one of its named poses, rad or m; none when nobody knows it.
+    async fn pose_joints(
+        &self,
+        arm: &str,
+        pose: &str,
+    ) -> Option<std::collections::BTreeMap<String, f64>>;
+
+    /// How well each hand gets to a point, the robot standing as it does now; none when nothing
+    /// models its arms.
+    async fn reach(&self) -> Option<ReachFn>;
+}
+
+/// How well a hand gets to a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reached {
+    /// With the arm well within its limits.
+    Well,
+    /// With the arm near its limits: a little farther and it does not.
+    Barely,
+    /// Not at all.
+    Not,
 }
 
 /// Who this agent is to the robot, in its heartbeat and when it borrows the arms.
@@ -386,6 +460,7 @@ impl Missions {
         robot: Arc<dyn RobotPort>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            world: WorldMemory::new(Some(Arc::clone(&robot)), profile.world.clone()),
             robot,
             places,
             profile: profile.clone(),
@@ -397,7 +472,7 @@ impl Missions {
             running: Mutex::default(),
             freed: tokio::sync::Notify::new(),
             plan_failures: AtomicU32::new(0),
-            run_failures: AtomicU32::new(0),
+            run_failures: Mutex::default(),
             said: AtomicU32::new(0),
             last: Mutex::default(),
             session: OnceLock::new(),
@@ -405,18 +480,57 @@ impl Missions {
             client: client_id(),
             ledger: OnceLock::new(),
             request: Mutex::default(),
+            unmeasured: AtomicBool::new(false),
+            unreached: AtomicBool::new(false),
+            left_out: Mutex::default(),
+            taught_stay: AtomicBool::new(false),
+            heard: Mutex::default(),
+            succeeded: AtomicBool::new(false),
+            goes_on: AtomicBool::new(false),
+            results: Mutex::default(),
+            settled: Mutex::default(),
+            told: Mutex::default(),
+            done: Mutex::default(),
+            meant: Mutex::default(),
+            asks: OnceLock::new(),
             critic: OnceLock::new(),
             advisor: OnceLock::new(),
             vision: OnceLock::new(),
-            arm_poses: OnceLock::new(),
+            arms: OnceLock::new(),
             guard: OnceLock::new(),
             questioned: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             pause_asked: AtomicBool::new(false),
             drafts: learn::Drafts::default(),
             goals: OnceLock::new(),
+            rules: OnceLock::new(),
+            trials: OnceLock::new(),
+            turned: Mutex::default(),
             inbox: OnceLock::new(),
         })
+    }
+
+    /// Holds every plan to `rules` from now on.
+    #[must_use]
+    pub fn with_rules(self: Arc<Self>, rules: Arc<rules::Rules>) -> Arc<Self> {
+        // Set once, at start-up.
+        let _ = self.rules.set(rules);
+        self
+    }
+
+    /// Tells of the taught skills and the programs what `trials` showed.
+    #[must_use]
+    pub fn with_trials(self: Arc<Self>, trials: Arc<Trials>) -> Arc<Self> {
+        // Set once, at start-up.
+        let _ = self.trials.set(trials);
+        self
+    }
+
+    /// What trials showed of the `kind` called `name`, made at `made_s`, as words behind it.
+    pub(crate) fn tried(&self, kind: Kind, name: &str, made_s: f64) -> String {
+        self.trials
+            .get()
+            .map_or_else(String::new, |t| t.told(kind, name, made_s))
     }
 
     /// Keeps finished missions in `ledger` from now on.
@@ -425,6 +539,35 @@ impl Missions {
         // Set once, at start-up.
         let _ = self.ledger.set(ledger);
         self
+    }
+
+    /// Reports a failed step without what was measured over it, for an eval to say what that is
+    /// worth.
+    #[must_use]
+    pub fn without_measurements(self: Arc<Self>) -> Arc<Self> {
+        self.unmeasured.store(true, Ordering::Relaxed);
+        self
+    }
+
+    /// Judges no plan by how well the hands get to its things, for an eval to say what that is worth.
+    #[must_use]
+    pub fn without_reach(self: Arc<Self>) -> Arc<Self> {
+        self.unreached.store(true, Ordering::Relaxed);
+        self
+    }
+
+    /// Plans as if the robot had none of the skills called `names`, for an eval to say what they are
+    /// worth.
+    #[must_use]
+    pub fn without_skills(self: Arc<Self>, names: Vec<String>) -> Arc<Self> {
+        *crate::lock(&self.left_out) = names;
+        self
+    }
+
+    /// Keeps and forgets no taught skill, whatever becomes of the missions that use it: for an
+    /// agent that may not teach the robot, such as one that only tries what it was taught.
+    pub fn leave_taught_alone(&self) {
+        self.taught_stay.store(true, Ordering::Relaxed);
     }
 
     /// Asks `critic` about each plan the model makes, before the operator sees it.
@@ -460,10 +603,10 @@ impl Missions {
         self
     }
 
-    /// Checks where the arms ended against their named poses too.
-    pub fn set_arm_poses(&self, poses: Arc<dyn ArmPoses>) {
+    /// Checks where the arms ended against their named poses, and what they get to before a plan runs.
+    pub fn set_arms(&self, arms: Arc<dyn Arms>) {
         // Set once, at start-up.
-        let _ = self.arm_poses.set(poses);
+        let _ = self.arms.set(arms);
     }
 
     /// Checks each successful mission's goals through the camera too.
@@ -477,6 +620,11 @@ impl Missions {
     /// The robot the missions run on.
     pub(crate) fn robot(&self) -> &Arc<dyn RobotPort> {
         &self.robot
+    }
+
+    /// What the world model remembers of its objects.
+    pub(crate) fn world_memory(&self) -> &WorldMemory {
+        &self.world
     }
 
     /// The keep-out zone a point of the map is in, if any.
@@ -551,30 +699,98 @@ impl Missions {
                 tracing::info!(error = %e, "no mission catalog yet");
             }
             drop(first);
-            // The operator speaking resets the retry limits: it is a new request.
+            // A message of the operator's resets the retry limits.
             loop {
                 let event = events.recv().await;
                 let Some(me) = me.upgrade() else { return };
+                if let Ok(event) = &event {
+                    lock(&me.turned).hear(event);
+                }
                 match event {
-                    // Said while the agent works, it adds to the request rather than replacing it.
+                    // Said while the agent works, or in answer to a question, it adds to the
+                    // request rather than replacing it.
+                    Ok(Event::Answered {
+                        answer: Some(text), ..
+                    }) => me.asked_more(&text),
                     Ok(Event::Steer { text, .. }) => {
-                        let mut request = lock(&me.request);
-                        request.push(' ');
-                        request.push_str(&text);
+                        // Another amount than the one they answered with.
+                        if amounts::any(&text) {
+                            lock(&me.settled).clear();
+                        }
+                        me.asked_more(&text);
                     }
-                    Ok(Event::User { text, .. }) => {
-                        *lock(&me.request) = text;
-                        me.said.fetch_add(1, Ordering::SeqCst);
-                        me.plan_failures.store(0, Ordering::SeqCst);
-                        me.run_failures.store(0, Ordering::SeqCst);
-                        me.questioned.store(false, Ordering::SeqCst);
-                        *lock(&me.last) = None;
+                    Ok(Event::User { text, .. }) => me.asked(text),
+                    Ok(Event::Reply { text, .. }) => {
+                        let asks = text.trim_end().ends_with('?');
+                        me.goes_on.store(asks, Ordering::SeqCst);
+                    }
+                    // The model has answered the report of the request's last mission, and sent no
+                    // other: what was only for this request is over.
+                    Ok(Event::TurnFinished { .. }) => {
+                        if me.succeeded.swap(false, Ordering::SeqCst)
+                            && !me.goes_on.load(Ordering::SeqCst)
+                            && !me.busy()
+                        {
+                            me.end_once();
+                        }
+                    }
+                    // Its own answers repeat a plan's amounts, given or not.
+                    Ok(Event::ToolFinished { tool, data, .. }) if tool != tool::NAME => {
+                        me.found(data);
+                    }
+                    Ok(Event::Restored { exchanges }) => {
+                        let theirs = exchanges.iter().filter(|(operator, _)| *operator);
+                        theirs.for_each(|(_, text)| me.hear(text));
+                    }
+                    Ok(Event::StartedAfresh) => {
+                        lock(&me.heard).clear();
+                        lock(&me.request).clear();
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
         });
+    }
+
+    /// Takes a new message of the operator's: a new request, or their word on the one there is.
+    fn asked(&self, text: String) {
+        // The agent asked them something, or they want another try: "yes", "try again".
+        let answers = self.goes_on.swap(false, Ordering::SeqCst);
+        let goes_on = answers || sanity::another_try(&text);
+        if goes_on && (sanity::another_try(&text) || sanity::yes_or_no(&text)) {
+            self.asked_more(&text);
+        } else {
+            self.hear(&text);
+            if let Some(guard) = self.guard.get() {
+                guard.begin_request();
+            }
+            *lock(&self.request) = text;
+            self.said.fetch_add(1, Ordering::SeqCst);
+            lock(&self.settled).clear();
+            lock(&self.told).clear();
+        }
+        if !goes_on && !self.busy() {
+            self.end_once();
+        }
+        self.plan_failures.store(0, Ordering::SeqCst);
+        lock(&self.run_failures).clear();
+        self.questioned.store(false, Ordering::SeqCst);
+        lock(&self.results).clear();
+        *lock(&self.last) = None;
+    }
+
+    /// Adds `text` to the request: said while the agent works on it, or in answer to a question.
+    fn asked_more(&self, text: &str) {
+        self.hear(text);
+        if let Some(guard) = self.guard.get() {
+            guard.begin_request();
+        }
+        let mut request = lock(&self.request);
+        let said = request.trim_end_matches([' ', '.', '!']).len();
+        request.truncate(said);
+        let _ = write!(request, " ({text})");
+        self.said.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Keeps a publisher for the heartbeat, if the profile names where; the session's pulse
@@ -600,6 +816,23 @@ impl Missions {
         if let Some(s) = self.session.get() {
             s.emit(event);
         }
+    }
+
+    /// Ends the zones that were only for what the robot was asked for, and says so.
+    fn end_once(&self) {
+        let Some(zones) = self.guard.get().and_then(|g| g.zones()) else {
+            return;
+        };
+        let (zones, session) = (Arc::clone(zones), self.session.get().cloned());
+        // It writes the zones' file; nothing waits for it but the notice.
+        tokio::task::spawn_blocking(move || {
+            let ended = zones.end_once();
+            if let Some(session) = session.filter(|_| !ended.is_empty()) {
+                session.emit(Event::Notice {
+                    text: format!("Gone, as it was for this once: {}.", ended.join(", ")),
+                });
+            }
+        });
     }
 
     /// Whether a mission is running now.

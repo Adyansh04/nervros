@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use super::Shared;
 use super::event::Event;
+use super::toolset::{Given, Toolset, sees, told};
 use crate::llm;
-use crate::llm::{AgentSource, History, LoopTool};
+use crate::llm::{AgentSource, History};
 use crate::lock;
 use crate::providers::Role;
 use crate::providers::router::Need;
@@ -18,11 +19,13 @@ pub(super) async fn fit_window(
     shared: &Shared,
     source: &Arc<dyn AgentSource>,
     candidates: &[String],
-    tools: &[LoopTool],
+    tools: &Toolset,
     history: &mut History,
 ) {
-    let window = candidates.first().and_then(|m| source.context(m));
-    let room = window.map(|w| room_in(shared, tools, w));
+    let room = candidates.first().and_then(|model| {
+        let window = source.context(model)?;
+        Some(room_in(&tools.given(source.as_ref(), model), window))
+    });
     if history.len() > shared.config.history_max {
         let room = room.unwrap_or(COMPACT_ROOM);
         compact(shared, source, history, room, Condense::Now).await;
@@ -38,33 +41,32 @@ pub(super) async fn fit_window(
 pub(super) async fn condense_after_overflow(
     shared: &Shared,
     source: &Arc<dyn AgentSource>,
-    tools: &[LoopTool],
-    window: Option<usize>,
+    (given, window): (&Given, Option<usize>),
     history: &mut History,
     why: &impl std::fmt::Display,
 ) {
     shared.emit(Event::Notice {
         text: format!("{why}; condensing the conversation and asking again"),
     });
-    let room = window.map_or(COMPACT_ROOM, |w| room_in(shared, tools, w) / 2);
+    let room = window.map_or(COMPACT_ROOM, |w| room_in(given, w) / 2);
     compact(shared, source, history, room, Condense::Now).await;
 }
 
-/// Room for the history in a window of `window` tokens, once the system prompt, the tools and a
-/// reply are counted.
-fn room_in(shared: &Shared, tools: &[LoopTool], window: usize) -> usize {
-    window.saturating_sub(llm::fixed_cost(&shared.config.preamble, tools) + llm::RESERVE_TOKENS)
+/// Room for the history in a window of `window` tokens, once what the model is given and a reply
+/// are counted.
+fn room_in(given: &Given, window: usize) -> usize {
+    window.saturating_sub(llm::fixed_cost(&given.preamble, &given.tools) + llm::RESERVE_TOKENS)
 }
 
 /// Tells the UI how full the model's window was: as the provider counted, or as estimated.
 pub(super) fn report_context(
     shared: &Shared,
-    tools: &[LoopTool],
+    given: &Given,
     history: &History,
     counted: u64,
     window: usize,
 ) {
-    let estimated = llm::fixed_cost(&shared.config.preamble, tools) + history.size();
+    let estimated = llm::fixed_cost(&given.preamble, &given.tools) + history.size();
     shared.emit(Event::Context {
         used: if counted > 0 {
             counted
@@ -88,13 +90,13 @@ pub(super) fn room_for(
         tools: true,
         ..Need::default()
     };
-    let window = source
-        .candidates(Role::Routine, need)
-        .first()
-        .and_then(|m| source.context(m))?;
+    let model = source.candidates(Role::Routine, need).into_iter().next()?;
+    let window = source.context(&model)?;
+    let settings = source.settings(&model);
+    let given = registry.iter().filter(|t| sees(&settings, &t.spec().name));
     let fixed = llm::fixed_tokens(
-        &shared.config.preamble,
-        registry.iter().map(|t| {
+        &told(shared, &settings),
+        given.map(|t| {
             let spec = t.spec();
             llm::definition_chars(&spec.name, &spec.description, &spec.parameters)
         }),

@@ -2,22 +2,29 @@
 
 mod app;
 mod attach;
+mod audience;
+mod call;
 mod chat;
+mod clock;
 mod editor;
 mod history;
+mod icons;
 mod incidents;
+mod kit;
 mod palette;
 mod plan_edit;
 mod programs;
 mod review;
 mod robot;
 mod sessions;
+mod settings;
 mod talk;
 mod taught;
 #[cfg(test)]
 mod testkit;
 mod theme;
 mod toasts;
+mod worth;
 
 use std::path::PathBuf;
 
@@ -89,12 +96,21 @@ pub fn run(args: &Args) -> Result<()> {
     } = nervros_core::app::start_logged(&args.profile, &nervros_core::app::state_dir(), None, None)
         .context("starting the agent")?;
     let (rec, viewer_input) = nervros_viz::in_process().context("creating the recording")?;
+    // The window's context comes with the window; what the bridge has to show wakes it then.
+    let window = std::sync::Arc::new(std::sync::OnceLock::<eframe::egui::Context>::new());
+    let wake = std::sync::Arc::clone(&window);
     let bridge = nervros_viz::spawn(
         &rec,
         &agent.robot,
         &agent.profile,
         &agent.zones,
+        &agent.interfaces,
         agent.session.subscribe(),
+        move || {
+            if let Some(ctx) = wake.get() {
+                ctx.request_repaint();
+            }
+        },
     );
 
     let mut options = re_viewer::native::eframe_options(None);
@@ -113,6 +129,8 @@ pub fn run(args: &Args) -> Result<()> {
         "NervROS",
         options,
         Box::new(move |cc| {
+            // Set once: there is one window.
+            let _ = window.set(cc.egui_ctx.clone());
             let feed = app::ViewerFeed {
                 input: viewer_input,
                 bridge,

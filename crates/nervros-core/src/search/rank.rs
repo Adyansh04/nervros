@@ -1,6 +1,6 @@
-//! Where to look for something, best first: where the world model saw it, where it went after,
-//! then the rooms such things are usually in, the less seen of them first, and the rest. Pure, so
-//! the order can be tested without a robot.
+//! Where to look for something, best first: where the operator said it is, where the world model saw
+//! it, where it stood before or went after, then the rooms such things are usually in, the less seen
+//! of them first, and the rest. Pure, so the order can be tested without a robot.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -16,6 +16,9 @@ const DAY_S: f64 = 86_400.0;
 /// What each metre to walk takes off a lookout's score: a near room beats a far one of the same
 /// odds, a far sighting still beats a near guess.
 const PER_METRE: f64 = 0.01;
+/// A place the world model holds likelier than this is worth the walk by itself; under it, the
+/// room's turn comes.
+const WORTH_A_LOOK: f64 = 0.05;
 /// How near a table or shelf a named place that faces it is for the robot to see it from there, m.
 const FROM_PLACE_M: f64 = 1.0;
 /// What each further table or shelf of a room counts of the one before it: the thing lies on one
@@ -73,6 +76,7 @@ pub struct Seen<'a> {
 pub fn rank(seen: &Seen<'_>) -> Vec<Lookout> {
     let mut out: Vec<Lookout> = sightings(seen)
         .into_iter()
+        .chain(expected(seen))
         .chain(moves(seen))
         .chain(rooms(seen))
         .collect();
@@ -104,7 +108,7 @@ fn ago(at: f64, now_s: f64) -> String {
 }
 
 /// The operator's words without the article or owner they start with: "my keys" is "keys".
-pub(super) fn bare(words: &str) -> String {
+pub(crate) fn bare(words: &str) -> String {
     const LEADING: [&str; 9] = ["the", "a", "an", "my", "our", "your", "his", "her", "some"];
     let mut rest: Vec<&str> = words.split_whitespace().collect();
     while rest
@@ -154,8 +158,10 @@ fn sightings(seen: &Seen<'_>) -> Vec<Lookout> {
                 format!("a {name}")
             };
             // Only a sighting that still stands outranks every room; one looked at since and
-            // not found, or long gone, ranks with them.
-            let live = !matches!(o["state"].as_u64(), Some(1 | 2));
+            // not found, long gone, or said to be elsewhere since, ranks with them.
+            let places = places_of(o);
+            let told = places.iter().any(|p| text(p, "why") == "told");
+            let live = !told && !matches!(o["state"].as_u64(), Some(1 | 2));
             let (weight, why) = match o["state"].as_u64() {
                 Some(1) => (
                     0.5,
@@ -168,6 +174,16 @@ fn sightings(seen: &Seen<'_>) -> Vec<Lookout> {
                     0.25,
                     format!("{label} used to be there, {}", ago(at, seen.now_s)),
                 ),
+                _ if told => (
+                    0.5,
+                    format!(
+                        "{label} was seen there {}, before it was said to be elsewhere",
+                        ago(at, seen.now_s)
+                    ),
+                ),
+                _ if let Some(guess) = places.iter().find(|p| is_guess(p)) => {
+                    (0.9, format!("{label} {}", went_there(guess, seen.now_s)))
+                }
                 _ => (
                     1.0,
                     format!("{label} was seen there {}", ago(at, seen.now_s)),
@@ -185,6 +201,97 @@ fn sightings(seen: &Seen<'_>) -> Vec<Lookout> {
             }
         })
         .collect()
+}
+
+/// The places the world model says an object may be at (`ExpectedPlace`s), likeliest first.
+fn places_of(o: &Value) -> &[Value] {
+    o["expected"].as_array().map_or(&[][..], Vec::as_slice)
+}
+
+/// Whether an expected place is the object's own, where the world model takes it to be unseen.
+fn is_guess(place: &Value) -> bool {
+    matches!(text(place, "why"), "put_down" | "rode_along")
+}
+
+/// How the world model comes to hold that something is at `place`, after its name: "was put down
+/// there by the robot 5 min ago".
+fn went_there(place: &Value, now_s: f64) -> String {
+    let when = ago(crate::stamp_s(&place["since"]), now_s);
+    let on = text(place, "support_id");
+    match text(place, "why") {
+        "put_down" => format!("was put down there by the robot {when}, and not seen since"),
+        "rode_along" => format!("stood on {on}, which was moved there, {when}"),
+        "stood_here" if on.is_empty() => format!("stood there before, until {when}"),
+        "stood_here" => format!("stood there, on {on}, before, until {when}"),
+        "seen_then" => format!("shows there in an old picture, {when}"),
+        _ => match text(place, "detail") {
+            "" | "operator" => format!("is there, you said {when}"),
+            who => format!("is there, {who} said {when}"),
+        },
+    }
+}
+
+/// Where the thing may be besides where it was last seen: the places the operator told the world
+/// model of, before everything else, and those it stood at before or an old picture shows it at,
+/// after a sighting that still stands.
+fn expected(seen: &Seen<'_>) -> Vec<Lookout> {
+    let words = bare(seen.words);
+    let known = seen.objects["objects"].as_array().into_iter().flatten();
+    let of_known = known
+        .filter(|o| text(o, "held_by").is_empty() && matches(o, &words).is_some())
+        .flat_map(|o| {
+            places_of(o)
+                .iter()
+                .map(move |place| (text(o, "label"), place))
+        });
+    let unmapped = seen.objects["told"].as_array().into_iter().flatten();
+    let of_unmapped = unmapped
+        .map(|t| (text(t, "words"), t["places"].as_array()))
+        .filter(|(said, _)| holds_words(said, &words) || holds_words(&words, said))
+        .flat_map(|(said, places)| places.into_iter().flatten().map(move |place| (said, place)));
+    of_known
+        .chain(of_unmapped)
+        .filter(|(_, place)| !is_guess(place))
+        .filter_map(|(name, place)| {
+            let share = place["share"].as_f64().unwrap_or(0.0);
+            let p = &place["pose"]["position"];
+            // What it would stand on is walked to, or what the map has where a picture shows it, or
+            // else the room it is in.
+            let pictured = || {
+                let at = p["x"].as_f64().zip(p["y"].as_f64());
+                let at = at.filter(|_| text(place, "why") == "seen_then")?;
+                Some(text(crate::mission::thing_at(seen.objects, at)?, "id"))
+            };
+            let target = Some(text(place, "support_id"))
+                .filter(|id| !id.is_empty())
+                .or_else(pictured)
+                .or_else(|| Some(text(place, "room_id")).filter(|id| !id.is_empty()))?;
+            let first = if text(place, "why") == "told" {
+                2.0
+            } else {
+                1.0
+            };
+            (share >= WORTH_A_LOOK).then(|| Lookout {
+                target: target.to_owned(),
+                label: String::new(),
+                why: format!("{name} {}", went_there(place, seen.now_s)),
+                room: text(place, "room_id").to_owned(),
+                score: first + share,
+                xy: p["x"].as_f64().zip(p["y"].as_f64()),
+            })
+        })
+        .collect()
+}
+
+/// Whether every word of `needle` is one of `text`'s, whatever the case, and one or many.
+fn holds_words(text: &str, needle: &str) -> bool {
+    let (text, needle) = (text.to_lowercase(), needle.to_lowercase());
+    let singular = crate::mission::check::singular;
+    let words: Vec<&str> = text.split_whitespace().map(singular).collect();
+    !needle.is_empty()
+        && needle
+            .split_whitespace()
+            .all(|w| words.contains(&singular(w)))
 }
 
 /// Where the world model saw it go, or a robot put it: the room of each move, newest counting
@@ -505,6 +612,134 @@ mod tests {
         assert_eq!(ranked[0].target, "R3");
         assert_eq!(ranked[0].why, "mug was moved there 60 s ago");
         assert_eq!(ranked.iter().filter(|l| l.target == "R3").count(), 1);
+    }
+
+    #[test]
+    fn what_an_old_picture_shows_is_looked_for_at_what_stands_there() {
+        let object = |id: &str, label: &str, x: f64, side: f64| {
+            json!({"id": id, "label": label, "room_id": "R1", "state": 0,
+                   "size": {"x": side, "y": side, "z": 0.7},
+                   "pose": {"position": {"x": x, "y": 0.0, "z": 0.4},
+                            "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}}})
+        };
+        let mut told = vec![
+            object("O5", "table", 3.3, 1.2),
+            object("O6", "bowl", 3.0, 0.2),
+        ];
+        let rooms = rooms();
+        let target = |objects: Vec<Value>| {
+            let objects = json!({"objects": objects, "told": [{"words": "tablecloth",
+                "places": [place("seen_then", 0.4, "R1", "", 600.0, "v7")]}]});
+            let ranked = rank(&Seen {
+                words: "tablecloth",
+                objects: &objects,
+                rooms: &rooms,
+                events: &[],
+                robot: None,
+                now_s: NOW,
+                places: &[],
+            });
+            let pictured = ranked.iter().find(|l| l.why.contains("old picture"));
+            pictured.map(|l| l.target.clone())
+        };
+        assert_eq!(
+            target(told.clone()).as_deref(),
+            Some("O5"),
+            "not the bowl on it"
+        );
+        told[0]["state"] = json!(2);
+        told.pop();
+        assert_eq!(
+            target(told).as_deref(),
+            Some("R1"),
+            "the table is gone: its room"
+        );
+    }
+
+    #[test]
+    fn a_word_is_held_in_one_or_many() {
+        assert!(holds_words("my keys", "key"));
+        assert!(holds_words("Red Mug", "mugs"));
+        assert!(!holds_words("keyboard", "key"));
+        assert!(!holds_words("red mug", ""));
+    }
+
+    /// An `ExpectedPlace` as canopy publishes it.
+    fn place(why: &str, share: f64, room: &str, support: &str, ago_s: f64, by: &str) -> Value {
+        json!({"why": why, "share": share, "room_id": room, "support_id": support, "detail": by,
+               "pose": {"position": {"x": 3.0, "y": 0.0}}, "since": {"sec": NOW - ago_s}})
+    }
+
+    #[test]
+    fn what_the_operator_said_goes_before_a_sighting_and_an_earlier_stand_after_one() {
+        let objects = json!({"objects": [
+            {"id": "O1", "label": "mug", "room_id": "R1", "state": 0, "existence": 0.1,
+             "last_seen": {"sec": NOW - 3600.0}, "pose": {"position": {"x": 0.5, "y": 0.0}},
+             "expected": [place("told", 0.6, "R3", "", 60.0, "operator"),
+                          place("stood_here", 0.2, "R2", "O9", 7200.0, ""),
+                          place("stood_here", 0.03, "R2", "O8", 7200.0, "")]},
+            {"id": "O2", "label": "mug", "room_id": "R2", "state": 0, "existence": 0.9,
+             "last_seen": {"sec": NOW - 60.0}, "pose": {"position": {"x": 8.5, "y": 0.0}}}],
+            "told": [{"words": "red mug", "places": [
+                         place("told", 0.7, "R1", "O5", 300.0, "Ana"),
+                         place("seen_then", 0.4, "R4", "", 600.0, "1735412345678_head")]},
+                     {"words": "keys", "places": [place("told", 0.7, "R2", "", 30.0, "")]}]});
+        let rooms = rooms();
+        let ranked = rank(&Seen {
+            words: "my mug",
+            objects: &objects,
+            rooms: &rooms,
+            events: &[],
+            robot: None,
+            now_s: NOW,
+            places: &[],
+        });
+        let targets: Vec<&str> = ranked.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets[..5], ["O5", "R3", "O2", "R4", "O9"], "{ranked:?}");
+        assert!(
+            !targets.contains(&"O8"),
+            "too unlikely for a walk of its own"
+        );
+        assert_eq!(ranked[0].why, "red mug is there, Ana said 5 min ago");
+        assert_eq!(ranked[1].why, "mug is there, you said 60 s ago");
+        assert_eq!(
+            ranked[3].why,
+            "red mug shows there in an old picture, 10 min ago"
+        );
+        assert_eq!(
+            ranked[4].why,
+            "mug stood there, on O9, before, until 2 h ago"
+        );
+        let doubted = ranked.iter().find(|l| l.target == "O1").unwrap();
+        assert!(doubted.why.ends_with("before it was said to be elsewhere"));
+    }
+
+    #[test]
+    fn an_unseen_place_of_its_own_says_how_the_thing_got_there() {
+        let objects = json!({"objects": [
+            {"id": "O1", "label": "mug", "room_id": "R1", "state": 0, "last_seen": {"sec": NOW},
+             "expected": [place("rode_along", 0.6, "R1", "O5", 60.0, "")]},
+            {"id": "O2", "label": "mug", "room_id": "R2", "state": 0, "last_seen": {"sec": NOW},
+             "expected": [place("put_down", 0.6, "R2", "", 300.0, "robot")]}]});
+        let rooms = rooms();
+        let ranked = rank(&Seen {
+            words: "mug",
+            objects: &objects,
+            rooms: &rooms,
+            events: &[],
+            robot: None,
+            now_s: NOW,
+            places: &[],
+        });
+        assert_eq!(ranked[0].target, "O1");
+        assert_eq!(
+            ranked[0].why,
+            "mug stood on O5, which was moved there, 60 s ago"
+        );
+        assert_eq!(
+            ranked[1].why,
+            "mug was put down there by the robot 5 min ago, and not seen since"
+        );
     }
 
     #[test]

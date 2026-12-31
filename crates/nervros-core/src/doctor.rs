@@ -111,6 +111,11 @@ async fn mission_checks(m: &crate::profile::MissionConfig, robot: &dyn RobotPort
     let optional = [
         ("pause", &m.pause, "nervros_interfaces/srv/PauseMission"),
         (
+            "checkpoint",
+            &m.checkpoint,
+            "nervros_interfaces/srv/Checkpoint",
+        ),
+        (
             "preview",
             &m.preview,
             "nervros_interfaces/srv/PreviewMission",
@@ -186,22 +191,43 @@ async fn world_checks(
         ("coverage", &world.coverage),
         ("trail", &world.trail),
     ];
+    let tracked = world.track.as_ref().map(|t| ("tracked thing", &t.topic));
     let mut out: Vec<Check> = topics
         .into_iter()
-        .filter_map(|(what, topic)| {
-            topic.as_ref().map(|t| Check {
-                ok: has_topic(&t.topic),
-                what: format!("world {what} {}", t.topic),
-            })
+        .filter_map(|(what, topic)| Some((what, &topic.as_ref()?.topic)))
+        .chain(tracked)
+        .map(|(what, topic)| Check {
+            ok: has_topic(topic),
+            what: format!("world {what} {topic}"),
         })
         .collect();
     let services = [
         ("history", &world.history, WorldConfig::HISTORY_TYPE),
         ("approach", &world.approach, WorldConfig::APPROACH_TYPE),
+        ("view", &world.view, WorldConfig::VIEW_TYPE),
+        (
+            "forget_views",
+            &world.forget_views,
+            WorldConfig::FORGET_TYPE,
+        ),
+        (
+            "search_views",
+            &world.search_views,
+            WorldConfig::SEARCH_TYPE,
+        ),
+        ("tell_place", &world.tell_place, WorldConfig::TELL_TYPE),
+        (
+            "change_report",
+            &world.change_report,
+            WorldConfig::CHANGES_TYPE,
+        ),
+        ("judge_change", &world.judge_change, WorldConfig::JUDGE_TYPE),
     ];
+    let track = world.track.as_ref();
     let named = services
         .into_iter()
         .filter_map(|(what, name, ty)| Some((what, name.as_ref()?, ty)))
+        .chain(track.map(|t| ("track", &t.service, WorldConfig::TRACK_TYPE)))
         .collect();
     out.extend(answering("world", named, robot).await);
     out

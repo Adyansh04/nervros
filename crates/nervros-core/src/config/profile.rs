@@ -126,6 +126,9 @@ pub struct KeyframesConfig {
     /// The longest side of a kept frame, px.
     #[serde(default = "default_keyframe_edge")]
     pub edge_px: u32,
+    /// What is blurred in a frame before it is kept: a label of the cameras' detectors, such as "person".
+    /// Only frames a detector has looked through are kept then.
+    pub blur: Option<String>,
 }
 
 fn default_keyframe_period() -> f64 {
@@ -535,6 +538,9 @@ pub struct MissionConfig {
     pub stop: String,
     /// `PauseMission` service, for pausing and resuming a mission from the chat and the window.
     pub pause: Option<String>,
+    /// `Checkpoint` service: the executor's missions wait after each step for NervROS to say
+    /// whether it did its work. Without it the work is judged only when the mission ends.
+    pub checkpoint: Option<String>,
     /// `PreviewMission` service, for the picture of a plan beside its approval card.
     pub preview: Option<String>,
     /// `DefineSkill` and `ForgetSkill` services, for the skills the agent teaches the robot.
@@ -569,6 +575,54 @@ pub struct MissionConfig {
     /// `LendResources` service: the executor lends the arms it holds to the arm moves NervROS
     /// runs itself, and takes them back after.
     pub lend: Option<String>,
+    /// What the robot measures that says how a step went, read before and after each one and shown
+    /// when it fails.
+    #[serde(default, rename = "signal")]
+    pub signals: Vec<SignalConfig>,
+}
+
+/// One number the robot measures, such as how far a hand has closed.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalConfig {
+    /// What it is, for the model: "right hand closed by".
+    pub name: String,
+    /// The topic it is on.
+    pub topic: String,
+    /// The topic's type.
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    /// The number in the message: `force.z`, `data[2]`, or `position[left_finger]`, where the
+    /// message's `name` array says which it is, as in a `JointState`. Of several, their mean.
+    pub fields: Vec<String>,
+    /// What the mean is multiplied by: another unit, or -1 for a finger that closes backwards.
+    #[serde(default = "one")]
+    pub scale: f64,
+    /// Its unit.
+    #[serde(default)]
+    pub unit: String,
+    /// The hand it is about, or `base`; empty for every step.
+    #[serde(default)]
+    pub about: String,
+    /// What a value says, the first that fits.
+    #[serde(default)]
+    pub means: Vec<Meaning>,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+/// What a signal says between two bounds.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Meaning {
+    /// Fits from this value up.
+    pub from: Option<f64>,
+    /// Fits below this value.
+    pub below: Option<f64>,
+    /// In words: "closed on nothing".
+    pub says: String,
 }
 
 /// The executor's skills the plan checks know: names, units and signs are the robot's own, so
@@ -649,6 +703,36 @@ pub struct WorldConfig {
     /// canopy's `GetApproachPose` service: where the robot can stand for a room, whose centre may
     /// be under a table, or for an object.
     pub approach: Option<String>,
+    /// canopy's `GetView` service: a picture it kept, for `recall`.
+    pub view: Option<String>,
+    /// canopy's `ForgetViews` service: deletes its pictures, for `forget`.
+    pub forget_views: Option<String>,
+    /// canopy's `SearchViews` service: looks through its pictures for a thing the map does not
+    /// hold, for `search_views`.
+    pub search_views: Option<String>,
+    /// canopy's `TellPlace` service: where a person says a thing is, for `tell_place`.
+    pub tell_place: Option<String>,
+    /// canopy's `ChangeReport` service: what is different since a time, for `changes`.
+    pub change_report: Option<String>,
+    /// canopy's `JudgeChange` service: whether a change it reported is so, for `changes`.
+    pub judge_change: Option<String>,
+    /// What keeps a moving thing in sight, for a robot that follows it.
+    pub track: Option<TrackConfig>,
+    /// What canopy calls this robot, when it serves several on one map (its `robots`): where this
+    /// one can stand, what its cameras look at and whom it follows is then asked in its name.
+    #[serde(default)]
+    pub robot: String,
+}
+
+/// `[world] track`: who looks for a moving thing, and where its place comes out.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackConfig {
+    /// canopy's `Track` service, asked again and again while the thing is followed.
+    pub service: String,
+    /// Where the thing is each time it is seen, as a `geometry_msgs/msg/PoseStamped` in the map
+    /// frame.
+    pub topic: String,
 }
 
 impl WorldConfig {
@@ -656,6 +740,20 @@ impl WorldConfig {
     pub const HISTORY_TYPE: &str = "canopy_msgs/srv/ObjectHistory";
     /// The type of the `approach` service.
     pub const APPROACH_TYPE: &str = "canopy_msgs/srv/GetApproachPose";
+    /// The type of the `view` service.
+    pub const VIEW_TYPE: &str = "canopy_msgs/srv/GetView";
+    /// The type of the `forget_views` service.
+    pub const FORGET_TYPE: &str = "canopy_msgs/srv/ForgetViews";
+    /// The type of the `search_views` service.
+    pub const SEARCH_TYPE: &str = "canopy_msgs/srv/SearchViews";
+    /// The type of the `tell_place` service.
+    pub const TELL_TYPE: &str = "canopy_msgs/srv/TellPlace";
+    /// The type of the `change_report` service.
+    pub const CHANGES_TYPE: &str = "canopy_msgs/srv/ChangeReport";
+    /// The type of the `judge_change` service.
+    pub const JUDGE_TYPE: &str = "canopy_msgs/srv/JudgeChange";
+    /// The type of the `track` service.
+    pub const TRACK_TYPE: &str = "canopy_msgs/srv/Track";
 }
 
 /// What the viewer draws beyond the world model.
@@ -676,14 +774,15 @@ pub struct VizConfig {
 }
 
 /// A topic the viewer draws in the world as RViz would.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LayerConfig {
     /// What the app's Layers list calls it.
     pub name: String,
     /// The topic.
     pub topic: String,
-    /// One of [`LAYER_TYPES`].
+    /// Its message type, such as `nav_msgs/msg/Path`. A type the viewer has no drawing for is
+    /// drawn by the poses and points its definition holds.
     #[serde(rename = "type")]
     pub msg_type: String,
     /// For a marker array, the namespaces to draw; all when empty.
@@ -697,18 +796,42 @@ pub struct LayerConfig {
     /// The heading the Layers tab lists it under, such as `Navigation`; one chosen by its type
     /// otherwise.
     pub group: Option<String>,
-    /// How an occupancy grid is drawn: `costmap` for Nav2's costs, a gradient from the inflation
-    /// out to the obstacles; its occupied cells in its colour otherwise.
+    /// How it is drawn where a type has more than one way: `costmap` for an occupancy grid of
+    /// Nav2's costs, `axes` for poses, and for a point cloud `flat`, `height` or the name of the
+    /// field that colours it.
     pub style: Option<String>,
+    /// The shape each entry of a type without a drawing becomes; by its fields when left out.
+    pub draw: Option<LayerShape>,
+    /// The field that lists the entries, such as `tracks`: the first list with a pose or a point
+    /// in it when left out, else the message itself.
+    pub each: Option<String>,
+    /// An entry's pose, position or list of points, such as `state.pose`.
+    pub pose: Option<String>,
+    /// An entry's size, a vector or one number, m.
+    pub size: Option<String>,
+    /// An entry's name.
+    pub label: Option<String>,
 }
 
-/// The message types a `[[viz.layer]]` can draw.
-pub const LAYER_TYPES: [&str; 4] = [
-    "nav_msgs/msg/OccupancyGrid",
-    "visualization_msgs/msg/MarkerArray",
-    "sensor_msgs/msg/LaserScan",
-    "geometry_msgs/msg/PolygonStamped",
-];
+/// A shape for what a message without a drawing of its own holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerShape {
+    /// A dot at each place.
+    Points,
+    /// An arrow along each pose's x axis.
+    Arrows,
+    /// The three axes of each pose.
+    Axes,
+    /// Each entry's points joined.
+    Lines,
+    /// A box of each entry's size.
+    Boxes,
+    /// A ball of each entry's size.
+    Spheres,
+    /// Its name alone.
+    Text,
+}
 
 /// A named place.
 #[derive(Debug, Clone, Deserialize)]
@@ -818,7 +941,12 @@ impl Profile {
         Ok(profile)
     }
 
-    /// The zones' names are unique and each zone and speed usable, within the speeds allowed.
+    /// What the world model calls this robot, `[world] robot`: empty when it has but one.
+    #[must_use]
+    pub fn named_to_world(&self) -> &str {
+        self.world.as_ref().map_or("", |world| &world.robot)
+    }
+
     /// Refuses a name NervROS itself sends to that the hard deny list forbids: these come from
     /// the profile, past every tool's check, and a typo such as a heartbeat named `rt/lowcmd`
     /// would otherwise go out.
@@ -828,6 +956,7 @@ impl Profile {
             sent.extend([m.execute.as_str(), &m.validate, &m.catalog, &m.stop]);
             let optional = [
                 &m.pause,
+                &m.checkpoint,
                 &m.preview,
                 &m.define_skill,
                 &m.forget_skill,
@@ -878,6 +1007,7 @@ impl Profile {
         Ok(())
     }
 
+    /// The zones' names are unique and each zone and speed usable, within the speeds allowed.
     fn check_zones(&self) -> Result<(), ProfileError> {
         let g = &self.geofence;
         let top_ok = g.top_speed_mps.is_none_or(|t| t.is_finite() && t > 0.0);
@@ -932,6 +1062,16 @@ impl Profile {
                     .to_owned(),
             ));
         }
+        for signal in self.mission.iter().flat_map(|m| &m.signals) {
+            let bounds = signal.means.iter().flat_map(|m| [m.from, m.below]);
+            let mut numbers = bounds.flatten().chain([signal.scale]);
+            if !numbers.all(f64::is_finite) {
+                return Err(ProfileError::Invalid(format!(
+                    "[[mission.signal]] `{}`: scale, from and below are finite numbers",
+                    signal.name
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -943,10 +1083,11 @@ impl Profile {
             || b.tool_calls == 0
             || b.wall_time.is_zero()
             || self.policy.approval_ttl.is_zero()
+            || self.policy.question_ttl.is_zero()
         {
             return Err(ProfileError::Invalid(
-                "[policy] budgets (model_calls, tool_calls, wall_time) and approval_ttl must be \
-                 above 0"
+                "[policy] budgets (model_calls, tool_calls, wall_time), approval_ttl and \
+                 question_ttl must be above 0"
                     .to_owned(),
             ));
         }
@@ -1001,12 +1142,11 @@ impl Profile {
             ));
         }
         for layer in self.viz.iter().flat_map(|v| &v.layers) {
-            if !LAYER_TYPES.contains(&layer.msg_type.as_str()) {
+            let named = layer.msg_type.parse::<rosidl_schema::TypeName>();
+            if !named.is_ok_and(|n| n.kind == rosidl_schema::Kind::Msg) {
                 return Err(ProfileError::Invalid(format!(
-                    "[[viz.layer]] `{}`: the viewer draws {}, not {}",
-                    layer.name,
-                    LAYER_TYPES.join(", "),
-                    layer.msg_type
+                    "[[viz.layer]] `{}`: `{}` is no message type, such as nav_msgs/msg/Path",
+                    layer.name, layer.msg_type
                 )));
             }
         }
@@ -1172,15 +1312,13 @@ mod tests {
         );
         let fine = format!("{BASE}{LOOK}[segment]\nservice = \"/segmenter/segment\"\n");
         assert!(check(&fine).is_ok());
-        let odd = format!(
-            "{BASE}[[viz.layer]]\nname = \"Cloud\"\ntopic = \"/c\"\ntype = \"sensor_msgs/msg/PointCloud2\"\n"
-        );
-        assert!(
-            check(&odd)
-                .unwrap_err()
-                .to_string()
-                .contains("the viewer draws")
-        );
+        let layer =
+            |lines: &str| format!("{BASE}[[viz.layer]]\nname = \"L\"\ntopic = \"/l\"\n{lines}");
+        let odd = check(&layer("type = \"PointCloud2\"\n")).unwrap_err();
+        assert!(odd.to_string().contains("is no message type"), "{odd}");
+        let own =
+            "type = \"my_msgs/msg/Tracks\"\ndraw = \"boxes\"\neach = \"tracks\"\nlabel = \"id\"\n";
+        assert!(check(&layer(own)).is_ok(), "a type of another project");
     }
 
     #[test]

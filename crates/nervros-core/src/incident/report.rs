@@ -13,6 +13,7 @@ use super::playbook::{Kind, Loaded};
 use super::recorder::Recording;
 use super::trigger::Trigger;
 use crate::lock;
+use crate::memory::Period;
 use crate::persist::{read_or_default, write_atomic};
 
 /// Incidents kept per robot.
@@ -202,7 +203,7 @@ struct File {
 
 /// The robot's incidents, written through to their file.
 #[derive(Debug)]
-pub(crate) struct Store {
+pub struct Store {
     path: Option<PathBuf>,
     file: Mutex<File>,
     /// The incidents as readers see them, swapped whole on each add: a window that draws them
@@ -213,7 +214,9 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    pub(crate) fn open(path: Option<PathBuf>) -> Self {
+    /// The incidents kept in `path`, or ones that end with this program without.
+    #[must_use]
+    pub fn open(path: Option<PathBuf>) -> Self {
         let file: File = path.as_deref().map(read_or_default).unwrap_or_default();
         Self {
             path,
@@ -231,12 +234,19 @@ impl Store {
     }
 
     pub(crate) fn add(&self, incident: Incident) {
-        let _writing = lock(&self.writing);
-        let bytes = {
-            let mut f = lock(&self.file);
+        self.change(|f| {
             f.incidents.push(incident);
             let over = f.incidents.len().saturating_sub(KEPT);
             f.incidents.drain(..over);
+        });
+    }
+
+    /// Changes the incidents, and what readers and the file have of them.
+    fn change(&self, change: impl FnOnce(&mut File)) {
+        let _writing = lock(&self.writing);
+        let bytes = {
+            let mut f = lock(&self.file);
+            change(&mut f);
             *lock(&self.shown) = f.incidents.clone().into();
             self.path
                 .as_ref()
@@ -249,8 +259,14 @@ impl Store {
         }
     }
 
+    /// Deletes the incidents opened in `period`; numbers are not given twice.
+    pub fn forget(&self, period: Period) {
+        self.change(|f| f.incidents.retain(|i| !period.holds(i.opened_s)));
+    }
+
     /// Newest last.
-    pub(crate) fn list(&self) -> Arc<[Incident]> {
+    #[must_use]
+    pub fn list(&self) -> Arc<[Incident]> {
         Arc::clone(&lock(&self.shown))
     }
 }

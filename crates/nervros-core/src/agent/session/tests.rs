@@ -10,10 +10,10 @@ use tokio::sync::broadcast;
 
 use super::approval::{Unanswered, take_unanswered};
 use super::config::SessionConfig;
-use super::event::{Command, Event, is_stop_word, only_pause_word, pause_word};
+use super::event::{Command, Event, NotApproved, is_stop_word, only_pause_word, pause_word};
 use super::*;
 use crate::guard::{Guard, Policy};
-use crate::llm::{AgentBuilder, AgentSource, History, LlmError};
+use crate::llm::{AgentBuilder, AgentSource, History, LlmError, ModelSettings};
 use crate::lock;
 use crate::providers::Role;
 use crate::providers::router::Need;
@@ -24,6 +24,8 @@ use crate::tools::{Assessment, Registry, Risk, Status, Tool, ToolOutcome, ToolSp
 struct Scripted {
     model: MockCompletionModel,
     streams: bool,
+    /// How many models a turn may fall back through.
+    models: usize,
     /// Requests the quota grants; no limit when `None`.
     allowed: Option<usize>,
     /// Requests granted so far.
@@ -36,6 +38,8 @@ struct Scripted {
     parked: Mutex<Vec<Duration>>,
     /// Sees images in tool results.
     sees: bool,
+    /// Its own tools and advice.
+    settings: ModelSettings,
 }
 
 impl Scripted {
@@ -43,19 +47,21 @@ impl Scripted {
         Self {
             model,
             streams: false,
+            models: 1,
             allowed: None,
             taken: std::sync::atomic::AtomicUsize::new(0),
             minute_refusals: std::sync::atomic::AtomicUsize::new(0),
             ready_after: None,
             parked: Mutex::default(),
             sees: false,
+            settings: ModelSettings::default(),
         }
     }
 }
 
 impl AgentSource for Scripted {
     fn candidates(&self, _role: Role, _need: Need) -> Vec<String> {
-        vec!["mock".into()]
+        vec!["mock".into(); self.models]
     }
     fn builder(&self, _id: &str) -> Result<AgentBuilder, LlmError> {
         Ok(AgentBuilder::new(self.model.clone()))
@@ -87,6 +93,9 @@ impl AgentSource for Scripted {
     }
     fn sees_results(&self, _id: &str) -> bool {
         self.sees
+    }
+    fn settings(&self, _id: &str) -> ModelSettings {
+        self.settings.clone()
     }
 }
 
@@ -633,6 +642,71 @@ async fn a_turn_calls_a_tool_and_replies() {
 }
 
 #[tokio::test]
+async fn a_model_with_a_short_tool_list_finds_the_others_and_calls_them() {
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call(
+            "c1",
+            "find_tool",
+            json!({"need": "write a topic to a file"}),
+        ),
+        MockTurn::tool_call(
+            "c2",
+            "use_tool",
+            json!({"tool": "bag", "args": {"topics": ["/odom"]}}),
+        ),
+        MockTurn::text("Recorded."),
+    ]);
+    let mut registry = Registry::default();
+    for (name, about) in [
+        ("find_objects", "Finds things."),
+        ("bag", "Records topics to a file."),
+        ("tf", "Where one frame is in another."),
+    ] {
+        let spec = ToolSpec::new(name, about, json!({"type": "object"}), Risk::Observe);
+        registry.add(Arc::new(Echo(spec))).unwrap();
+    }
+    let source = Scripted {
+        settings: ModelSettings {
+            tool_list: vec!["find_*".to_owned()],
+            tool_search: true,
+            advice: "Answer in one line.".to_owned(),
+        },
+        ..Scripted::new(model.clone())
+    };
+    let session = Session::start(
+        Arc::new(source),
+        Arc::new(registry),
+        Arc::new(Guard::new(Policy::default())),
+        None,
+        SessionConfig::default(),
+    );
+    let mut rx = session.subscribe();
+    session.send(Command::User("Record a bag of two topics to a file".into()));
+    let events = collect_until_finished(&mut rx, |_| None, &session).await;
+    let called: Vec<(&str, &Value)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted { tool, args, .. } => Some((tool.as_str(), args)),
+            _ => None,
+        })
+        .collect();
+    let search = json!({"need": "write a topic to a file"});
+    let record = json!({"topics": ["/odom"]});
+    assert_eq!(called, [("find_tool", &search), ("bag", &record)]);
+    let requests = model.requests();
+    let given: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(given, ["find_objects", "find_tool", "use_tool"]);
+    let asked = format!("{:?}", requests[0]);
+    assert!(asked.contains("Answer in one line."), "{asked}");
+    assert!(
+        asked.contains("Of your other tools these may fit"),
+        "{asked}"
+    );
+    let found = format!("{:?}", requests[1].chat_history);
+    assert!(found.contains("Records topics to a file."), "{found}");
+}
+
+#[tokio::test]
 async fn a_streamed_reply_arrives_in_pieces_then_whole() {
     use rig::test_utils::MockStreamEvent;
     let model = MockCompletionModel::from_stream_turns([vec![
@@ -711,6 +785,38 @@ async fn the_operator_compacts_and_resumes_a_conversation() {
         .unwrap()
         .unwrap();
     assert!(matches!(restored, Event::Restored { exchanges } if exchanges.len() == 4));
+}
+
+#[tokio::test]
+async fn a_conversation_that_is_forgotten_goes_once_the_reply_under_way_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("history.json");
+    let model = MockCompletionModel::from_turns([MockTurn::text("It is gone.")]);
+    let session = Session::start(
+        Arc::new(Scripted::new(model)),
+        registry(Risk::Observe),
+        Arc::new(Guard::new(Policy::default())),
+        None,
+        SessionConfig {
+            history_file: Some(file.clone()),
+            resume: Some(History::sample(2, 10)),
+            ..SessionConfig::default()
+        },
+    );
+    let mut rx = session.subscribe();
+    session.send(Command::User("Forget all of today.".into()));
+    session.send(Command::StartAfresh);
+    let events = collect_until_finished(&mut rx, |_| None, &session).await;
+    assert!(events.iter().any(|e| matches!(e, Event::Reply { .. })));
+    let next = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    assert!(matches!(next, Ok(Ok(Event::StartedAfresh))), "{next:?}");
+    let emptied = async {
+        while std::fs::read_to_string(&file).map_or(true, |text| text.contains("Forget")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(5), emptied).await;
+    assert!(waited.is_ok(), "the file still holds it");
 }
 
 struct Slow(ToolSpec, Duration);
@@ -1780,4 +1886,227 @@ async fn a_profile_rule_refuses_one_value_and_asks_before_another() {
     assert!(events.iter().any(
         |e| matches!(e, Event::ApprovalRequested { reason, .. } if reason == "the bedroom is private")
     ));
+}
+
+/// Two calls of a tool that moves the robot, then a reply, with the robot armed.
+fn moves_twice() -> (MockCompletionModel, Session) {
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call("c1", "find_objects", json!({"query": "right"})),
+        MockTurn::tool_call("c2", "find_objects", json!({"query": "left"})),
+        MockTurn::text("Done."),
+    ]);
+    let guard = Arc::new(Guard::new(Policy::default()));
+    guard.set_armed(true);
+    let session = Session::start(
+        Arc::new(Scripted::new(model.clone())),
+        registry(Risk::Motion),
+        guard,
+        None,
+        SessionConfig::default(),
+    );
+    (model, session)
+}
+
+#[tokio::test]
+async fn words_typed_at_a_request_change_it_and_a_yes_approves_it() {
+    let (model, session) = moves_twice();
+    let mut rx = session.subscribe();
+    session.send(Command::User("Pick it up".into()));
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let operator = |e: &Event| match e {
+        Event::ApprovalRequested { .. } => {
+            let said = ["With the left hand, please", "Yes!"][asked.fetch_add(1, Ordering::SeqCst)];
+            Some(Command::User(said.into()))
+        }
+        _ => None,
+    };
+    let events = collect_until_finished(&mut rx, operator, &session).await;
+    let resolved: Vec<(bool, Option<NotApproved>)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ApprovalResolved {
+                approved,
+                not_approved,
+                ..
+            } => Some((*approved, *not_approved)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resolved,
+        [(false, Some(NotApproved::Changed)), (true, None)]
+    );
+    let told = format!("{:?}", model.requests()[1].chat_history);
+    assert!(
+        told.contains("With the left hand, please") && told.contains("Nothing ran"),
+        "{told}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Steer { text, .. } if text.contains("left hand"))),
+        "the words stay in the conversation: {events:?}"
+    );
+}
+
+/// A session whose model asks which mug, the red or the blue, then goes on with `then`.
+fn asks_which_mug(then: Vec<MockTurn>) -> (MockCompletionModel, Session) {
+    let asks = Arc::new(crate::asks::Asks::new(Duration::from_secs(5)));
+    let question =
+        json!({"question": "Which mug?", "choices": [{"label": "red"}, {"label": "blue"}]});
+    let turns = std::iter::once(MockTurn::tool_call("c1", "ask", question)).chain(then);
+    let model = MockCompletionModel::from_turns(turns.collect::<Vec<_>>());
+    let mut tools = Registry::default();
+    tools
+        .add(Arc::new(crate::asks::AskTool::new(Arc::clone(&asks))))
+        .unwrap();
+    let source = Scripted {
+        models: 2,
+        ..Scripted::new(model.clone())
+    };
+    let session = Session::start(
+        Arc::new(source),
+        Arc::new(tools),
+        Arc::new(Guard::new(Policy::default())),
+        None,
+        SessionConfig {
+            asks: Some(Arc::clone(&asks)),
+            ..SessionConfig::default()
+        },
+    );
+    asks.attach(session.handle());
+    (model, session)
+}
+
+/// The answers the questions in `events` got.
+fn answers(events: &[Event]) -> Vec<Option<&str>> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Answered { answer, .. } => Some(answer.as_deref()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn what_is_typed_while_a_question_waits_answers_it() {
+    let (model, session) = asks_which_mug(vec![MockTurn::text("The blue one it is.")]);
+    let mut rx = session.subscribe();
+    session.send(Command::User("Take the mug".into()));
+    let operator = |e: &Event| matches!(e, Event::Asked { .. }).then(|| Command::User("2".into()));
+    let events = collect_until_finished(&mut rx, operator, &session).await;
+    assert_eq!(answers(&events), [Some("blue")]);
+    let told = format!("{:?}", model.requests()[1].chat_history);
+    assert!(told.contains("blue"), "{told}");
+}
+
+#[tokio::test]
+async fn what_a_button_says_answers_no_question() {
+    let (_, session) = asks_which_mug(vec![MockTurn::text("The blue one it is.")]);
+    let mut rx = session.subscribe();
+    session.send(Command::User("Take the mug".into()));
+    let operator = |e: &Event| match e {
+        Event::Asked { .. } => Some(Command::Begin("Explore the building".into())),
+        // It is heard, and the question still waits.
+        Event::Steer { text, .. } if text.contains("Explore") => Some(Command::User("2".into())),
+        _ => None,
+    };
+    let events = collect_until_finished(&mut rx, operator, &session).await;
+    assert_eq!(answers(&events), [Some("blue")]);
+}
+
+#[tokio::test]
+async fn a_stop_typed_into_a_question_or_a_request_stops_the_robot() {
+    let (_, session) = asks_which_mug(vec![MockTurn::text("Halt it is.")]);
+    let mut rx = session.subscribe();
+    session.send(Command::User("Take the mug".into()));
+    let operator = |e: &Event| match e {
+        Event::Asked { id, .. } => Some(Command::Answer {
+            id: *id,
+            text: "Stop!".into(),
+        }),
+        _ => None,
+    };
+    let mut events = collect_until_finished(&mut rx, operator, &session).await;
+    let halted = |all: &[Event]| all.iter().any(|e| matches!(e, Event::Halted { .. }));
+    // The question closes once its asker, whose call was cut off, is gone.
+    events.extend(more_until(&mut rx, |all| !answers(all).is_empty()).await);
+    assert!(halted(&events), "{events:?}");
+    assert_eq!(answers(&events), [None], "it is no answer");
+
+    let (_, session) = moves_twice();
+    let mut rx = session.subscribe();
+    session.send(Command::User("Pick it up".into()));
+    let operator = |e: &Event| match e {
+        Event::ApprovalRequested { id, .. } => Some(Command::Change {
+            id: *id,
+            text: "stop".into(),
+        }),
+        _ => None,
+    };
+    let mut events = collect_until_finished(&mut rx, operator, &session).await;
+    events.extend(more_until(&mut rx, halted).await);
+    assert!(halted(&events), "{events:?}");
+}
+
+#[tokio::test]
+async fn an_answer_is_told_to_the_model_that_takes_over() {
+    let (model, session) = asks_which_mug(vec![
+        MockTurn::error("the model broke"),
+        MockTurn::text("I will look."),
+        MockTurn::text("The blue one, then."),
+    ]);
+    let mut rx = session.subscribe();
+    session.send(Command::User("Take the mug".into()));
+    let operator = |e: &Event| matches!(e, Event::Asked { .. }).then(|| Command::User("2".into()));
+    collect_until_finished(&mut rx, operator, &session).await;
+    // No tool result carried it, so it comes as a message of its own.
+    collect_until_finished(&mut rx, |_| None, &session).await;
+    let requests = model.requests();
+    let told = format!("{:?}", requests.last().unwrap().chat_history);
+    assert!(told.contains("blue (asked: Which mug?)"), "{told}");
+}
+
+#[tokio::test]
+async fn words_typed_at_a_card_no_turn_waits_for_answer_it_too() {
+    for (typed, approved) in [("Yes", true), ("Use the left hand", false)] {
+        let guard = Arc::new(Guard::new(Policy::default()));
+        guard.set_armed(true);
+        let spec = ToolSpec::new(
+            "run_mission",
+            "Runs.",
+            json!({"type": "object"}),
+            Risk::Motion,
+        );
+        let model = MockCompletionModel::from_turns([MockTurn::text("With the left hand, then.")]);
+        let session = Session::start(
+            Arc::new(Scripted::new(model.clone())),
+            one_tool(Arc::new(Editable(spec))),
+            guard,
+            None,
+            SessionConfig::default(),
+        );
+        let mut rx = session.subscribe();
+        session.send(Command::Run {
+            tool: "run_mission".into(),
+            args: json!({"ok": true}),
+        });
+        let mut said = false;
+        let answered = loop {
+            let next = tokio::time::timeout(Duration::from_secs(5), rx.recv());
+            match next.await.unwrap().unwrap() {
+                Event::ApprovalRequested { .. } => session.send(Command::User(typed.into())),
+                Event::ApprovalResolved { approved, .. } => break approved,
+                Event::User { .. } => said = true,
+                _ => {}
+            }
+        };
+        assert_eq!(answered, approved, "{typed}");
+        let turn = |all: &[Event]| all.iter().any(|e| matches!(e, Event::TurnFinished { .. }));
+        let events = more_until(&mut rx, turn).await;
+        said |= events.iter().any(|e| matches!(e, Event::User { .. }));
+        assert_eq!(said, !approved, "words of their own begin a turn: {typed}");
+        assert_eq!(model.requests().len(), usize::from(!approved));
+    }
 }

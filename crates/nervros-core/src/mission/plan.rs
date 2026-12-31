@@ -12,12 +12,20 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::catalog::{Arg, Catalog, GO_TO_PLACE, GO_TO_POSE, GO_TO_TARGET, Skill, WALK_ROUTE};
+use super::catalog::{
+    Arg, Catalog, GO_TO_PLACE, GO_TO_POSE, GO_TO_TARGET, Skill, WALK_GRAPH, WALK_ROUTE,
+};
+use super::check::AT_PLACE_M;
 use super::hands::in_words;
 use crate::profile::PlaceConfig;
+use crate::zones::Held;
 
 /// Plans longer than this are split by the model into several missions.
 pub const MAX_STEPS: usize = 12;
+/// What a step that says how long it takes has beside that, to start and to end, s.
+const LASTS_SPARE_S: f64 = 30.0;
+/// What a `Checkpoint` in the tree is named by, before the id of the step it judges: `check_s2`.
+pub(super) const CHECKPOINT_NAME: &str = "check_";
 const MAX_RETRIES: u8 = 2;
 /// The longest id a plan may give a step.
 const MAX_ID: usize = 24;
@@ -147,6 +155,35 @@ impl Links<'_> {
     fn taken(&self, step: &Step) -> Option<&BTreeSet<String>> {
         step.id.as_ref().and_then(|id| self.taken.get(id))
     }
+
+    /// What a walk to a label leaves the robot at, `at(red mug)`, when a later step takes the
+    /// object it chose.
+    fn chosen(&self, step: &Step, spot: Option<&Spot>) -> Option<String> {
+        spot.filter(|s| s.xy.is_none())
+            .filter(|_| self.taken(step).is_some_and(|t| t.contains("target_id")))
+            .map(|s| format!("at({})", s.id))
+    }
+
+    /// What step `id` should leave, by the keys the tree hands things on under: a walk to a label
+    /// ends at whichever object it chose, which it hands on.
+    fn expected(&self, id: &str, left: Vec<String>, chosen: Option<&str>) -> Vec<String> {
+        left.into_iter()
+            .map(|p| match chosen {
+                Some(at) if at == p => format!("at({{{id}_target_id}})"),
+                _ => self.keyed(&p),
+            })
+            .collect()
+    }
+
+    /// `predicate` with each `{look.object_id}` of the plan as the key the tree hands it on under,
+    /// `{s1_object_id}`.
+    fn keyed(&self, predicate: &str) -> String {
+        self.produced
+            .iter()
+            .fold(predicate.to_owned(), |p, (name, by)| {
+                p.replace(&format!("{{{name}."), &format!("{{{}_", by.compiled))
+            })
+    }
 }
 
 /// Checks the plan's step ids, and gathers which outputs later steps take from each.
@@ -213,8 +250,19 @@ pub struct Thing {
     pub id: String,
     /// Its name or label.
     pub name: String,
+    /// Everything the world model calls it, its name and its label, to find it by in words.
+    pub called: String,
     /// Where it is on the map, when known.
     pub xy: Option<(f64, f64)>,
+    /// The room an object is in, by its id; empty when unknown, and for a room.
+    pub room: String,
+}
+
+impl Thing {
+    /// Every word for it.
+    pub(super) fn words(&self) -> String {
+        format!("{} {}", self.name, self.called)
+    }
 }
 
 /// What exists when a plan is compiled, and the robot as it starts.
@@ -224,18 +272,39 @@ pub struct World {
     pub places: Vec<PlaceConfig>,
     /// Rooms, placed at their centroids.
     pub rooms: Vec<Thing>,
+    /// The room each named place is in, by the place's name and the room's id.
+    pub place_rooms: BTreeMap<String, String>,
     /// Objects.
     pub objects: Vec<Thing>,
     /// The robot on the map, when known.
     pub robot: Option<(f64, f64)>,
+    /// Which way it faces, radians, when known.
+    pub heading: Option<f64>,
     /// What each hand holds, by arm; empty when nothing.
     pub holding: BTreeMap<String, String>,
+    /// What the robot's hands get to, when its arms are modelled.
+    pub reach: Option<super::reach::Reach>,
 }
 
 impl World {
     /// Whether an object or room with this id is in the world model.
     fn knows(&self, id: &str) -> bool {
         self.objects.iter().chain(&self.rooms).any(|t| t.id == id)
+    }
+
+    /// The things with these ids, with what the world model calls them.
+    pub(super) fn held(&self, ids: &[String]) -> Vec<Held> {
+        ids.iter()
+            .map(|id| Held {
+                id: id.clone(),
+                name: self
+                    .objects
+                    .iter()
+                    .find(|o| o.id == *id)
+                    .map(Thing::words)
+                    .unwrap_or_default(),
+            })
+            .collect()
     }
 
     /// Whether the world model holds `id` as what an argument `names`: an object, a room, or
@@ -253,12 +322,14 @@ impl World {
 struct Spot {
     id: String,
     xy: Option<(f64, f64)>,
+    yaw: Option<f64>,
 }
 
 /// The robot as the plan so far leaves it.
 struct Sim {
     at: Option<String>,
     xy: Option<(f64, f64)>,
+    yaw: Option<f64>,
     holding: BTreeMap<String, String>,
     /// Where each placed object rests: the object, its host and `inside` or `on`.
     placed: Vec<(String, String, &'static str)>,
@@ -267,7 +338,38 @@ struct Sim {
 }
 
 impl Sim {
-    fn near(&self, target: &str, world: &World) -> bool {
+    /// The robot as a plan begins.
+    fn of(world: &World) -> Self {
+        Self {
+            at: None,
+            xy: world.robot,
+            yaw: world.heading,
+            holding: world.holding.clone(),
+            placed: Vec::new(),
+            arms: BTreeMap::new(),
+        }
+    }
+
+    /// What its hands hold, by id.
+    fn in_hand(&self) -> Vec<String> {
+        let held = self.holding.values().filter(|held| !held.is_empty());
+        held.cloned().collect()
+    }
+
+    /// The named place the robot is at: the one the plan walked to last or, before any walk, the
+    /// one it stands at now.
+    fn place<'w>(&self, world: &'w World) -> Option<&'w PlaceConfig> {
+        world.places.iter().find(|p| match (&self.at, self.xy) {
+            (Some(at), _) => p.name == *at,
+            (None, Some((x, y))) => (p.pose.x - x).hypot(p.pose.y - y) <= AT_PLACE_M,
+            (None, None) => false,
+        })
+    }
+
+    /// Whether the robot is near enough to `target` for `step` to handle it: beside it with it in
+    /// its hand's reach, or at a named place its hand gets to it from. Such a place was chosen to
+    /// work from, and a walk up to the thing would only take the robot off it.
+    fn near(&self, target: &str, (step, skill): (&Step, &Skill), world: &World) -> bool {
         if self.at.as_deref() == Some(target) {
             return true;
         }
@@ -280,9 +382,17 @@ impl Sim {
             return true;
         }
         let thing = world.objects.iter().find(|o| o.id == target);
-        match (self.xy, thing.and_then(|t| t.xy)) {
-            (Some((x, y)), Some((tx, ty))) => (tx - x).hypot(ty - y) <= NEAR_M,
-            _ => false,
+        let (Some((x, y)), Some((tx, ty))) = (self.xy, thing.and_then(|t| t.xy)) else {
+            return false;
+        };
+        let gets = world.reach.as_ref().and_then(|reach| {
+            let (hand, _) = super::reach::handled(&step.args, skill, reach.arm())?;
+            reach.gets(hand, target, skill, (x, y, self.yaw))
+        });
+        match gets {
+            Some(gets) if self.place(world).is_some() => gets,
+            Some(false) => false,
+            _ => (tx - x).hypot(ty - y) <= NEAR_M,
         }
     }
 
@@ -305,7 +415,7 @@ impl Sim {
                 ("near", [x]) => {
                     if let Some(target) = value(x)
                         && world.knows(&target)
-                        && !self.near(&target, world)
+                        && !self.near(&target, (step, skill), world)
                     {
                         problem(
                             x,
@@ -441,9 +551,16 @@ impl Sim {
         self.holding.get(arm).cloned().unwrap_or_default()
     }
 
-    /// What holds once every step has run: where the last walk leaves the robot, what each hand
-    /// still holds and what went into what.
+    /// What holds once every step has run, of what can be named beforehand: what a step finds is
+    /// known only once it runs, so nothing can be checked against it.
     fn end_state(&self) -> Vec<String> {
+        let mut out = self.state();
+        out.retain(|p| !p.contains('{'));
+        out
+    }
+
+    /// Where the last walk leaves the robot, what each hand still holds and what went into what.
+    fn state(&self) -> Vec<String> {
         let mut out: Vec<String> = self.at.iter().map(|p| format!("at({p})")).collect();
         out.extend(
             self.holding
@@ -453,14 +570,12 @@ impl Sim {
         );
         out.extend(self.placed.iter().map(|(o, c, r)| format!("{r}({o}, {c})")));
         out.extend(self.arms.iter().map(|(a, p)| format!("arm_at({a}, {p})")));
-        // What a step finds is known only once it runs, so nothing can be checked against it.
-        out.retain(|p| !p.contains('{'));
         out
     }
 
-    /// What holds now that did not in `before`, an earlier [`Self::end_state`].
+    /// What holds now that did not in `before`, an earlier [`Self::state`].
     fn since(&self, before: &[String]) -> Vec<String> {
-        self.end_state()
+        self.state()
             .into_iter()
             .filter(|p| !before.contains(p))
             .collect()
@@ -477,7 +592,7 @@ impl Sim {
             };
             let [x] = args.as_slice() else { return None };
             let target = arg(&step.args, x)?.to_owned();
-            if self.near(&target, world) {
+            if self.near(&target, (step, skill), world) {
                 return None;
             }
             // A thing only the detector knows is reached from the place the profile says.
@@ -558,10 +673,21 @@ pub struct PlannedStep {
     #[serde(skip)]
     pub may_take: Vec<StepArg>,
     /// What should hold once it succeeds, from its effects: `at(R3)` after a walk, `holding(right,
-    /// O17)` after a pick, `inside(O17, tray_1)` after a place. Code derives it from the plan, so
-    /// no model can weaken it; an end check that fails names the step that should have made it.
+    /// O17)` after a pick, `inside(O17, tray_1)` after a place, with `{s1_object_id}` for what is
+    /// known only once a step hands it on. Code derives it from the plan, so no model can weaken
+    /// it; an end check that fails names the step that should have made it.
     #[serde(skip)]
     pub expect: Vec<String>,
+    /// What the hands hold as it begins, by id.
+    #[serde(skip)]
+    pub carries: Vec<String>,
+    /// The mission waits after it for its work to be judged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub checked: bool,
+    /// How well its hand gets to what it handles from where the robot will stand, when the arms
+    /// are modelled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach: Option<super::reach::HandReach>,
     /// The arguments the planner filled in, which the tree carries though the model left them
     /// out: a `phrase` from an object's label, the one value an argument allows.
     #[serde(skip)]
@@ -631,6 +757,13 @@ pub struct Compiled {
     pub goal: Vec<String>,
     /// The checks' doubts about it, one line each, for the operator who approves it.
     pub concerns: Vec<String>,
+    /// What the harness asked the operator about it, each with their answer, which is in it.
+    pub answers: Vec<String>,
+    /// What the job that runs it has done before: a rule may want one thing before another.
+    pub(super) after: Vec<PlannedStep>,
+    /// The hours at which a rule of the operator's forbids a step, by the step's id: read as the
+    /// mission starts, for steps that begin while it runs.
+    pub(super) forbidden: super::rules::Forbidden,
 }
 
 /// Something wrong with a plan, for the model to fix.
@@ -669,6 +802,16 @@ pub enum Author {
     Job,
 }
 
+/// The behaviour tree of a mission whose steps are `body`. No Timeout around the whole: the
+/// executor's watchdog is the mission's limit, and it does not count a pause, which a Timeout would.
+fn tree(body: &str) -> String {
+    format!(
+        "<root BTCPP_format=\"4\" main_tree_to_execute=\"Mission\">\n  \
+         <BehaviorTree ID=\"Mission\">\n    <Sequence name=\"mission\">\n\
+         {body}    </Sequence>\n  </BehaviorTree>\n</root>\n",
+    )
+}
+
 /// Compiles a plan.
 ///
 /// # Errors
@@ -694,13 +837,7 @@ pub fn compile(
     let mut body = String::new();
     let mut steps = Vec::new();
     let mut worst = 0.0;
-    let mut sim = Sim {
-        at: None,
-        xy: world.robot,
-        holding: world.holding.clone(),
-        placed: Vec::new(),
-        arms: BTreeMap::new(),
-    };
+    let mut sim = Sim::of(world);
     let mut links = links(plan, &mut problems);
     let mut n = 0;
     for planned in &plan.steps {
@@ -722,17 +859,20 @@ pub fn compile(
                     }
                     let target = spot.as_ref().map(|s| s.id.clone());
                     let may_take = may_take(step, spot.as_ref(), world, &steps);
-                    let before = sim.end_state();
+                    let (carries, before) = (sim.in_hand(), sim.state());
+                    let chosen = links.chosen(step, spot.as_ref());
                     if let Some(spot) = spot {
                         sim.at = Some(spot.id);
-                        sim.xy = spot.xy;
+                        (sim.xy, sim.yaw) = (spot.xy, spot.yaw);
                     } else if let Some(skill) = catalog.skill(&step.skill) {
                         problems.append(&mut sim.run(&id, step, skill, world));
                     }
-                    let expect = sim.since(&before);
+                    let expect = links.expected(&id, sim.since(&before), chosen.as_deref());
+                    let checked = skill.checkpoint == Some(true)
+                        && expect.iter().any(|p| super::check::judged(p));
                     let attempts = f64::from(step.retries) + 1.0;
                     worst += timeout_s * attempts;
-                    body.push_str(&wrap(&node, step, timeout_s));
+                    body.push_str(&wrap(&node, step, timeout_s, checked.then_some(&id)));
                     steps.push(PlannedStep {
                         id,
                         name: if added { None } else { step.id.clone() },
@@ -750,8 +890,11 @@ pub fn compile(
                             .map(|s| s.learned.clone())
                             .unwrap_or_default(),
                         native: skill.native.clone(),
+                        checked,
+                        reach: None,
                         may_take,
                         expect,
+                        carries,
                         filled,
                     });
                 }
@@ -762,13 +905,7 @@ pub fn compile(
     if !problems.is_empty() {
         return Err(problems);
     }
-    // No Timeout around the whole: the executor's watchdog is the mission's limit, and it does
-    // not count a pause, which a Timeout would.
-    let xml = format!(
-        "<root BTCPP_format=\"4\" main_tree_to_execute=\"Mission\">\n  \
-         <BehaviorTree ID=\"Mission\">\n    <Sequence name=\"mission\">\n\
-         {body}    </Sequence>\n  </BehaviorTree>\n</root>\n",
-    );
+    let xml = tree(&body);
     let sha256 = format!("{:x}", Sha256::digest(xml.as_bytes()));
     Ok(Compiled {
         plan: plan.clone(),
@@ -779,6 +916,9 @@ pub fn compile(
         catalog_version: catalog.catalog_version.clone(),
         goal: sim.end_state(),
         concerns: Vec::new(),
+        answers: Vec::new(),
+        after: Vec::new(),
+        forbidden: super::rules::Forbidden::new(),
     })
 }
 
@@ -846,28 +986,37 @@ fn retry_refusal(id: &str, step: &Step, skill: &Skill) -> Option<Problem> {
     })
 }
 
-/// The step's `SubTree` element, with the outputs later steps take, its timeout in seconds and,
-/// for `GoToPlace`, where it leaves the robot.
-/// Where a route ends: its last place, or the centre of its last room.
-fn route_end(step: &Step, world: &World) -> Option<Spot> {
-    let last = arg(&step.args, "places")?
-        .split([',', ';'])
-        .map(str::trim)
-        .rfind(|n| !n.is_empty())?;
-    let same = |a: &str| crate::places::same_words(a, last);
-    if let Some(p) = crate::places::find(&world.places, last) {
+/// Where a walk that names its own end leaves the robot: at the last place of a route, or where the
+/// lanes were to take it. None when only the walk will tell, as with an object by what it is.
+fn walk_end(step: &Step, world: &World) -> Option<Spot> {
+    let end = match step.skill.as_str() {
+        WALK_ROUTE => arg(&step.args, "places")?
+            .split([',', ';'])
+            .map(str::trim)
+            .rfind(|n| !n.is_empty())?,
+        WALK_GRAPH => arg(&step.args, "target")?,
+        _ => return None,
+    };
+    if let Some(p) = crate::places::find(&world.places, end) {
         return Some(Spot {
             id: p.name.clone(),
             xy: Some((p.pose.x, p.pose.y)),
+            yaw: Some(p.pose.yaw),
         });
     }
-    let room = world.rooms.iter().find(|r| r.id == last || same(&r.name))?;
+    let is_room = |r: &&Thing| r.id == end || crate::places::same_words(&r.name, end);
+    let mut objects = world.objects.iter();
+    let thing = world.rooms.iter().find(is_room);
+    let thing = thing.or_else(|| objects.find(|o| o.id == end))?;
     Some(Spot {
-        id: room.id.clone(),
-        xy: room.xy,
+        id: thing.id.clone(),
+        xy: thing.xy,
+        yaw: None,
     })
 }
 
+/// The step's `SubTree` element, with the outputs later steps take, its timeout in seconds and,
+/// for a walk, where it leaves the robot.
 fn compile_step<'c>(
     id: &str,
     step: &Step,
@@ -899,7 +1048,7 @@ fn compile_step<'c>(
             format!("retries is 0 to {MAX_RETRIES}"),
         ));
     }
-    let mut spot = None;
+    let spot;
     let taken = links.taken(step);
     let (skill, mut ports) = if step.skill == GO_TO_PLACE {
         let label_ok = taken.is_some_and(|t| t.contains("target_id"));
@@ -925,9 +1074,7 @@ fn compile_step<'c>(
         ));
         return Err(problems);
     } else if let Some(skill) = catalog.skill(&step.skill) {
-        if step.skill == WALK_ROUTE {
-            spot = route_end(step, world);
-        }
+        spot = walk_end(step, world);
         match ports_for(id, step, skill, world, links) {
             Ok(ports) => (skill, ports),
             Err(mut p) => {
@@ -957,14 +1104,12 @@ fn compile_step<'c>(
             problems.push(Problem::new(id, "timeout_s", "timeout_s must be positive"));
             skill.max_duration_s
         }
-        None => skill.max_duration_s,
+        None => lasting(skill, &ports).unwrap_or(skill.max_duration_s),
     };
-    // What later steps take goes under this step's own key, which their arguments name. A job
-    // reads what its mission found from the mission's end, so a job's steps hand on everything.
+    // What it finds goes under this step's own key: later steps' arguments name it, and the
+    // mission's end tells it.
     for output in &skill.outputs {
-        if author == Author::Job || taken.is_some_and(|t| t.contains(&output.name)) {
-            ports.push((output.name.clone(), format!("{{{id}_{}}}", output.name)));
-        }
+        ports.push((output.name.clone(), format!("{{{id}_{}}}", output.name)));
     }
     if !problems.is_empty() {
         return Err(problems);
@@ -980,6 +1125,16 @@ fn compile_step<'c>(
     }
     node.push_str("/>");
     Ok((node, timeout_s, spot, skill, filled))
+}
+
+/// How long a step may take by the argument its skill names for that; none when it names none, or an
+/// earlier step hands it on.
+fn lasting(skill: &Skill, ports: &[(String, String)]) -> Option<f64> {
+    let named = skill.lasts.as_ref()?;
+    let (_, value) = ports.iter().find(|(name, _)| name == named)?;
+    let seconds: f64 = value.trim().parse().ok()?;
+    (seconds.is_finite() && seconds >= 0.0)
+        .then(|| (seconds + LASTS_SPARE_S).min(skill.max_duration_s))
 }
 
 /// What the tree carries beyond the model's words: a value derived, or the one allowed. A walk's
@@ -1205,7 +1360,7 @@ fn derive(rule: &str, step: &Step, world: &World, links: &Links<'_>) -> Option<S
         .filter(|n| !n.is_empty());
     // In the executor's plain words: a world model's name may hold more.
     label
-        .or_else(|| Some(id.replace('_', " ")))
+        .or_else(|| Some(super::check::words_of(id)))
         .map(|w| to_phrase(&w))
         .filter(|w| !w.is_empty())
 }
@@ -1231,6 +1386,7 @@ fn go_to_place<'c>(
         let spot = Spot {
             id: p.name.clone(),
             xy: Some((p.pose.x, p.pose.y)),
+            yaw: Some(p.pose.yaw),
         };
         return Ok((skill, vec![(port(skill, "station"), station)], spot));
     }
@@ -1267,6 +1423,7 @@ fn go_to_place<'c>(
                     let spot = Spot {
                         id: place.to_owned(),
                         xy: None,
+                        yaw: None,
                     };
                     return Ok((skill, vec![(port(skill, "target"), place.to_owned())], spot));
                 }
@@ -1289,6 +1446,7 @@ fn go_to_place<'c>(
         let spot = Spot {
             id: t.id.clone(),
             xy: t.xy,
+            yaw: None,
         };
         return Ok((skill, vec![(port(skill, "target"), t.id.clone())], spot));
     }
@@ -1307,8 +1465,16 @@ fn port(skill: &Skill, conventional: &str) -> String {
         .map_or_else(|| conventional.to_owned(), |a| a.name.clone())
 }
 
-fn wrap(node: &str, step: &Step, timeout_s: f64) -> String {
+/// A step's element with its limits around it. With `checked`, its id, the mission waits after it
+/// for its work to be judged: inside the retries, which a step that did not do its work uses.
+fn wrap(node: &str, step: &Step, timeout_s: f64, checked: Option<&str>) -> String {
     let mut inner = format!("<Timeout msec=\"{}\">{node}</Timeout>", msec(timeout_s));
+    if let Some(id) = checked {
+        inner = format!(
+            "<Sequence name=\"checked_{id}\">{inner}<Checkpoint name=\"{CHECKPOINT_NAME}{id}\" \
+             step=\"{id}\"/></Sequence>"
+        );
+    }
     if step.retries > 0 {
         inner = format!(
             "<RetryUntilSuccessful num_attempts=\"{}\">{inner}</RetryUntilSuccessful>",
@@ -1353,43 +1519,6 @@ pub(crate) fn xml_attr(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_route_ends_at_its_last_place_or_room() {
-        let place = crate::profile::PlaceConfig {
-            name: "dock".into(),
-            aliases: vec!["the dock".into()],
-            frame: "map".into(),
-            pose: crate::profile::PlacePose {
-                x: 1.0,
-                y: 2.0,
-                yaw: 0.0,
-            },
-            near: Vec::new(),
-        };
-        let world = World {
-            places: vec![place],
-            rooms: vec![Thing {
-                id: "R8".into(),
-                name: "hallway".into(),
-                xy: Some((8.0, 0.0)),
-            }],
-            ..World::default()
-        };
-        let route = |places: &str| -> Step {
-            serde_json::from_value(serde_json::json!({
-                "skill": WALK_ROUTE, "args": [{"name": "places", "value": places}],
-            }))
-            .unwrap()
-        };
-        let end = |places: &str| route_end(&route(places), &world).map(|s| (s.id, s.xy));
-        assert_eq!(
-            end("hallway, the dock"),
-            Some(("dock".into(), Some((1.0, 2.0))))
-        );
-        assert_eq!(end("dock; hallway "), Some(("R8".into(), Some((8.0, 0.0)))));
-        assert_eq!(end("nowhere"), None);
-    }
     use crate::mission::catalog::tests::CATALOG;
     use crate::profile::PlacePose;
     use serde_json::json;
@@ -1399,6 +1528,7 @@ mod tests {
             id: id.to_owned(),
             name: name.to_owned(),
             xy: Some((x, y)),
+            ..Thing::default()
         }
     }
 
@@ -1421,7 +1551,7 @@ mod tests {
                 thing("O31", "basket", 5.3, 1.2),
             ],
             robot: Some((0.0, 0.0)),
-            holding: BTreeMap::new(),
+            ..World::default()
         }
     }
 
@@ -1431,6 +1561,48 @@ mod tests {
 
     fn catalog() -> Catalog {
         Catalog::parse(CATALOG).unwrap()
+    }
+
+    #[test]
+    fn a_walk_ends_where_its_route_or_lanes_lead() {
+        let place = crate::profile::PlaceConfig {
+            name: "dock".into(),
+            aliases: vec!["the dock".into()],
+            frame: "map".into(),
+            pose: crate::profile::PlacePose {
+                x: 1.0,
+                y: 2.0,
+                yaw: 0.0,
+            },
+            near: Vec::new(),
+        };
+        let world = World {
+            places: vec![place],
+            rooms: vec![Thing {
+                id: "R8".into(),
+                name: "hallway".into(),
+                xy: Some((8.0, 0.0)),
+                ..Thing::default()
+            }],
+            objects: vec![thing("O4", "chair", 8.0, 1.0)],
+            ..World::default()
+        };
+        let ends = |skill: &str, arg: &str, value: &str| {
+            let step = json!({"skill": skill, "args": [{"name": arg, "value": value}]});
+            walk_end(&serde_json::from_value(step).unwrap(), &world).map(|s| (s.id, s.xy))
+        };
+        let end = |places: &str| ends(WALK_ROUTE, "places", places);
+        assert_eq!(
+            end("hallway, the dock"),
+            Some(("dock".into(), Some((1.0, 2.0))))
+        );
+        assert_eq!(end("dock; hallway "), Some(("R8".into(), Some((8.0, 0.0)))));
+        assert_eq!(end("nowhere"), None);
+        let lanes = |target: &str| ends(WALK_GRAPH, "target", target).map(|(id, _)| id);
+        assert_eq!(lanes("hallway"), Some("R8".into()));
+        assert_eq!(lanes("O4"), Some("O4".into()));
+        assert_eq!(lanes("a chair"), None, "which one, only the walk tells");
+        assert_eq!(ends(GO_TO_PLACE, "place", "R8"), None);
     }
 
     #[test]
@@ -1678,17 +1850,14 @@ mod tests {
     }
 
     #[test]
-    fn a_jobs_step_hands_on_what_it_finds_with_no_later_step() {
-        // A program's find() is a one-step look, and reads its answer from the mission's end.
+    fn a_step_hands_on_what_it_finds_with_no_later_step() {
         let p = plan(&json!([{"skill": "FindInView", "args": {"phrase": "red mug"}}]));
-        let job = compile(&p, &catalog_with_outputs(), &world(), Author::Job).unwrap();
+        let look = compile(&p, &catalog_with_outputs(), &world(), Author::Model).unwrap();
         assert!(
-            job.xml.contains(r#"object_id="{s1_object_id}""#),
+            look.xml.contains(r#"object_id="{s1_object_id}""#),
             "{}",
-            job.xml
+            look.xml
         );
-        let asked = compile(&p, &catalog_with_outputs(), &world(), Author::Model).unwrap();
-        assert!(!asked.xml.contains("object_id="), "{}", asked.xml);
     }
 
     #[test]
@@ -1746,6 +1915,34 @@ mod tests {
             "{}",
             c.xml
         );
+    }
+
+    #[test]
+    fn the_mission_waits_after_each_step_whose_work_can_be_judged() {
+        let mut c = outputs_json();
+        for skill in c["skills"].as_array_mut().unwrap() {
+            skill["checkpoint"] = json!(true);
+        }
+        let catalog = Catalog::parse(&c.to_string()).unwrap();
+        let plan = plan(&json!([
+            {"id": "look", "skill": "FindInView", "args": {"phrase": "red mug"}},
+            {"skill": "PickObject", "optional": true,
+             "args": {"object_id": "{look.object_id}", "phrase": "red mug", "arm": "right"}},
+        ]));
+        let c = compile(&plan, &catalog, &world(), Author::Model).unwrap();
+        // A look leaves nothing behind to judge; the pick is judged by what the look finds.
+        assert!(!c.steps[0].checked && c.steps[1].checked, "{:?}", c.steps);
+        assert_eq!(c.steps[1].expect, ["holding(right, {s1_object_id})"]);
+        assert!(
+            c.goal.is_empty(),
+            "nothing can be named beforehand: {:?}",
+            c.goal
+        );
+        let (before, after) = (
+            r#"<ForceSuccess><Sequence name="checked_s2"><Timeout msec="420000"><SubTree ID="PickObject""#,
+            r#"</Timeout><Checkpoint name="check_s2" step="s2"/></Sequence></ForceSuccess>"#,
+        );
+        assert!(c.xml.contains(before) && c.xml.contains(after), "{}", c.xml);
     }
 
     #[test]
@@ -1985,6 +2182,27 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_says_how_long_it_takes_has_that_long_and_a_little_more() {
+        let mut c: Value = serde_json::from_str(CATALOG).unwrap();
+        c["skills"].as_array_mut().unwrap().push(json!({
+            "name": "Wait", "template": "Wait", "resources": ["base"], "lasts": "seconds",
+            "max_duration_s": 600, "args": [{"name": "seconds", "type": "string"}]}));
+        let catalog = Catalog::parse(&c.to_string()).unwrap();
+        let limit = |step: Value| {
+            let c = compile(&plan(&json!([step])), &catalog, &world(), Author::Model).unwrap();
+            assert!((c.worst_case_s - c.steps[0].timeout_s).abs() < 1e-9);
+            c.steps[0].timeout_s
+        };
+        let wait = |seconds: &str| json!({"skill": "Wait", "args": {"seconds": seconds}});
+        assert!((limit(wait("10")) - 40.0).abs() < 1e-9);
+        assert!((limit(wait("590")) - 600.0).abs() < 1e-9);
+        assert!((limit(wait("a while")) - 600.0).abs() < 1e-9);
+        let mut short = wait("10");
+        short["timeout_s"] = json!(12);
+        assert!((limit(short) - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn a_pick_needs_an_empty_hand() {
         let mut full = world();
         full.robot = Some((5.0, 1.0));
@@ -2090,17 +2308,19 @@ mod tests {
             .find(|a| a.name == "phrase")
             .unwrap()
             .default_from = Some("label(object_id)".to_owned());
-        let p = plan(
-            &json!([{"skill": "PickObject", "args": {"object_id": "red_block", "arm": "left"}}]),
-        );
-        let compiled = compile(&p, &c, &world(), Author::Model).unwrap();
-        assert!(
-            compiled
-                .xml
-                .contains(r#"object_id="red_block" phrase="red block""#),
-            "{}",
-            compiled.xml
-        );
+        // Which of several it is says nothing of what it looks like.
+        for id in ["red_block", "red_block_2"] {
+            let p =
+                plan(&json!([{"skill": "PickObject", "args": {"object_id": id, "arm": "left"}}]));
+            let compiled = compile(&p, &c, &world(), Author::Model).unwrap();
+            assert!(
+                compiled
+                    .xml
+                    .contains(&format!(r#"object_id="{id}" phrase="red block""#)),
+                "{}",
+                compiled.xml
+            );
+        }
     }
 
     #[test]

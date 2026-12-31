@@ -4,10 +4,10 @@
 use nervros_core::incident::Incident;
 use nervros_core::session::Command;
 use rerun::external::egui::{self, RichText};
-use rerun::external::re_ui::ReButton;
 
 use crate::chat::Action;
-use crate::theme;
+use crate::kit::{self, Boxed, Group, Head, Lead, Row, Tone};
+use crate::{icons, theme};
 
 /// Incidents listed, the newest.
 const SHOWN: usize = 12;
@@ -23,37 +23,31 @@ pub fn show(
     checking: bool,
     actions: &mut Vec<Action>,
 ) -> bool {
-    theme::section(ui, "Incidents");
-    ui.label(
-        RichText::new(
-            "A failed mission, a watched topic going quiet, a node stopping or a burst of \
-             errors opens one: the robot's last minutes, checked against what is known to go \
-             wrong on it.",
-        )
-        .small()
-        .color(theme::DIM),
-    );
-    ui.add_space(6.0);
-    let mut check = false;
-    if checking {
-        ui.horizontal(|ui| {
-            crate::chat::spinner(ui);
-            ui.label("Checking the robot…");
-        });
-    } else {
-        check = ui
-            .add(ReButton::new("Check now").small().secondary())
-            .on_hover_text("Runs every known check on the robot as it is, and keeps what it finds")
-            .clicked();
+    let mut group =
+        Group::new(&icons::DOCTOR, Tone::Bad, "Incidents").count(incidents.len().min(SHOWN));
+    if !checking {
+        let about = "Runs every known check on the robot as it is, and keeps what it finds";
+        group = group.action("Check now", about, false);
     }
-    ui.add_space(8.0);
-    if incidents.is_empty() {
-        ui.label(RichText::new("None yet.").color(theme::FAINT));
-    }
-    for (n, incident) in incidents.iter().rev().take(SHOWN).enumerate() {
-        row(ui, incident, now_s, n == 0, actions);
-    }
-    check
+    group.show(ui, |ui| {
+        if checking {
+            ui.horizontal(|ui| {
+                crate::chat::spinner(ui);
+                ui.label("Checking the robot");
+            });
+        }
+        if incidents.is_empty() {
+            kit::empty(
+                ui,
+                "None yet. A failed mission, a watched topic going quiet, a node stopping or a \
+                 burst of errors opens one: the robot's last minutes, checked against what is \
+                 known to go wrong on it.",
+            );
+        }
+        for (n, incident) in incidents.iter().rev().take(SHOWN).enumerate() {
+            row(ui, incident, now_s, n == 0, actions);
+        }
+    })
 }
 
 fn row(
@@ -64,70 +58,73 @@ fn row(
     actions: &mut Vec<Action>,
 ) {
     let ago = nervros_core::ago(now_s - incident.opened_s);
-    let (colour, cause) = match incident.causes.first() {
-        Some(c) => (theme::WARN, c.title.clone()),
-        None => (theme::FAINT, "no known cause matched".to_owned()),
+    let (tone, cause) = match incident.causes.first() {
+        Some(c) => (Tone::Warn, c.title.clone()),
+        None => (Tone::Plain, "No known cause matched".to_owned()),
     };
-    let label = RichText::new(format!("{} · {ago} · {cause}", incident.id)).color(colour);
-    let id = ui.id().with(("incident", &incident.id));
+    let mut incident_box =
+        Boxed::new(("incident", &incident.id), tone, &icons::WARN, &cause).head(|h| {
+            h.about(&incident.trigger)
+                .right(ago)
+                .chip(&incident.id, tone)
+        });
     // The newest opens by itself, as what the operator came to read; a toggle of theirs stays.
-    if newest {
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
-            .store(ui.ctx());
+    if !newest {
+        incident_box = incident_box.folded();
     }
-    theme::disclosure(ui, id, label, |ui| {
-        ui.label(RichText::new(&incident.trigger).color(theme::DIM));
-        ui.add_space(4.0);
-        for c in &incident.causes {
-            theme::status_card(ui, theme::WARN, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(&c.title).strong());
-                ui.label(&c.verdict);
-                for e in &c.evidence {
-                    ui.label(RichText::new(e).small().color(theme::DIM));
-                }
-                ui.label(RichText::new(format!("Fix: {}", c.fix)).color(theme::TEXT));
-            });
-            ui.add_space(4.0);
-        }
-        if !incident.ruled_out.is_empty() {
-            let titles: Vec<&str> = incident
-                .ruled_out
-                .iter()
-                .map(|v| v.title.as_str())
-                .collect();
-            ui.label(
-                RichText::new(format!("Ruled out: {}", titles.join(", ")))
-                    .small()
-                    .color(theme::FAINT),
-            )
-            .on_hover_text(
-                incident
+    incident_box.show(ui, |b| {
+        b.body(|ui| {
+            for c in &incident.causes {
+                let mut facts = vec![
+                    ("Likely cause", c.title.clone()),
+                    ("Seen", c.verdict.clone()),
+                ];
+                facts.extend(c.evidence.iter().map(|e| ("", e.clone())));
+                facts.push(("Fix", c.fix.clone()));
+                kit::well(ui, |ui| kit::facts(ui, &facts));
+            }
+            if !incident.ruled_out.is_empty() {
+                let titles: Vec<&str> = incident
                     .ruled_out
                     .iter()
-                    .map(|v| format!("{}: {}", v.title, v.evidence.join("; ")))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
-        }
-        if !incident.timeline.is_empty() {
-            ui.add_space(4.0);
-            let skip = incident.timeline.len().saturating_sub(TIMELINE);
-            for line in &incident.timeline[skip..] {
-                ui.label(RichText::new(line).monospace().size(11.5).color(theme::DIM));
+                    .map(|v| v.title.as_str())
+                    .collect();
+                let text = format!("Ruled out: {}", titles.join(", "));
+                ui.label(RichText::new(text).size(12.5).color(theme::dim()))
+                    .on_hover_text(
+                        incident
+                            .ruled_out
+                            .iter()
+                            .map(|v| format!("{}: {}", v.title, v.evidence.join("; ")))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
             }
-        }
-        ui.add_space(4.0);
-        if ui
-            .add(ReButton::new("Ask the agent").small().secondary())
-            .on_hover_text("The agent explains it from the evidence, in the chat")
-            .clicked()
-        {
-            actions.push(Action::Send(Command::User(format!(
-                "Explain incident {}: what went wrong, and what should I do?",
-                incident.id
-            ))));
-        }
+            if !incident.timeline.is_empty() {
+                let skip = incident.timeline.len().saturating_sub(TIMELINE);
+                let head = Head::new(Lead::None, "The minutes before").size(13.0);
+                let id = ("before", &incident.id);
+                kit::fold(ui, id, head, Row::Own(None), newest, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for line in &incident.timeline[skip..] {
+                        let line = RichText::new(line).monospace().size(12.0);
+                        ui.add(egui::Label::new(line.color(theme::dim())).wrap());
+                    }
+                });
+            }
+        });
+        b.foot(|ui| {
+            if ui
+                .add(kit::quiet("Ask the agent"))
+                .on_hover_text("The agent explains it from the evidence, in the chat")
+                .clicked()
+            {
+                actions.push(Action::Send(Command::Begin(format!(
+                    "Explain incident {}: what went wrong, and what should I do?",
+                    incident.id
+                ))));
+            }
+        });
     });
 }
 
@@ -180,18 +177,14 @@ mod tests {
                 ],
             },
         ];
-        let mut harness = egui_kittest::Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(420.0, 600.0))
-            .build_ui(move |ui| {
-                egui::Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        show(ui, &incidents, 1000.0, false, &mut Vec::new())
-                    });
-            });
-        crate::testkit::style_for_tests(&harness.ctx);
+        let mut harness = crate::testkit::harness(egui::vec2(420.0, 600.0), move |ui| {
+            egui::Frame::new()
+                .fill(theme::pan())
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    show(ui, &incidents, 1000.0, false, &mut Vec::new())
+                });
+        });
         harness.run_steps(3);
         harness.fit_contents();
         crate::testkit::compare(

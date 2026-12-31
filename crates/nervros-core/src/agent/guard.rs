@@ -85,6 +85,13 @@ pub struct Policy {
     /// How long an approval request stays open.
     #[serde(default = "d_ttl", deserialize_with = "crate::profile::duration")]
     pub approval_ttl: Duration,
+    /// How long a question to the operator waits for its answer: nothing goes on without it, and
+    /// nothing goes stale either, so longer than an approval.
+    #[serde(
+        default = "d_question_ttl",
+        deserialize_with = "crate::profile::duration"
+    )]
+    pub question_ttl: Duration,
     /// Per-turn limits.
     #[serde(default)]
     pub budgets: Budgets,
@@ -163,6 +170,10 @@ fn d_ttl() -> Duration {
     Duration::from_mins(1)
 }
 
+fn d_question_ttl() -> Duration {
+    Duration::from_mins(10)
+}
+
 /// Names that command motors, velocities, controllers or the collision picture directly, under
 /// any namespace: a robot launched as `/g1` has `/g1/clear_octomap`.
 #[must_use]
@@ -233,6 +244,7 @@ impl Default for Policy {
             start_armed: false,
             autonomy: Autonomy::default(),
             approval_ttl: d_ttl(),
+            question_ttl: d_question_ttl(),
             budgets: Budgets::default(),
             hard_deny: default_hard_deny(),
             hard_deny_types: default_hard_deny_types(),
@@ -312,6 +324,8 @@ struct State {
     tool_calls: u32,
     last_calls: VecDeque<(String, String)>,
     locked: BTreeSet<Resource>,
+    /// Why the operator's request is over, when what they said would end it has come.
+    over: Option<&'static str>,
 }
 
 /// The guard, shared by the session and its tools.
@@ -443,6 +457,17 @@ impl Guard {
         self.stops.subscribe()
     }
 
+    /// Refuses the model every act from here, for `why`: the operator said what would end their
+    /// request, and it came. Their next word begins another.
+    pub fn end_request(&self, why: &'static str) {
+        lock(&self.state).over = Some(why);
+    }
+
+    /// The operator has spoken: their request may be acted on.
+    pub fn begin_request(&self) {
+        lock(&self.state).over = None;
+    }
+
     /// Resets the per-turn counters at the start of a user turn.
     pub fn begin_turn(&self) {
         let mut s = lock(&self.state);
@@ -535,6 +560,9 @@ impl Guard {
                 "disarmed",
                 "the robot is disarmed; tell the user to arm it in the app before it can act",
             ));
+        }
+        if let Some(why) = s.over.filter(|_| spec.lane() == Lane::Act) {
+            return Decision::Deny(Refusal::new("request_over", why));
         }
         s.tool_calls += 1;
         s.last_calls.push_back(key);
@@ -802,6 +830,34 @@ mod tests {
         ));
         let look = spec("look", Risk::Observe);
         assert_eq!(g.decide(&look, &json!({})), Decision::Allow);
+    }
+
+    #[test]
+    fn nothing_acts_once_the_request_is_over_until_the_operator_speaks() {
+        let guard = Guard::new(Policy {
+            start_armed: true,
+            ..Policy::default()
+        });
+        let act = spec("nav_admin", Risk::Motion);
+        guard.end_request("it failed");
+        let Decision::Deny(refusal) = guard.decide(&act, &json!({})) else {
+            panic!("it may act");
+        };
+        assert_eq!(
+            (refusal.rule, &*refusal.message),
+            ("request_over", "it failed")
+        );
+        // Finding out why goes on, and the operator may act.
+        assert_eq!(
+            guard.decide(&spec("look", Risk::Observe), &json!({})),
+            Decision::Allow
+        );
+        assert!(matches!(
+            guard.decide_operator(&act),
+            Decision::NeedApproval { .. }
+        ));
+        guard.begin_request();
+        assert!(!matches!(guard.decide(&act, &json!({})), Decision::Deny(_)));
     }
 
     #[test]

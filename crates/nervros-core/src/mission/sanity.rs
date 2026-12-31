@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::amounts::{CM, METRES, amount, single, words};
 use super::catalog::{Catalog, GO_TO_PLACE};
 use super::plan::{PlannedStep, StepArg};
 use crate::profile::{PlanChecks, TurnSkill, WalkSkill};
@@ -30,7 +31,7 @@ pub struct Concern {
 }
 
 impl Concern {
-    fn new(step: &str, message: String, fix: Option<(&str, String)>) -> Self {
+    pub(super) fn new(step: &str, message: String, fix: Option<(&str, String)>) -> Self {
         Self {
             step: step.to_owned(),
             message,
@@ -136,10 +137,17 @@ pub fn dead_ends(steps: &[PlannedStep], catalog: &Catalog) -> Vec<Concern> {
     };
     let moves_after = |i: usize| steps[i + 1..].iter().any(|s| !moves_nothing(s));
     let used_after = |i: usize| {
-        let key = format!("{{{}_", steps[i].id);
+        // By the step's place, or by what the plan calls it: `{s1_object_id}`, `{look.object_id}`.
+        let names = [Some(&steps[i].id), steps[i].name.as_ref()];
+        let keys: Vec<String> = names
+            .into_iter()
+            .flatten()
+            .flat_map(|name| [format!("{{{name}_"), format!("{{{name}.")])
+            .collect();
+        let takes = |value: &str| keys.iter().any(|key| value.contains(key));
         steps[i + 1..]
             .iter()
-            .any(|s| s.args.iter().any(|a| a.value.contains(&key)))
+            .any(|s| s.args.iter().any(|a| takes(&a.value)))
     };
     steps
         .iter()
@@ -286,32 +294,6 @@ fn hands(side: Side, name: &str, steps: &[PlannedStep], out: &mut Vec<Concern>) 
     }
 }
 
-/// The request's words, lower case, with a number glued to its unit split off ("2m", "90°").
-fn words(request: &str) -> Vec<String> {
-    let mut text = String::with_capacity(request.len() + 8);
-    let mut previous = ' ';
-    for c in request.to_lowercase().chars() {
-        match c {
-            '°' => text.push_str(" degrees "),
-            '-' => text.push(' '),
-            c if c.is_alphabetic() && previous.is_ascii_digit() => {
-                text.push(' ');
-                text.push(c);
-            }
-            c => text.push(c),
-        }
-        previous = c;
-    }
-    text.split(|c: char| !c.is_alphanumeric() && c != '.')
-        .map(|w| w.trim_matches('.'))
-        .filter(|w| !w.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-const METRES: [&str; 5] = ["m", "metre", "metres", "meter", "meters"];
-const CM: [&str; 4] = ["cm", "centimetre", "centimetres", "centimeters"];
-
 fn read(request: &str) -> Asked {
     let words = words(request);
     let has = |w: &str| words.iter().any(|x| x == w);
@@ -405,52 +387,6 @@ fn backs(words: &[String]) -> (bool, bool) {
     (direction, returning)
 }
 
-/// The one number before one of `units`, as in "90 degrees", "two metres" or "half a metre";
-/// none when there is no such number, several, or words that do not read as a single number
-/// ("forty five").
-fn single(words: &[String], units: &[&str]) -> Option<f64> {
-    let mut found = words
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter(|(_, w)| units.contains(&w.as_str()))
-        .map(|(i, _)| {
-            let word = words[i - 1].as_str();
-            match i.checked_sub(2).map(|p| words[p].as_str()) {
-                Some("half") if matches!(word, "a" | "an") => Some(0.5),
-                Some(before) if before == "and" || is_number(before) => None,
-                _ => amount(word),
-            }
-        });
-    let first = found.next()?;
-    if found.next().is_some() {
-        return None;
-    }
-    first
-}
-
-fn amount(word: &str) -> Option<f64> {
-    match word {
-        "a" | "an" | "one" => Some(1.0),
-        "two" => Some(2.0),
-        "three" => Some(3.0),
-        "four" => Some(4.0),
-        "five" => Some(5.0),
-        "ten" => Some(10.0),
-        "ninety" => Some(90.0),
-        w => w.parse().ok().filter(|n: &f64| n.is_finite()),
-    }
-}
-
-/// A word that is a number or part of one, read or not.
-fn is_number(word: &str) -> bool {
-    const MORE: [&str; 12] = [
-        "six", "seven", "eight", "nine", "twenty", "thirty", "forty", "fifty", "sixty", "seventy",
-        "eighty", "hundred",
-    ];
-    amount(word).is_some() || MORE.contains(&word)
-}
-
 /// Verbs that act on the thing named right after them.
 const HANDLING: [&str; 11] = [
     "pick", "grab", "take", "bring", "fetch", "put", "place", "drop", "carry", "hold", "hand",
@@ -470,11 +406,16 @@ pub fn unnamed(request: &str) -> Option<String> {
     let at = words
         .windows(2)
         .position(|p| HANDLING.contains(&p[0].as_str()) && POINTING.contains(&p[1].as_str()))?;
-    // A thing the request names before it, as in "find the toy robot and pick it up", is what it
-    // is; "go to the kitchen and pick it up" names a place.
+    // A thing the request names before it is what it is: "find the toy robot and pick it up", "take
+    // mug_4 and bring it here". "Go to the kitchen and pick it up" names a place.
+    let word = |i: usize| words[i].as_str();
     let named_before = (0..at).any(|i| {
-        ["the", "a", "an"].contains(&words[i].as_str())
-            && (i == 0 || !WHERE.contains(&words[i - 1].as_str()))
+        let id = word(i).contains(char::is_numeric) && word(i).contains(char::is_alphabetic);
+        let thing = id || ["the", "a", "an"].contains(&word(i));
+        let handled = HANDLING.contains(&word(i))
+            && !["up", "me"].contains(&word(i + 1))
+            && !WHERE.contains(&word(i + 1));
+        handled || (thing && (i == 0 || !WHERE.contains(&word(i - 1))))
     });
     (!named_before).then(|| words[at + 1].clone())
 }
@@ -511,6 +452,90 @@ pub fn repeat(request: &str) -> Option<Repeat> {
         single(&words, &["times"])
     };
     Some(Repeat { every_min, times })
+}
+
+/// Words for what an operator wants done about a failure when they want nothing more tried.
+const ENDING: [&str; 6] = ["stop", "leave", "tell", "say", "report", "wait"];
+/// Words for trying something else, or the same again.
+const GOING_ON: [&str; 16] = [
+    "try", "retry", "again", "use", "look", "go", "take", "pick", "bring", "put", "place", "walk",
+    "search", "instead", "another", "other",
+];
+
+/// Whether `text` asks for another try of what was asked before: "try again", "once more".
+pub(super) fn another_try(text: &str) -> bool {
+    let words = words(text);
+    let has = |phrase: &[&str]| words.windows(phrase.len()).any(|w| w == phrase);
+    words.len() <= 8
+        && [
+            &["try", "again"][..],
+            &["try", "it", "again"],
+            &["once", "more"],
+            &["another", "try"],
+            &["one", "more", "time"],
+            &["retry"],
+        ]
+        .iter()
+        .any(|p| has(p))
+}
+
+/// Whether `text` is no more than a yes or a no to what was asked.
+pub(super) fn yes_or_no(text: &str) -> bool {
+    const SAY: [&str; 21] = [
+        "yes", "yeah", "yep", "ok", "okay", "sure", "please", "do", "it", "that", "go", "ahead",
+        "fine", "right", "correct", "no", "nope", "not", "now", "thanks", "exactly",
+    ];
+    let words = words(text);
+    !words.is_empty() && words.iter().all(|w| SAY.contains(&w.as_str()))
+}
+
+/// Whether the operator says that a failure is the end of it, as in "if that fails, stop there and
+/// tell me why" or "try it only once": another attempt is then theirs to ask for.
+#[must_use]
+pub fn one_try(request: &str) -> bool {
+    request.split(['.', '!', '?', ';', '\n']).any(|sentence| {
+        let words = words(sentence);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let has = |phrase: &[&str]| words.windows(phrase.len()).any(|w| w == phrase);
+        let no_more = [
+            &["not", "retry"][..],
+            &["t", "retry"],
+            &["never", "retry"],
+            &["no", "retries"],
+            &["not", "try", "again"],
+            &["t", "try", "again"],
+        ];
+        // "Try it once", "only once" and "once more", but not "once you are there".
+        let once = words.iter().enumerate().any(|(i, w)| {
+            let next = words.get(i + 1);
+            *w == "once"
+                && next.is_none_or(|n| matches!(*n, "and" | "then" | "only" | "more" | "please"))
+        });
+        if no_more.iter().any(|p| has(p)) || (has(&["try"]) && once) {
+            return true;
+        }
+        // "If that fails, …", "if it does not work, …", "if you can't reach it, …".
+        let Some(when) = words
+            .iter()
+            .position(|w| matches!(*w, "if" | "when" | "should"))
+        else {
+            return false;
+        };
+        let after = &words[when + 1..];
+        let failed = |pair: &[&str]| {
+            matches!(pair[0], "fail" | "fails" | "failed" | "cannot")
+                || matches!(
+                    pair,
+                    ["not" | "t", "work" | "works" | "succeed"] | ["can", "not" | "t"]
+                )
+        };
+        let Some(at) = after.windows(2).position(failed) else {
+            return words[..when].last() == Some(&"stop")
+                && after.last().is_some_and(|w| w.starts_with("fail"));
+        };
+        let then = &after[at + 1..];
+        then.iter().any(|w| ENDING.contains(w)) && !then.iter().any(|w| GOING_ON.contains(w))
+    })
 }
 
 /// Tells the critic its job and the one answer it may give.
@@ -774,6 +799,13 @@ mod tests {
             dead_ends(&fetch, &catalog).is_empty(),
             "a pick needs what it found"
         );
+        // The same by the name the plan gave the look.
+        let mut named = fetch.clone();
+        named[1].name = Some("look".to_owned());
+        named[2] = step("s3", "PickObject", &[("object_id", "{look.object_id}")]);
+        assert!(dead_ends(&named, &catalog).is_empty());
+        named[2] = step("s3", "PickObject", &[("object_id", "{other.object_id}")]);
+        assert_eq!(dead_ends(&named, &catalog).len(), 1);
         let turn = |id: &str| step(id, "TurnInPlace", &[("degrees", "90")]);
         let around = [turn("s1"), look("s2"), turn("s3"), look("s4")];
         let turning = crate::mission::catalog::Catalog::parse(
@@ -839,6 +871,42 @@ mod tests {
             None,
             "named before it"
         );
+        for named in [
+            "Take mug_4 and bring it to the bedroom",
+            "Find O46 and pick it up",
+        ] {
+            assert_eq!(unnamed(named), None, "{named}");
+        }
+        for unknown in ["Go to R3 and pick it up", "Walk 2 m ahead and pick it up"] {
+            assert_eq!(unnamed(unknown).as_deref(), Some("it"), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn an_operator_who_says_what_a_failure_ends_gives_one_try() {
+        for said in [
+            "Bring me the red mug. If that fails, stop there and tell me why.",
+            "Go to the bedroom; if it doesn't work, leave it.",
+            "If you can't reach it, tell me.",
+            "Pick up the mug and stop if it fails",
+            "Fetch the book, and if it fails do not try again.",
+            "Take the cup. Don't retry!",
+            "Try it once more",
+        ] {
+            assert!(one_try(said), "{said}");
+        }
+        for said in [
+            "Bring me the red mug.",
+            "If the left hand fails, try the right one.",
+            "If you cannot find it in the kitchen, look in the bedroom and tell me.",
+            "Tell me if the door is open.",
+            "Stop at the door if somebody is there.",
+            "Walk round the table once.",
+            "If it fails",
+            "",
+        ] {
+            assert!(!one_try(said), "{said}");
+        }
     }
 
     #[test]

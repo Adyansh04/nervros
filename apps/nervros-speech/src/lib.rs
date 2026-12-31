@@ -3,7 +3,8 @@
 //! It hears `audio/raw` (`audio_common_msgs/msg/AudioDataStamped`, 16-bit PCM laid out as the
 //! latched `audio/info` says, mono at 16 kHz when nothing does). While `~/listen`
 //! (`std_srvs/srv/SetBool`) is on it keeps what it hears; switched off, it transcribes that,
-//! publishes the words on `speech/transcript` (`hri_msgs/msg/LiveSpeech`) and then answers.
+//! publishes the words on `speech/transcript` (`hri_msgs/msg/LiveSpeech`) and then answers. While
+//! it listens it tells what it has so far there too, as `incremental`.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use futures::StreamExt as _;
@@ -32,6 +33,11 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 const BEFORE_TENTHS: u32 = 3;
 /// The longest utterance kept, in tenths of a second; a button held longer keeps the start.
 const LONGEST_TENTHS: u32 = 300;
+
+/// How often what was said so far is told while listening, when the recognizer has time.
+const SO_FAR_EVERY: Duration = Duration::from_millis(600);
+/// Less than this is no word yet, in tenths of a second.
+const FIRST_WORD_TENTHS: u32 = 5;
 
 /// How a source lays out its samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +156,14 @@ impl Recorder {
         }
     }
 
+    /// What was said so far and its rate, while listening and once it may hold a word.
+    #[must_use]
+    pub fn so_far(&self) -> Option<(Vec<f32>, u32)> {
+        let layout = self.layout.as_ref().ok().filter(|_| self.listening)?;
+        let enough = self.utterance.len() >= layout.samples(FIRST_WORD_TENTHS);
+        enough.then(|| (self.utterance.clone(), layout.rate))
+    }
+
     /// Ends the utterance: `None` when none was started, else its samples and their rate, or
     /// why the microphone's audio could not be read.
     pub fn stop(&mut self) -> Option<Result<(Vec<f32>, u32), String>> {
@@ -218,7 +232,8 @@ struct Job {
     rate: u32,
     /// The stamp and frame of its last audio.
     header: Header,
-    done: oneshot::Sender<(bool, String)>,
+    /// None for one that goes on: its words so far are told, and nobody waits for them.
+    done: Option<oneshot::Sender<(bool, String)>>,
 }
 
 /// A flag SIGINT or SIGTERM sets; a second signal while it is set ends the process at once.
@@ -238,6 +253,7 @@ fn stop_on_signals() -> std::io::Result<Arc<AtomicBool>> {
 ///
 /// ROS would not start the node, a parameter has the wrong type, the speech model will not load,
 /// the signals cannot be handled, or the recognizer panicked.
+#[expect(clippy::too_many_lines, reason = "the node's parts, each set up once")]
 pub fn run() -> anyhow::Result<()> {
     let stop = stop_on_signals()?;
     let ctx = r2r::Context::create()?;
@@ -267,11 +283,25 @@ pub fn run() -> anyhow::Result<()> {
     let transcripts =
         node.create_publisher::<LiveSpeech>("speech/transcript", QosProfile::default())?;
     let (jobs, queue) = mpsc::channel::<Job>();
+    // Set while the recognizer has what was said so far: a second would wait behind it, and make
+    // the whole wait at the release.
+    let busy = Arc::new(AtomicBool::new(false));
     let worker_logger = logger.clone();
     let vad = settings.vad;
     let worker = std::thread::Builder::new()
         .name("speech-recognizer".to_owned())
-        .spawn(move || recognize(&transcriber, &vad, &transcripts, &queue, &worker_logger))?;
+        .spawn({
+            let busy = Arc::clone(&busy);
+            move || {
+                recognize(
+                    &transcriber,
+                    &vad,
+                    &transcripts,
+                    (&queue, &busy),
+                    &worker_logger,
+                );
+            }
+        })?;
     r2r::log_info!(&logger, "ready: hold ~/listen on to speak");
     let stop_logger = logger.clone();
 
@@ -303,6 +333,29 @@ pub fn run() -> anyhow::Result<()> {
             ready(())
         }))?;
     }
+    let so_far = {
+        let (recorder, last_header) = (Rc::clone(&recorder), Rc::clone(&last_header));
+        let jobs = jobs.clone();
+        let mut told = Instant::now();
+        move || {
+            if told.elapsed() < SO_FAR_EVERY || busy.load(Ordering::Relaxed) {
+                return;
+            }
+            told = Instant::now();
+            if let Some((samples, rate)) = recorder.borrow().so_far() {
+                busy.store(true, Ordering::Relaxed);
+                let header = last_header.borrow().clone();
+                // Fails only once the recognizer has stopped, which the next press reports.
+                let _ = jobs.send(Job {
+                    samples,
+                    rate,
+                    header,
+                    done: None,
+                });
+            }
+        }
+    };
+    let mut so_far = Some(so_far);
     let answers = spawner.clone();
     spawner.spawn_local(requests.for_each(move |request| {
         let header = last_header.borrow().clone();
@@ -330,7 +383,11 @@ pub fn run() -> anyhow::Result<()> {
     while !stop.load(Ordering::Relaxed) {
         node.spin_once(Duration::from_millis(10));
         pool.run_until_stalled();
+        if let Some(so_far) = &mut so_far {
+            so_far();
+        }
     }
+    drop(so_far.take());
     r2r::log_info!(
         &stop_logger,
         "stopping: the recognizer finishes what it holds"
@@ -367,7 +424,7 @@ fn listen(on: bool, recorder: &mut Recorder, header: Header, jobs: &mpsc::Sender
                 samples,
                 rate,
                 header,
-                done,
+                done: Some(done),
             };
             if jobs.send(job).is_ok() {
                 Answer::Later(reply)
@@ -394,15 +451,31 @@ fn respond(
     }
 }
 
-/// Transcribes each utterance in turn, publishes what was said and answers with it.
+/// Transcribes each utterance in turn, publishes what was said and answers with it; of one that
+/// goes on it tells the words so far, and clears `busy`.
 fn recognize(
     transcriber: &Transcriber,
     vad: &VadSettings,
     transcripts: &r2r::Publisher<LiveSpeech>,
-    queue: &mpsc::Receiver<Job>,
+    (queue, busy): (&mpsc::Receiver<Job>, &AtomicBool),
     logger: &str,
 ) {
     for job in queue {
+        let Some(done) = job.done else {
+            if let Ok(Some(said)) = heard(transcriber, vad, &job.samples, job.rate) {
+                let message = LiveSpeech {
+                    header: job.header,
+                    incremental: said.text,
+                    locale: said.lang,
+                    ..LiveSpeech::default()
+                };
+                if let Err(e) = transcripts.publish(&message) {
+                    r2r::log_warn!(logger, "the words so far were not published: {e}");
+                }
+            }
+            busy.store(false, Ordering::Relaxed);
+            continue;
+        };
         let reply = match heard(transcriber, vad, &job.samples, job.rate) {
             Ok(Some(said)) => {
                 r2r::log_info!(logger, "heard: {}", said.text);
@@ -424,7 +497,7 @@ fn recognize(
             }
         };
         // The answering task holds the receiver until this arrives.
-        let _ = job.done.send(reply);
+        let _ = done.send(reply);
     }
 }
 

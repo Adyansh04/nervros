@@ -15,7 +15,7 @@ pub(crate) use keyframes::{same_view, thumbnail};
 #[cfg(test)]
 pub(crate) use marks::CLOSE_UP_PX;
 pub use marks::draw_marks;
-pub(crate) use marks::{PALETTE, badge, close_up, marks_json, tint};
+pub(crate) use marks::{PALETTE, badge, blur, close_up, inside, marks_json, outline, tint};
 pub use snapshot::{Snapshot, SnapshotStore};
 
 /// `frame` as RGB and as the JPEG a model reads, made off the async threads that serve a stop.

@@ -4,12 +4,12 @@
 //! Local models that fit are appended at the end, so a working local server is always the last
 //! resort. The caller tries the candidates in order and reports what happened.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use super::budget::{Budget, Tokens};
+use super::budget::{Budget, Tokens, Usage};
 use super::ledger::{Ledger, Refused, ResetZone, until_next_day};
 use super::{ModelConfig, ModelsConfig, ProviderKind, Role};
 
@@ -54,6 +54,8 @@ pub struct Router {
     privacy: PrivacyMode,
     /// Per provider id, for the providers that have one.
     budgets: HashMap<String, Budget>,
+    /// Per model id, over every role since this router was made.
+    used: Mutex<BTreeMap<String, Usage>>,
 }
 
 impl Router {
@@ -70,6 +72,7 @@ impl Router {
             ledger: Arc::new(Mutex::new(ledger)),
             privacy,
             budgets,
+            used: Mutex::default(),
         }
     }
 
@@ -265,15 +268,27 @@ impl Router {
         Ok(())
     }
 
-    /// Adds what a call's tokens cost to its provider's budget, for a provider that has one.
+    /// Counts a call that came back: its tokens and price in [`Self::used`], and its price
+    /// against its provider's budget, for a provider that has one.
     pub fn record_spend(&self, model_id: &str, tokens: Tokens) {
         let Some(model) = self.config.model(model_id) else {
             return;
         };
-        let (Some(budget), Some(price)) = (self.budgets.get(&model.provider), &model.price) else {
-            return;
+        let usd = model.price.as_ref().map_or(0.0, |p| p.cost(tokens));
+        *crate::lock(&self.used).entry(model.id.clone()).or_default() += Usage {
+            calls: 1,
+            tokens,
+            usd,
         };
-        budget.charge(price.cost(tokens), &model.id);
+        if let (Some(budget), Some(_)) = (self.budgets.get(&model.provider), &model.price) {
+            budget.charge(usd, &model.id);
+        }
+    }
+
+    /// What each model has been used for through this router, whichever role called it.
+    #[must_use]
+    pub fn used(&self) -> BTreeMap<String, Usage> {
+        crate::lock(&self.used).clone()
     }
 
     /// US dollars spent and the budget, per provider that has one.
@@ -446,6 +461,9 @@ mod tests {
         );
         let (_, spent, usd) = r.spend()[0].clone();
         assert!((spent - 0.10).abs() < 1e-9 && (usd - 0.01).abs() < 1e-12);
+        let haiku = r.used()["haiku"];
+        assert!(haiku.calls == 1 && haiku.tokens.fresh() == 1_000_000);
+        assert!((haiku.usd - 0.10).abs() < 1e-9);
         assert_eq!(
             r.take_request("haiku", now),
             Err(Refused::Budget("anthropic".to_owned()))

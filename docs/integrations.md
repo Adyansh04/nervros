@@ -37,14 +37,14 @@ A mission may hold steps NervROS runs itself beside the robot executor's skills:
 
 | Stack | Steps |
 |---|---|
-| Nav2 | `GoToPose`, `GoToTarget` (with a world model), `WalkRoute` (through places without stopping), `WalkGraph` (along the route graph, with `route_server`), `TurnInPlace`, `WalkStraight` (forward or back), `Wait`, `Dock` and `Undock` (with `[nav2] docking`) |
+| Nav2 | `GoToPose`, `GoToTarget` (with a world model), `WalkRoute` (through places without stopping), `WalkGraph` (along the route graph, with `route_server`), `TurnInPlace`, `WalkStraight` (forward or back), `Wait`, `Follow` (behind a person or a thing that moves), `Dock` and `Undock` (with `[nav2] docking`) |
 | MoveIt | `ArmTo` (a named or remembered pose), `HandTo` (just above an object, or a point), `HandLine` (a short straight hand move), `Grip` (a hand's named state) |
 
 They take the names an executor's skills would. A skill of the same name in the executor's catalog
 is used instead: on the G1 the executor walks, turns and moves the arms itself, and NervROS runs
-only routes, walks along the route graph, waits and straight hand moves. While the executor's catalog cannot be read, no step
-runs as a native one, since none can be told from the executor's own. A robot with no executor at
-all plans with native steps only.
+only routes, walks along the route graph, following, waits and straight hand moves. While the
+executor's catalog cannot be read, no step runs as a native one, since none can be told from the
+executor's own. A robot with no executor at all plans with native steps only.
 
 A composite executor (`mission/composite.rs`) stands between the missions and the robot's
 executor, so planning, approval, the plan checks, the ledger, track records and goal checks work as
@@ -57,7 +57,8 @@ they do for executor skills:
   timeout and retries. The operator approves the whole plan once.
 - Stop ends a native step as cancelled and its goal with it, and calls the executor's `StopAll`.
   Pause stops the way to a place, a route, a turn or a straight move and sends what was left once
-  resumed; an arm move finishes first, as a pick does; a wait does not count down while paused.
+  resumed; an arm move finishes first, as a pick does; a wait does not count down while paused, and
+  a robot that follows something stands and keeps looking at it.
 - The plan check holds native steps to their catalog entries (enums, number ranges, `x;y;yaw`) and
   refuses one whose action server is not running. Routes are checked against keep-out zones.
 
@@ -65,7 +66,23 @@ On a robot whose executor holds the arms, an arm step borrows them through the e
 `LendResources` (`[mission] lend`) and gives them back after it, also when the step is cut short.
 The executor refuses while a mission runs or the base is driven by hand, and takes the arms back on
 `StopAll`, when NervROS's heartbeat stops, or when the time it lent them for runs out. A hand that
-holds something keeps its arm held.
+holds something keeps its arm held. A step that moves the base borrows that too, and asks for it
+again every 30 s while it runs, since the executor may lend it for less time than a long walk takes.
+
+### Following
+
+`Follow` takes its target from a TF frame of that name, when there is one, and otherwise asks the
+world model to keep it in sight ([`[world] track`](profile.md#world)): words such as `person`, or an
+object's id. Nav2's own following server drives straight at its target, forward only, and refuses to
+check for collisions, so NervROS does not use it. It remembers where the target went and sends Nav2
+ordinary walks to the point of that trail the set distance behind it, a new one as the target moves
+on. Where the target walked is free floor and leads round corners, and costmaps, zones and speed
+limits hold as on any other walk:
+
+- a target that stands is waited for, and one that comes closer is not walked round;
+- one that goes into a keep-out zone is waited for outside it;
+- one out of sight is looked for where it went, then with a turn on the spot, for `follow.lost_s`;
+  one that stood when it was last seen is never walked up to, since it is likely still there.
 
 If NervROS dies with a native goal open, [`nervros_watchdog`](../ros/nervros_watchdog/README.md)
 on the robot cancels it: NervROS sends its open goals on `[ros] open_goals` twice a second while

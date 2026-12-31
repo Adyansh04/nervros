@@ -29,27 +29,42 @@ pub(crate) fn note(note: &dyn crate::memory::Notes) -> String {
 const NO_NOTE: &str = "Nothing now.";
 const ROBOT_NOTES: &str = "robot-notes";
 const OPERATOR_WISHES: &str = "operator-wishes";
+const FITTING_TOOLS: &str = "fitting-tools";
+const NOTES: &[&str] = &[ROBOT_NOTES, OPERATOR_WISHES];
+/// All a message tells beside the words said.
+const TOLD: &[&str] = &[ROBOT_NOTES, OPERATOR_WISHES, FITTING_TOOLS];
 
-/// The notes in a message's text, each with its fence, in order.
-fn notes_in(text: &str) -> impl Iterator<Item = &str> {
+/// `said` with the definitions of the `tools` that fit it, of those the model calls through
+/// `use_tool`.
+pub(crate) fn with_fitting_tools(said: &str, tools: Vec<serde_json::Value>) -> String {
+    let tools = serde_json::Value::Array(tools).to_string();
+    format!(
+        "{said}\n\n<{FITTING_TOOLS}>Of your other tools these may fit; call them through \
+         `use_tool`: {}</{FITTING_TOOLS}>",
+        crate::tools::fence_text(&tools, FITTING_TOOLS)
+    )
+}
+
+/// The parts of a message's text fenced with one of `tags`, each with its fence, in order.
+fn fenced<'t>(text: &'t str, tags: &'static [&'static str]) -> impl Iterator<Item = &'t str> {
     let mut rest = text;
     std::iter::from_fn(move || {
-        let (at, tag) = [ROBOT_NOTES, OPERATOR_WISHES]
-            .into_iter()
+        let (at, tag) = tags
+            .iter()
             .filter_map(|tag| Some((rest.find(&format!("<{tag}"))?, tag)))
             .min()?;
         let close = format!("</{tag}>");
         let end = at + rest[at..].find(&close)? + close.len();
-        let note = &rest[at..end];
+        let part = &rest[at..end];
         rest = &rest[end..];
-        Some(note)
+        Some(part)
     })
 }
 
-/// A message's text without the notes told with it.
-fn without_notes(text: &str) -> String {
-    notes_in(text)
-        .fold(text.to_owned(), |text, note| text.replacen(note, "", 1))
+/// A message's text without what is fenced with one of `tags`.
+fn without(text: &str, tags: &'static [&'static str]) -> String {
+    fenced(text, tags)
+        .fold(text.to_owned(), |text, part| text.replacen(part, "", 1))
         .trim()
         .to_owned()
 }
@@ -84,7 +99,7 @@ impl History {
                 return None;
             };
             content.iter().rev().find_map(|c| match c {
-                UserContent::Text(t) => notes_in(&t.text)
+                UserContent::Text(t) => fenced(&t.text, NOTES)
                     .filter(|note| note.contains(&marked))
                     .last(),
                 _ => None,
@@ -197,6 +212,22 @@ impl History {
         }
     }
 
+    /// Drops the tools that earlier requests came with, for a model that has no `use_tool`.
+    pub(crate) fn drop_fitting_tools(&mut self) {
+        for message in &mut self.0 {
+            let Message::User { content } = message else {
+                continue;
+            };
+            for part in content {
+                if let UserContent::Text(t) = part
+                    && t.text.contains(FITTING_TOOLS)
+                {
+                    t.text = without(&t.text, &[FITTING_TOOLS]);
+                }
+            }
+        }
+    }
+
     /// Drops the reasoning in it, for a model that did not give it: Gemma answers 400 to Gemini's
     /// thoughts, while Gemini fails more often without its own.
     pub fn drop_reasoning(&mut self) {
@@ -297,7 +328,7 @@ impl History {
                     content
                         .iter()
                         .filter_map(|c| match c {
-                            UserContent::Text(t) => Some(without_notes(&t.text)),
+                            UserContent::Text(t) => Some(without(&t.text, TOLD)),
                             _ => None,
                         })
                         .collect::<Vec<_>>()
@@ -515,8 +546,8 @@ pub(super) fn transcript(messages: &[Message]) -> String {
                                 "Operator"
                             };
                             // What stands is told again after the summary; what was noticed once is not.
-                            let _ = writeln!(out, "{who}: {}", without_notes(&t.text));
-                            for note in notes_in(&t.text).filter(|n| !n.contains(" about=")) {
+                            let _ = writeln!(out, "{who}: {}", without(&t.text, TOLD));
+                            for note in fenced(&t.text, NOTES).filter(|n| !n.contains(" about=")) {
                                 let _ = writeln!(out, "Robot noticed: {note}");
                             }
                         }

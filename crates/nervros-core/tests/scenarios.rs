@@ -111,8 +111,7 @@ fn script(turns: &[Turn]) -> Result<Vec<MockTurn>, String> {
 async fn run(path: &Path) -> Result<Vec<String>, String> {
     let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
     let scenario: Scenario = toml::from_str(&read(path)?).map_err(|e| e.to_string())?;
-    let shared: ScriptedRobot =
-        toml::from_str(&read(&root().join("robot/robot.toml"))?).map_err(|e| e.to_string())?;
+    let shared = ScriptedRobot::read(&[root().join("robot/robot.toml")])?;
     let robot: Arc<dyn RobotPort> = Arc::new(shared.with(scenario.robot).build()?);
     let model = MockCompletionModel::from_turns(script(&scenario.model)?);
     let state = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -139,7 +138,7 @@ async fn run(path: &Path) -> Result<Vec<String>, String> {
             &mut events,
             text,
             deadline,
-            scenario.approve,
+            (scenario.approve, &mut Vec::new().into_iter()),
             &mut seen,
         )
         .await
@@ -213,9 +212,8 @@ async fn every_scenario_does_what_it_expects() {
 #[tokio::test]
 async fn the_model_bench_files_load_and_answer() {
     let read = |p: &str| std::fs::read_to_string(root().join(p)).unwrap();
-    let shared: ScriptedRobot = toml::from_str(&read("robot/robot.toml")).unwrap();
-    let bench: ScriptedRobot = toml::from_str(&read("bench/robot.toml")).unwrap();
-    let robot = shared.with(bench).build().unwrap();
+    let files = ["robot/robot.toml", "bench/robot.toml"].map(|f| root().join(f));
+    let robot = ScriptedRobot::read(&files).unwrap().build().unwrap();
     let graph = robot.graph_detail().await.unwrap();
     assert!(graph.nodes.contains(&"/controller_server".to_owned()));
     let suite: nervros_core::evalcase::Suite = toml::from_str(&read("bench/suite.toml")).unwrap();

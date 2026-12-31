@@ -7,18 +7,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nervros_core::asks::Question;
 use nervros_core::mission::Outcome;
+use nervros_core::mission::check::Judged;
 use nervros_core::mission::plan::PlannedStep;
 use nervros_core::mission::preview::PreviewStep;
 use nervros_core::mission::sanity::Concern;
 use nervros_core::session::{Command, Event, NotApproved, Unanswered};
 use nervros_core::tools::Status;
-use rerun::external::egui::{self, Color32, RichText};
+use rerun::external::egui::{self, Color32};
 use serde_json::Value;
 
-use crate::theme;
+use crate::kit::Tone;
 
 mod approval;
+mod ask;
 mod job;
 mod plan;
 mod report;
@@ -29,39 +32,94 @@ mod tree;
 mod view;
 
 pub(crate) use job::readable;
-pub(crate) use plan::plan_card;
-pub(crate) use view::{decode, spinner, thousands};
+pub(crate) use plan::{bar as plan_bar, plan_card, step_title};
+pub(crate) use view::{decode, in_words, spinner, thousands};
 
 use approval::approval_card;
 use approval::unanswered_card;
+use ask::ask_card;
 pub(crate) use plan::capitalise;
 use report::report;
 pub use tree::tree_tab;
-use view::agent_header;
 use view::alert_card;
+use view::calls_box;
 use view::empty_state;
 use view::error_card;
 use view::image_card;
 use view::notice;
 use view::reply;
-use view::tool_chip;
 use view::user_bubble;
 
 /// Text never runs wider than this, for readable line lengths.
 const MAX_TEXT_WIDTH: f32 = 720.0;
-const SUGGESTIONS: [&str; 3] = [
+pub(crate) const SUGGESTIONS: [&str; 3] = [
     "What do you see?",
     "Where are you?",
     "Which places can you go to?",
 ];
+
+/// A picture the agent looked at, and what it said of it.
+pub struct Look<'a> {
+    pub id: &'a str,
+    pub texture: &'a egui::TextureHandle,
+    pub marks: &'a [String],
+    pub at: SystemTime,
+    pub said: Option<&'a str>,
+}
+
+/// A step as a bar in time: seconds into the mission it ran, or would run.
+pub struct Lane {
+    pub name: String,
+    pub about: String,
+    pub state: crate::kit::Step,
+    pub from_s: f64,
+    pub to_s: f64,
+}
+
+/// A picture's texture, uploaded when it is first shown; its pixels are given up to it.
+fn uploaded<'a>(
+    ctx: &egui::Context,
+    id: &str,
+    pixels: &RefCell<Option<Arc<egui::ColorImage>>>,
+    texture: &'a OnceCell<egui::TextureHandle>,
+) -> &'a egui::TextureHandle {
+    texture.get_or_init(|| {
+        let gone = || Arc::new(egui::ColorImage::filled([1, 1], Color32::GRAY));
+        let image = pixels.borrow_mut().take().unwrap_or_else(gone);
+        ctx.load_texture(id, image, egui::TextureOptions::LINEAR)
+    })
+}
+
+/// How many past answers the Approvals tab lists.
+const ANSWERED: usize = 12;
+
+/// A request once answered: what it was for, and what became of it.
+pub struct Answered {
+    pub what: String,
+    pub reason: String,
+    pub tone: Tone,
+    pub word: &'static str,
+}
+
+/// Why a plan did not run, for its card.
+fn why_not(not_approved: Option<NotApproved>) -> &'static str {
+    match not_approved {
+        Some(NotApproved::Unanswered) => "nobody answered in time",
+        Some(NotApproved::Disarmed) => "the robot was disarmed",
+        Some(NotApproved::Changed) => "you asked for a change",
+        Some(NotApproved::Denied) | None => "not approved",
+    }
+}
 
 /// What a click in the chat asks the app to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// Send a command to the session.
     Send(Command),
-    /// Send text as if typed.
+    /// Send text as typed or spoken.
     Say(String),
+    /// Say text for the operator, as a button does: it answers nothing that waits for them.
+    Begin(String),
     /// Put text in the composer.
     Prefill(String),
     /// Show the 3D view as it was at this time.
@@ -106,24 +164,15 @@ pub struct Approval {
 }
 
 impl Approval {
-    /// Answer with this id.
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
     /// The tool that asks.
     pub fn tool(&self) -> &str {
         &self.tool
     }
 
-    /// Why it asks, such as what a plan runs.
-    pub fn reason(&self) -> &str {
-        &self.reason
-    }
-
-    /// An edit of it is being checked: approving now would approve a plan about to change.
-    pub fn checking(&self) -> bool {
-        self.checking
+    /// Whether it asks for `plan` to be run.
+    fn is_for(&self, plan: &PlanCard) -> bool {
+        let hash = self.args["hash"].as_str().unwrap_or_default();
+        !hash.is_empty() && plan.hash.starts_with(hash)
     }
 }
 
@@ -161,6 +210,8 @@ pub enum Item {
     },
     /// An approval request.
     Approval(Approval),
+    /// A question only the operator can answer.
+    Ask(ask::Ask),
     /// Something the operator should know.
     Notice(String),
     /// A failure.
@@ -173,7 +224,7 @@ pub enum Item {
     /// A report from the robot, which the agent then answers.
     Report(String),
     /// A plan, and the mission that runs it.
-    Plan(PlanCard),
+    Plan(Box<PlanCard>),
     /// A program or a search the operator approved once.
     Job(job::JobCard),
     /// An object's review.
@@ -195,8 +246,12 @@ pub struct PlanCard {
     started: Option<Instant>,
     /// Per step: its status and the node running inside it.
     progress: HashMap<String, (String, String)>,
+    /// What was found of each step's work once its skill reported success.
+    judged: HashMap<String, Judged>,
     /// `(outcome, failed step, reason, seconds)` once it ended.
     finished: Option<(Outcome, String, String, f64)>,
+    /// What was measured over the step it failed at, as `what: value` lines.
+    measured: Vec<String>,
     /// Where each step would take the robot, once the executor has said.
     preview: Vec<PreviewStep>,
     /// Ways it may not do what the operator asked.
@@ -212,6 +267,87 @@ pub struct PlanCard {
 }
 
 impl PlanCard {
+    /// Notes that the tree's node at `path` turned to `status`, `at_s` seconds into the mission.
+    fn node_turned(&mut self, path: &str, status: &str, at_s: f64) {
+        let done = (status != "running").then_some(at_s);
+        match self.nodes.iter_mut().find(|n| n.path == path) {
+            Some(n) => {
+                // One that had ended runs again: tried once more, or after a pause. When it ends
+                // within a tick, its end is all that is told.
+                if n.ended_s.is_some() {
+                    n.started_s = at_s;
+                }
+                status.clone_into(&mut n.status);
+                n.ended_s = done;
+            }
+            None => self.nodes.push(Node {
+                path: path.to_owned(),
+                status: status.to_owned(),
+                started_s: at_s,
+                ended_s: done,
+            }),
+        }
+    }
+
+    /// How many steps it has.
+    #[must_use]
+    pub fn steps_count(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// Its steps in time: those that ran when they did, the others after them for as long as they
+    /// usually take.
+    #[must_use]
+    pub fn lanes(&self) -> Vec<Lane> {
+        let shares = plan::bar(self);
+        let mut end = 0.0_f64;
+        self.steps
+            .iter()
+            .zip(shares)
+            .map(|(s, (usual, ..))| {
+                let ran = tree::step_ran(self, s);
+                let (from_s, to_s) = ran.unwrap_or((end, end + f64::from(usual)));
+                end = to_s.max(end);
+                Lane {
+                    name: step_title(s),
+                    about: s.summary.clone(),
+                    state: tree::step_state(self, s),
+                    from_s,
+                    to_s,
+                }
+            })
+            .collect()
+    }
+
+    /// What it is for.
+    #[must_use]
+    pub fn intent(&self) -> &str {
+        &self.intent
+    }
+
+    /// Its running step's place and how many there are, counting from 1.
+    #[must_use]
+    pub fn place(&self) -> (usize, usize) {
+        let all = self.steps.len();
+        let ended = |s: &&PlannedStep| tree::step_state(self, s) == crate::kit::Step::Done;
+        let done = self.steps.iter().filter(ended).count();
+        ((done + 1).min(all), all)
+    }
+
+    /// The step its mission is at.
+    #[must_use]
+    pub fn step_now(&self) -> Option<&PlannedStep> {
+        self.steps.get(self.place().0.checked_sub(1)?)
+    }
+
+    /// How it ended, once it has.
+    #[must_use]
+    pub fn ended(&self) -> Option<(Tone, String)> {
+        self.finished.as_ref()?;
+        let now = plan::standing(self);
+        Some((now.tone, capitalise(&now.word)))
+    }
+
     /// Whether its mission runs now.
     #[must_use]
     pub fn running(&self) -> bool {
@@ -274,6 +410,10 @@ pub struct Chat {
     asked: HashMap<u64, String>,
     /// Each item's height when last drawn: one scrolled out of view takes its space undrawn.
     heights: RefCell<Vec<f32>>,
+    /// When each item was first drawn, the frame after it came.
+    came: RefCell<Vec<SystemTime>>,
+    /// The moment to bring into view.
+    sought: Cell<Option<SystemTime>>,
 }
 
 impl Item {
@@ -284,19 +424,6 @@ impl Item {
             text: text.into(),
             retry: None,
         }
-    }
-
-    /// What the agent says or does, as against what the operator, the robot or the app says.
-    fn is_agents(&self) -> bool {
-        matches!(
-            self,
-            Self::Reply { .. }
-                | Self::Tool(_)
-                | Self::Image { .. }
-                | Self::Approval(_)
-                | Self::Plan(_)
-                | Self::Job(_)
-        )
     }
 }
 
@@ -365,7 +492,7 @@ impl Chat {
 
     /// After missed events: a card whose request is gone is answered, and a turn that ended
     /// unheard stops spinning.
-    pub fn reopen(&mut self, approvals: &[u64], turn: bool) {
+    pub fn reopen(&mut self, approvals: &[u64], questions: &[(u64, Question)], turn: bool) {
         for item in &mut self.items {
             if let Item::Approval(a) = item
                 && a.answer.is_none()
@@ -373,6 +500,19 @@ impl Chat {
             {
                 a.answer = Some(false);
                 a.not_approved = Some(NotApproved::Unanswered);
+            }
+            if let Item::Ask(a) = item
+                && a.answer.is_none()
+                && !questions.iter().any(|(id, _)| *id == a.id)
+            {
+                a.answer = Some(String::new());
+            }
+        }
+        for (id, question) in questions {
+            let shown = |i: &Item| matches!(i, Item::Ask(a) if a.id == *id);
+            if !self.items.iter().any(shown) {
+                self.items
+                    .push(Item::Ask(ask::Ask::new(*id, question.clone())));
             }
         }
         if !turn {
@@ -386,6 +526,13 @@ impl Chat {
             Item::Approval(a) if a.answer.is_none() => Some(a),
             _ => None,
         })
+    }
+
+    /// Whether a question waits for the operator's answer.
+    #[cfg(test)]
+    pub fn asks(&self) -> bool {
+        let open = |i: &Item| matches!(i, Item::Ask(a) if a.answer.is_none());
+        self.items.iter().any(open)
     }
 
     /// Folds a session event into the conversation.
@@ -438,10 +585,12 @@ impl Chat {
             | Event::ApprovalEdited { .. }
             | Event::EditRejected { .. }
             | Event::ApprovalResolved { .. } => self.apply_tool(event),
+            Event::Asked { .. } | Event::Answered { .. } => self.apply_question(event),
             Event::MissionPlanned { .. }
             | Event::MissionPreview { .. }
             | Event::MissionStarted { .. }
             | Event::MissionProgress { .. }
+            | Event::StepJudged { .. }
             | Event::MissionPaused { .. }
             | Event::MissionFinished { .. } => self.apply_mission(event),
             Event::JobStarted { job } => self.items.push(Item::Job(job::JobCard::new(job.clone()))),
@@ -479,6 +628,7 @@ impl Chat {
             }
             Event::Context { .. }
             | Event::Restored { .. }
+            | Event::StartedAfresh
             | Event::Compacted { .. }
             | Event::ReplyDelta { .. } => self.apply_conversation(event),
         }
@@ -602,12 +752,28 @@ impl Chat {
                     && let Some(hash) = asked_for.filter(|h| !h.is_empty())
                     && let Some(p) = self.plan_mut(|p| p.hash.starts_with(&hash))
                 {
-                    let why = match not_approved {
-                        Some(NotApproved::Unanswered) => "nobody answered in time",
-                        Some(NotApproved::Disarmed) => "the robot was disarmed",
-                        _ => "not approved",
-                    };
-                    p.not_run.get_or_insert_with(|| why.to_owned());
+                    p.not_run
+                        .get_or_insert_with(|| why_not(*not_approved).to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A question of the operator's, and its answer.
+    fn apply_question(&mut self, event: &Event) {
+        match event {
+            Event::Asked { id, question } => {
+                self.items
+                    .push(Item::Ask(ask::Ask::new(*id, question.clone())));
+            }
+            Event::Answered { id, answer } => {
+                let asked = self.items.iter_mut().rev().find_map(|i| match i {
+                    Item::Ask(a) if a.id == *id => Some(a),
+                    _ => None,
+                });
+                if let Some(ask) = asked {
+                    ask.answer = Some(answer.clone().unwrap_or_default());
                 }
             }
             _ => {}
@@ -692,6 +858,7 @@ impl Chat {
                     }
                 }
             }
+            Event::StartedAfresh => self.start_afresh(),
             Event::Compacted {
                 before,
                 after,
@@ -725,7 +892,9 @@ impl Chat {
                     mission: None,
                     started: None,
                     progress: HashMap::new(),
+                    judged: HashMap::new(),
                     finished: None,
+                    measured: Vec::new(),
                     preview: Vec::new(),
                     concerns: concerns.clone(),
                     replaced: false,
@@ -741,7 +910,7 @@ impl Chat {
                     matches!(i, Item::Plan(p) if p.hash == *hash && p.mission.is_none()
                         && p.finished.is_none() && !p.replaced && p.not_run.is_none())
                 }) {
-                    self.items.push(Item::Plan(card));
+                    self.items.push(Item::Plan(Box::new(card)));
                 }
             }
             Event::MissionPreview { hash, steps } => {
@@ -765,23 +934,7 @@ impl Chat {
             } => {
                 if let Some(p) = self.plan_mut(|p| p.mission.as_ref() == Some(id)) {
                     if !path.is_empty() {
-                        let done = (status != "running").then_some(*elapsed_s);
-                        match p.nodes.iter_mut().find(|n| n.path == *path) {
-                            Some(n) => {
-                                // A retried node starts again.
-                                if status == "running" && n.ended_s.is_some() {
-                                    n.started_s = *elapsed_s;
-                                }
-                                n.status.clone_from(status);
-                                n.ended_s = done;
-                            }
-                            None => p.nodes.push(Node {
-                                path: path.clone(),
-                                status: status.clone(),
-                                started_s: *elapsed_s,
-                                ended_s: done,
-                            }),
-                        }
+                        p.node_turned(path, status, *elapsed_s);
                     }
                     let entry = p.progress.entry(step.clone()).or_default();
                     if node.is_empty() {
@@ -789,6 +942,11 @@ impl Chat {
                     } else if status == "running" {
                         entry.1.clone_from(node);
                     }
+                }
+            }
+            Event::StepJudged { id, step, judged } => {
+                if let Some(p) = self.plan_mut(|p| p.mission.as_ref() == Some(id)) {
+                    p.judged.insert(step.clone(), judged.clone());
                 }
             }
             Event::MissionPaused { id, paused } => {
@@ -801,16 +959,52 @@ impl Chat {
                 outcome,
                 failed_step,
                 reason,
+                measured,
                 elapsed_s,
                 ..
             } => {
                 if let Some(p) = self.plan_mut(|p| p.mission.as_ref() == Some(id)) {
                     p.finished = Some((*outcome, failed_step.clone(), reason.clone(), *elapsed_s));
+                    p.measured.clone_from(measured);
                     p.paused = false;
                 }
             }
             _ => {}
         }
+    }
+
+    /// Drops the conversation shown, but for what still runs or waits for the operator: to forget
+    /// what was said ends neither.
+    fn start_afresh(&mut self) {
+        let waiting = |p: &PlanCard| self.pending().any(|a| a.is_for(p));
+        let goes_on: Vec<bool> = self
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Plan(p) => p.running() || waiting(p),
+                Item::Job(card) => card.running(),
+                Item::Review(card) => !card.done(),
+                Item::Approval(a) => a.answer.is_none(),
+                Item::Ask(a) => a.answer.is_none(),
+                _ => false,
+            })
+            .collect();
+        self.job_plan.take_if(|(_, p)| !p.running());
+        if let Some((at, _)) = &mut self.job_plan {
+            // The places of the items it is told from, behind the notice.
+            *at = 1 + goes_on.iter().take(*at).filter(|on| **on).count();
+        }
+        let mut goes_on = goes_on.into_iter();
+        self.items.retain(|_| goes_on.next().unwrap_or(false));
+        self.items.insert(
+            0,
+            Item::Notice("Forgotten, with the conversation up to here".to_owned()),
+        );
+        self.heights.get_mut().clear();
+        self.came.get_mut().clear();
+        self.asked.clear();
+        self.draft = None;
+        self.context = None;
     }
 
     /// The card of job `id`.
@@ -827,32 +1021,15 @@ impl Chat {
             return self.job_plan.as_mut().map(|(_, p)| p);
         }
         self.items.iter_mut().rev().find_map(|i| match i {
-            Item::Plan(p) if which(p) => Some(p),
+            Item::Plan(p) if which(p) => Some(&mut **p),
             _ => None,
         })
     }
 
-    /// What a pending approval would run, for a view beside the chat: a plan's steps one per
-    /// line, or the call's arguments.
-    pub fn details(&self, a: &Approval) -> String {
-        if let Some(p) = self.plan_for(a) {
-            return p
-                .steps
-                .iter()
-                .map(|s| format!("{} {}", s.id, s.summary))
-                .collect::<Vec<_>>()
-                .join("\n");
-        }
-        a.args["source"]
-            .as_str()
-            .map_or_else(|| view::pretty(&a.args), str::to_owned)
-    }
-
     /// The plan an approval of `run_mission` refers to.
     fn plan_for(&self, a: &Approval) -> Option<&PlanCard> {
-        let hash = a.args["hash"].as_str()?;
         self.items.iter().rev().find_map(|i| match i {
-            Item::Plan(p) if !hash.is_empty() && p.hash.starts_with(hash) => Some(p),
+            Item::Plan(p) if a.is_for(p) => Some(&**p),
             _ => None,
         })
     }
@@ -875,7 +1052,7 @@ impl Chat {
                 .map(|(at, p)| (*at, p))
                 .into_iter()
                 .chain(self.items.iter().enumerate().filter_map(|(at, i)| match i {
-                    Item::Plan(p) => Some((at, p)),
+                    Item::Plan(p) => Some((at, &**p)),
                     _ => None,
                 }))
         };
@@ -884,6 +1061,105 @@ impl Chat {
             .max_by_key(|(at, _)| *at)
             .or_else(|| plans().max_by_key(|(at, _)| *at))
             .map(|(_, p)| p)
+    }
+
+    /// A request as its own box, for the Approvals tab: a plan's is the plan itself.
+    pub fn ask_box(
+        &self,
+        ui: &mut egui::Ui,
+        a: &Approval,
+        ttl: Duration,
+        actions: &mut Vec<Action>,
+    ) {
+        match self.plan_for(a) {
+            Some(p) => plan_card(ui, p, Some((a, ttl)), self.can_pause, actions),
+            None => approval_card(ui, a, ttl, actions),
+        }
+    }
+
+    /// The pictures looked at this session, oldest first, each with what was said after it.
+    pub fn looks(&self, ctx: &egui::Context) -> Vec<Look<'_>> {
+        let mut looks = Vec::new();
+        for (n, item) in self.items.iter().enumerate() {
+            let Item::Image {
+                id,
+                pixels,
+                texture,
+                marks,
+                at,
+            } = item
+            else {
+                continue;
+            };
+            let said = self.items[n + 1..].iter().find_map(|i| match i {
+                Item::Reply { text, .. } => Some(text.as_str()),
+                _ => None,
+            });
+            looks.push(Look {
+                id,
+                texture: uploaded(ctx, id, pixels, texture),
+                marks,
+                at: *at,
+                said,
+            });
+        }
+        looks
+    }
+
+    /// Brings what was said at `at` into view, the next time the conversation is drawn.
+    pub fn seek(&self, at: SystemTime) {
+        self.sought.set(Some(at));
+    }
+
+    /// The question that waits for the operator's answer.
+    pub fn open_question(&self) -> Option<&str> {
+        self.items.iter().rev().find_map(|i| match i {
+            Item::Ask(a) if a.answer.is_none() => Some(a.question.text.as_str()),
+            _ => None,
+        })
+    }
+
+    /// What the operator answered, or left unanswered, this session, newest first.
+    pub fn answered(&self) -> Vec<Answered> {
+        let of = |a: &Approval| {
+            let (tone, word) = match (a.answer?, a.not_approved) {
+                (true, _) => (Tone::Good, "approved"),
+                (false, Some(NotApproved::Unanswered)) => (Tone::Plain, "no answer"),
+                (false, Some(NotApproved::Disarmed)) => (Tone::Plain, "disarmed"),
+                (false, Some(NotApproved::Changed)) => (Tone::Info, "changed"),
+                (false, _) => (Tone::Bad, "denied"),
+            };
+            let plan = self.plan_for(a).map(|p| capitalise(&p.intent));
+            Some(Answered {
+                what: plan.unwrap_or_else(|| capitalise(&a.tool.replace('_', " "))),
+                reason: a.reason.clone(),
+                tone,
+                word,
+            })
+        };
+        let asked = self.items.iter().rev().filter_map(|i| match i {
+            Item::Approval(a) => of(a),
+            _ => None,
+        });
+        asked.take(ANSWERED).collect()
+    }
+
+    /// The request a plan waits on, if one asks for it now.
+    pub fn asks_for(&self, p: &PlanCard) -> Option<&Approval> {
+        self.pending().find(|a| a.is_for(p))
+    }
+
+    /// How many calls the agent made in a row from item `n` on.
+    fn calls_from(&self, n: usize) -> usize {
+        self.items[n..]
+            .iter()
+            .take_while(|i| matches!(i, Item::Tool(_)))
+            .count()
+    }
+
+    /// Whether item `item` shows elsewhere: a plan asks for itself, at its own foot.
+    fn told_elsewhere(&self, item: &Item) -> bool {
+        matches!(item, Item::Approval(a) if self.plan_for(a).is_some())
     }
 
     /// Draws the conversation; clicks are appended to `actions`.
@@ -902,121 +1178,115 @@ impl Chat {
             .count();
         let mut heights = self.heights.borrow_mut();
         heights.resize(self.items.len(), 0.0);
+        let mut came = self.came.borrow_mut();
+        came.resize(self.items.len(), SystemTime::now());
         let shown = ui.clip_rect();
-        // The agent's name heads its first item after each message or robot report.
-        let mut turn_starts = true;
-        for (n, (item, height)) in self.items.iter().zip(heights.iter_mut()).enumerate() {
-            let header = turn_starts && item.is_agents();
-            if item.is_agents() {
-                turn_starts = false;
-            } else if matches!(item, Item::User { .. } | Item::Report(_)) {
-                turn_starts = true;
+        let sought = self.sought.take().map(|at| {
+            let after = came.partition_point(|c| *c <= at);
+            after.saturating_sub(1)
+        });
+        let mut n = 0;
+        while n < self.items.len() {
+            let (at, item) = (n, &self.items[n]);
+            // Calls made one after another are one box, kept under the first of them.
+            let calls = self.calls_from(n);
+            n += calls.max(1);
+            let keep = matches!(item, Item::User { turn: true, .. }).then(|| {
+                later -= 1;
+                later
+            });
+            if self.told_elsewhere(item) {
+                continue;
             }
             // A long conversation lays out only what is on screen; the rest keeps its place.
             let top = ui.cursor().top();
-            if *height > 0.0 && (top + *height < shown.top() || top > shown.bottom()) {
-                if matches!(item, Item::User { turn: true, .. }) {
-                    later -= 1;
+            let height = heights[at];
+            let wanted = sought.is_some_and(|s| at <= s && s < n);
+            if height > 0.0 && (top + height < shown.top() || top > shown.bottom()) {
+                let (_, rect) = ui.allocate_space(egui::vec2(width, height));
+                if wanted {
+                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
                 }
-                ui.allocate_space(egui::vec2(width, *height));
                 continue;
             }
-            *height = ui
-                .scope(|ui| {
-                    ui.set_max_width(width);
-                    if header {
-                        if n > 0 {
-                            ui.add_space(4.0);
-                        }
-                        agent_header(ui, self.model_after(n));
-                    }
-                    match item {
-                        Item::User { text, turn } => {
-                            let keep = turn.then(|| {
-                                later -= 1;
-                                later
-                            });
-                            ui.add_space(4.0);
-                            user_bubble(ui, text, keep, actions);
-                        }
-                        Item::Reply { text, .. } => reply(ui, text),
-                        Item::Tool(t) => tool_chip(ui, t),
-                        Item::Image {
-                            id,
-                            pixels,
-                            texture,
-                            marks,
-                            at,
-                        } => {
-                            let texture = texture.get_or_init(|| {
-                                let options = egui::TextureOptions::LINEAR;
-                                let image = pixels.borrow_mut().take().unwrap_or_else(|| {
-                                    Arc::new(egui::ColorImage::filled([1, 1], Color32::GRAY))
-                                });
-                                ui.ctx().load_texture(id, image, options)
-                            });
-                            image_card(ui, id, texture, marks, *at, actions);
-                        }
-                        Item::Approval(a) => {
-                            approval_card(ui, a, self.plan_for(a), approval_ttl, actions);
-                        }
-                        Item::Notice(text) => notice(ui, text),
-                        Item::Error { text, retry } => {
-                            error_card(ui, text, retry.as_deref(), actions);
-                        }
-                        Item::Report(text) => report(ui, text),
-                        Item::Plan(p) => plan_card(ui, p, self.can_pause, actions),
-                        Item::Job(card) => job::job_card(ui, card, actions),
-                        Item::Review(card) => review::review_card(ui, card, actions),
-                        Item::Alert(alert) => alert_card(ui, alert),
-                        Item::Unanswered(u, done) => unanswered_card(ui, u, done, actions),
-                    }
-                })
-                .response
-                .rect
-                .height();
+            let drawn = ui.scope(|ui| {
+                ui.set_max_width(width);
+                if calls > 0 {
+                    let run = self.items[at..at + calls].iter();
+                    let run: Vec<&ToolCall> = run
+                        .filter_map(|i| match i {
+                            Item::Tool(t) => Some(t),
+                            _ => None,
+                        })
+                        .collect();
+                    calls_box(ui, &run);
+                } else {
+                    self.show_item(ui, (at, item, came[at]), keep, approval_ttl, actions);
+                }
+            });
+            heights[at] = drawn.response.rect.height();
+            if wanted {
+                drawn.response.scroll_to_me(Some(egui::Align::Center));
+            }
         }
-        drop(heights);
-        self.show_live(ui, turn_starts);
+        drop((heights, came));
+        if let Some(draft) = self.draft.as_deref().filter(|d| !d.trim().is_empty()) {
+            ui.scope(|ui| {
+                ui.set_max_width(width);
+                reply(ui, draft, self.model.clone().unwrap_or_default());
+            });
+        }
+        if let Some(since) = self.turn {
+            view::working(ui, since);
+        }
         // Notices alone, such as arming first, are no conversation yet: the suggestions stay.
         if self.turn.is_none() && self.items.iter().all(|i| matches!(i, Item::Notice(_))) {
             empty_state(ui, actions);
         }
     }
 
-    /// The reply as it streams in, and how long the turn has run; `turn_starts` when the agent
-    /// has not yet said anything since the last message.
-    fn show_live(&self, ui: &mut egui::Ui, turn_starts: bool) {
-        if let Some(draft) = self.draft.as_deref().filter(|d| !d.trim().is_empty()) {
-            if turn_starts {
-                agent_header(ui, self.model.as_deref());
+    /// Draws item `n`, which came at `at`; `keep` is how many turns came after it, for a message
+    /// that started one.
+    fn show_item(
+        &self,
+        ui: &mut egui::Ui,
+        (n, item, at): (usize, &Item, SystemTime),
+        keep: Option<usize>,
+        approval_ttl: Duration,
+        actions: &mut Vec<Action>,
+    ) {
+        match item {
+            Item::User { text, .. } => user_bubble(ui, text, at, keep, actions),
+            Item::Reply { text, model } => {
+                let when = crate::clock::minute(at);
+                reply(ui, text, format!("{when}  ·  {model}"));
             }
-            reply(ui, draft);
+            // Drawn with the calls around it.
+            Item::Tool(_) => {}
+            Item::Image {
+                id,
+                pixels,
+                texture,
+                marks,
+                at,
+            } => {
+                let texture = uploaded(ui.ctx(), id, pixels, texture);
+                image_card(ui, id, texture, marks, *at, actions);
+            }
+            Item::Approval(a) => approval_card(ui, a, approval_ttl, actions),
+            Item::Ask(a) => ask_card(ui, a, actions),
+            Item::Notice(text) => notice(ui, text),
+            Item::Error { text, retry } => error_card(ui, n, text, retry.as_deref(), actions),
+            Item::Report(text) => report(ui, text),
+            Item::Plan(p) => {
+                let asked = self.asks_for(p).map(|a| (a, approval_ttl));
+                plan_card(ui, p, asked, self.can_pause, actions);
+            }
+            Item::Job(card) => job::job_card(ui, card, actions),
+            Item::Review(card) => review::review_card(ui, card, actions),
+            Item::Alert(alert) => alert_card(ui, n, alert),
+            Item::Unanswered(u, done) => unanswered_card(ui, n, u, done, actions),
         }
-        if let Some(since) = self.turn {
-            ui.horizontal(|ui| {
-                spinner(ui);
-                let secs = since.elapsed().as_secs();
-                ui.label(
-                    RichText::new(format!("Working… {secs} s"))
-                        .size(13.0)
-                        .color(theme::DIM),
-                );
-            });
-            // Only while a turn runs, so an idle app does not redraw.
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
-        }
-    }
-
-    /// The model that answered the turn holding item `n`: its first reply's.
-    fn model_after(&self, n: usize) -> Option<&str> {
-        self.items[n..]
-            .iter()
-            .take_while(|i| !matches!(i, Item::User { .. } | Item::Report(_)))
-            .find_map(|i| match i {
-                Item::Reply { model, .. } => Some(model.as_str()),
-                _ => None,
-            })
     }
 }
 

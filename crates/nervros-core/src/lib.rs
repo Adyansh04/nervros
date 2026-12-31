@@ -12,6 +12,7 @@ pub mod doctor;
 pub mod incident;
 pub mod integrations;
 pub mod job;
+pub mod memory;
 pub mod mission;
 pub mod model;
 mod persist;
@@ -26,23 +27,40 @@ pub mod voice;
 pub mod whoami;
 
 pub(crate) use agent::{argcheck, context};
-pub use agent::{evalcase, guard, log, session};
+pub use agent::{asks, evalcase, guard, log, session};
 pub(crate) use config::secret;
 pub use config::{profile, schemas};
 pub use mission::check::{ago, how_long};
 pub(crate) use mission::schedule;
 pub use model::{llm, providers};
+pub use tools::places;
 pub use tools::places::room_label;
+pub(crate) use tools::point;
 pub use tools::{
-    background, bag, builtins, editor, look, mcp, ros_tools, segment, skills, vision, watch, zones,
+    background, bag, boundary, builtins, editor, look, mcp, ros_tools, segment, skills, vision,
+    watch, zones,
 };
-pub(crate) use tools::{memory, places, point};
 
 /// Whole seconds since the Unix epoch; 0 for a clock set before it.
 #[must_use]
 pub fn unix_secs(at: std::time::SystemTime) -> u64 {
     at.duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// The text argument `key`, trimmed; none for one left out or empty.
+pub(crate) fn given<'v>(args: &'v serde_json::Value, key: &str) -> Option<&'v str> {
+    Some(text(args, key).trim()).filter(|t| !t.is_empty())
+}
+
+/// `parts` as a sentence lists them: "a, b and c"; empty for none.
+pub(crate) fn listed<S: AsRef<str>>(parts: &[S]) -> String {
+    let parts: Vec<&str> = parts.iter().map(AsRef::as_ref).collect();
+    match parts.split_last() {
+        None => String::new(),
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// The string at `key` of a JSON object, empty when there is none.

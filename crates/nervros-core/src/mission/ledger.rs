@@ -1,16 +1,16 @@
-//! The mission ledger: every mission the agent ran, step by step, kept per robot in SQLite.
+//! The mission ledger: every mission the agent ran, step by step, in the robot's memory.
 //!
 //! The plan card's track records, `recall`, replay, plan templates and the skill-gap log read and
 //! write it. Its calls block for a few milliseconds; async callers run them on the blocking pool.
 
-use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde::Serialize;
 use serde_json::Value;
 
 use super::plan::StepArg;
+use crate::memory::{Period, Store};
 
 /// How many of a step's latest runs its track record counts.
 const TRACK_RUNS: u32 = 20;
@@ -20,9 +20,6 @@ const KEEP_S: f64 = 180.0 * 24.0 * 3600.0;
 const GAP_REPEAT_S: f64 = 3600.0;
 
 const SCHEMA: &str = "
-    PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = NORMAL;
-    PRAGMA foreign_keys = ON;
     CREATE TABLE IF NOT EXISTS missions (
         id TEXT PRIMARY KEY,
         hash TEXT NOT NULL,
@@ -168,7 +165,7 @@ pub struct Gap {
 
 /// The ledger of one robot.
 pub struct Ledger {
-    db: Mutex<Connection>,
+    store: Arc<Store>,
 }
 
 impl std::fmt::Debug for Ledger {
@@ -198,17 +195,14 @@ pub fn target_of(args: &[StepArg]) -> String {
 }
 
 impl Ledger {
-    /// Opens the ledger at `path`, creating it and its folder when missing.
+    /// The ledger in the robot's memory `store`, its tables made when missing.
     ///
     /// # Errors
     ///
-    /// The file cannot be opened or its tables made.
-    pub fn open(path: &Path) -> rusqlite::Result<Arc<Self>> {
-        if let Some(dir) = path.parent() {
-            // A failure here shows as the open's own error.
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let ledger = Self::with(Connection::open(path)?)?;
+    /// The tables cannot be made.
+    pub fn new(store: Arc<Store>) -> rusqlite::Result<Arc<Self>> {
+        make_tables(&store.db())?;
+        let ledger = Arc::new(Self { store });
         ledger.prune(crate::now_s() - KEEP_S)?;
         Ok(ledger)
     }
@@ -219,38 +213,7 @@ impl Ledger {
     ///
     /// SQLite could not start.
     pub fn in_memory() -> rusqlite::Result<Arc<Self>> {
-        Self::with(Connection::open_in_memory()?)
-    }
-
-    fn with(db: Connection) -> rusqlite::Result<Arc<Self>> {
-        db.execute_batch(SCHEMA)?;
-        let kept_plans: bool = db.query_row(
-            "SELECT COUNT(*) > 0 FROM pragma_table_info('missions') WHERE name = 'plan'",
-            [],
-            |r| r.get(0),
-        )?;
-        if !kept_plans {
-            db.execute_batch("ALTER TABLE missions ADD COLUMN plan TEXT NOT NULL DEFAULT ''")?;
-        }
-        let kept_faults: bool = db.query_row(
-            "SELECT COUNT(*) > 0 FROM pragma_table_info('missions') WHERE name = 'fault'",
-            [],
-            |r| r.get(0),
-        )?;
-        if !kept_faults {
-            // The step a stop cut short was kept as failed, and counted against its skill.
-            // One transaction: a ledger with the column but the old steps would never be fixed.
-            db.execute_batch(
-                "BEGIN;
-                 ALTER TABLE missions ADD COLUMN fault TEXT NOT NULL DEFAULT '';
-                 UPDATE steps SET outcome = 'stopped'
-                 WHERE outcome = 'failure' AND EXISTS (
-                     SELECT 1 FROM missions WHERE missions.id = steps.mission
-                       AND missions.outcome = 'canceled' AND missions.failed_step = steps.id);
-                 COMMIT;",
-            )?;
-        }
-        Ok(Arc::new(Self { db: Mutex::new(db) }))
+        Self::new(Store::in_memory()?)
     }
 
     /// Lets go of the missions and gaps older than `before_s`.
@@ -261,8 +224,25 @@ impl Ledger {
         Ok(())
     }
 
+    /// Deletes the missions that started in `period`, and the requests noted in it that no skill
+    /// could do.
+    ///
+    /// # Errors
+    ///
+    /// The write failed.
+    pub fn forget(&self, period: Period) -> rusqlite::Result<()> {
+        let db = self.db();
+        let times = [period.from_s, period.to_s];
+        db.execute(
+            "DELETE FROM missions WHERE started BETWEEN ?1 AND ?2",
+            times,
+        )?;
+        db.execute("DELETE FROM gaps WHERE at BETWEEN ?1 AND ?2", times)?;
+        Ok(())
+    }
+
     fn db(&self) -> MutexGuard<'_, Connection> {
-        crate::lock(&self.db)
+        self.store.db()
     }
 
     /// Records a mission and its steps, replacing any record with its id: at its launch, as
@@ -591,6 +571,38 @@ impl Ledger {
     }
 }
 
+/// Makes the ledger's tables, and brings one from before some of its columns up to date.
+fn make_tables(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(SCHEMA)?;
+    let kept_plans: bool = db.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('missions') WHERE name = 'plan'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !kept_plans {
+        db.execute_batch("ALTER TABLE missions ADD COLUMN plan TEXT NOT NULL DEFAULT ''")?;
+    }
+    let kept_faults: bool = db.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('missions') WHERE name = 'fault'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !kept_faults {
+        // The step a stop cut short was kept as failed, and counted against its skill.
+        // One transaction: a ledger with the column but the old steps would never be fixed.
+        db.execute_batch(
+            "BEGIN;
+             ALTER TABLE missions ADD COLUMN fault TEXT NOT NULL DEFAULT '';
+             UPDATE steps SET outcome = 'stopped'
+             WHERE outcome = 'failure' AND EXISTS (
+                 SELECT 1 FROM missions WHERE missions.id = steps.mission
+                   AND missions.outcome = 'canceled' AND missions.failed_step = steps.id);
+             COMMIT;",
+        )?;
+    }
+    Ok(())
+}
+
 fn steps_of(db: &Connection, mission: &str) -> rusqlite::Result<Vec<StepRecord>> {
     let mut steps = db.prepare_cached(
         "SELECT id, skill, target, args, seconds, outcome, reason FROM steps
@@ -818,22 +830,23 @@ mod tests {
     #[test]
     fn an_older_ledger_gains_plans_and_faults_and_stops_blaming_stopped_steps() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(
+        let lately = crate::now_s() - 60.0;
+        db.execute_batch(&format!(
             "CREATE TABLE missions (id TEXT PRIMARY KEY, hash TEXT NOT NULL, intent TEXT NOT NULL,
                  request TEXT NOT NULL, started REAL NOT NULL, ended REAL NOT NULL,
                  outcome TEXT NOT NULL, failed_step TEXT NOT NULL, reason TEXT NOT NULL);
              CREATE TABLE steps (mission TEXT NOT NULL, id TEXT NOT NULL, skill TEXT NOT NULL,
                  target TEXT NOT NULL, args TEXT NOT NULL, seconds REAL, outcome TEXT NOT NULL,
                  reason TEXT NOT NULL, PRIMARY KEY (mission, id));
-             INSERT INTO missions VALUES ('0190a', 'h', 'walk', 'walk', 1.0, 2.0, 'success', '', '');
-             INSERT INTO missions VALUES ('c', 'h', 'pick', 'pick', 3.0, 4.0, 'canceled', 's1', '');
-             INSERT INTO missions VALUES ('f', 'h', 'pick', 'pick', 5.0, 6.0, 'failure', 's1', '');
-             INSERT INTO steps VALUES ('c', 's1', 'PickObject', 'mug', '{}', NULL, 'failure', '');
-             INSERT INTO steps VALUES ('f', 's1', 'PickObject', 'mug', '{}', NULL, 'failure', '');",
-        )
+             INSERT INTO missions VALUES ('0190a', 'h', 'walk', 'walk', {lately}, {lately}, 'success', '', '');
+             INSERT INTO missions VALUES ('c', 'h', 'pick', 'pick', {lately}, {lately}, 'canceled', 's1', '');
+             INSERT INTO missions VALUES ('f', 'h', 'pick', 'pick', {lately}, {lately}, 'failure', 's1', '');
+             INSERT INTO steps VALUES ('c', 's1', 'PickObject', 'mug', '{{}}', NULL, 'failure', '');
+             INSERT INTO steps VALUES ('f', 's1', 'PickObject', 'mug', '{{}}', NULL, 'failure', '');",
+        ))
         .unwrap();
 
-        let ledger = Ledger::with(db).unwrap();
+        let ledger = Ledger::new(Store::with(db).unwrap()).unwrap();
         ledger
             .record(&mission("0190b", 100.0, ("success", 40.0, "")))
             .unwrap();
@@ -885,7 +898,7 @@ mod tests {
     fn missions_older_than_the_keep_time_go_at_the_next_open() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.db");
-        let ledger = Ledger::open(&path).unwrap();
+        let ledger = Ledger::new(Store::open(&path, None).unwrap()).unwrap();
         let now = crate::now_s();
         for (id, started) in [("old", now - KEEP_S - 60.0), ("new", now)] {
             ledger
@@ -899,7 +912,7 @@ mod tests {
                 .unwrap();
         }
         drop(ledger);
-        let ledger = Ledger::open(&path).unwrap();
+        let ledger = Ledger::new(Store::open(&path, None).unwrap()).unwrap();
         let kept: Vec<String> = ledger
             .recent(10)
             .unwrap()

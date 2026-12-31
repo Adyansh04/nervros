@@ -6,7 +6,7 @@
 
 pub mod moveit;
 pub mod nav2;
-mod spots;
+pub(crate) mod spots;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -63,6 +63,20 @@ pub trait Integration: Send + Sync + std::fmt::Debug {
     async fn arm_poses(&self) -> std::collections::BTreeMap<String, String> {
         std::collections::BTreeMap::new()
     }
+
+    /// The joints an arm of its stack has at a named pose, rad or m, for a plan's preview.
+    async fn pose_joints(
+        &self,
+        _arm: &str,
+        _pose: &str,
+    ) -> Option<std::collections::BTreeMap<String, f64>> {
+        None
+    }
+
+    /// How well each hand of its stack gets to a point, for the plan check.
+    async fn reach(&self) -> Option<crate::mission::ReachFn> {
+        None
+    }
 }
 
 /// A motion a stack runs itself as a mission step: its catalog entry, and how it runs. A skill of
@@ -96,7 +110,43 @@ pub trait NativeSkill: Send + Sync {
         &self,
         args: &std::collections::BTreeMap<String, String>,
         ctl: &Control,
-    ) -> Result<std::collections::BTreeMap<String, String>, String>;
+    ) -> Result<std::collections::BTreeMap<String, String>, Failed>;
+}
+
+/// Why a native step failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Failed {
+    /// In words.
+    pub why: String,
+    /// The stack's error code, as `ExecuteMission`'s `failure_code` has it: `nav2:208`,
+    /// `moveit:-31`; empty for none.
+    pub code: String,
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            code: String::new(),
+        }
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
+    }
+}
+
+/// Whether the same motion again may help after it failed with `code`, a `failure_code`, and why;
+/// none for a code that does not say.
+pub(crate) fn another_try(code: &str) -> Option<(bool, &'static str)> {
+    let (stack, number) = code.split_once(':')?;
+    match stack {
+        "nav2" => nav2::another_try(number.parse().ok()?),
+        "moveit" => moveit::another_try(number.parse().ok()?),
+        _ => None,
+    }
 }
 
 /// What a running native step listens to.
@@ -219,6 +269,26 @@ impl Goals {
             .collect()
     }
 
+    /// The ids of the open goals.
+    pub(crate) fn ids(&self) -> HashSet<uuid::Uuid> {
+        crate::lock(&self.open).keys().copied().collect()
+    }
+
+    /// Waits until each goal open now but `others` has ended or its cancel was answered, at most
+    /// as long as cancels are retried.
+    pub(crate) async fn settled(&self, others: &HashSet<uuid::Uuid>) {
+        let left: Vec<uuid::Uuid> = self.ids().difference(others).copied().collect();
+        let settling = async {
+            while left
+                .iter()
+                .any(|id| crate::lock(&self.open).contains_key(id))
+            {
+                tokio::time::sleep(SETTLED_EVERY).await;
+            }
+        };
+        let _ = tokio::time::timeout(CANCEL_RETRY * 2 * CANCEL_TRIES, settling).await;
+    }
+
     /// Cancels every open goal; returns the ones whose cancel failed, as "action: why".
     pub async fn cancel_all(&self) -> Vec<String> {
         let cancels: Vec<(String, nervros_ros::CancelFn)> = crate::lock(&self.open)
@@ -292,6 +362,8 @@ const PAUSE_SETTLE: Duration = Duration::from_millis(500);
 /// How often, and how far apart, a goal's cancel is retried before it is given up for gone.
 const CANCEL_TRIES: u32 = 10;
 const CANCEL_RETRY: Duration = Duration::from_secs(1);
+/// How often it is looked whether goals have settled.
+const SETTLED_EVERY: Duration = Duration::from_millis(20);
 
 /// Cancels a goal, retrying, and keeps it among the open goals until a cancel is answered: a stop
 /// and the watchdog must still see a goal whose cancel failed.
@@ -346,6 +418,41 @@ impl Drop for Unfinished {
     }
 }
 
+/// A goal its server took: kept among the open goals and cancelled when dropped, until it is known
+/// to have ended.
+struct Underway {
+    open: Unfinished,
+    feedback: tokio::sync::mpsc::Receiver<Value>,
+    result: tokio::sync::oneshot::Receiver<Result<nervros_ros::GoalResult, RosError>>,
+}
+
+impl Underway {
+    async fn send(
+        robot: &dyn RobotPort,
+        goals: &Arc<Goals>,
+        (action, action_type): (&str, &str),
+        goal: Value,
+    ) -> Result<Self, String> {
+        let sent = robot
+            .send_goal(action, action_type, goal, SEND_WAIT)
+            .await
+            .map_err(|e| format!("{action} did not take the goal: {e}"))?;
+        let open = Unfinished(Some((
+            sent.canceller(),
+            goals.track(action, &sent),
+            action.to_owned(),
+        )));
+        let nervros_ros::Goal {
+            feedback, result, ..
+        } = sent;
+        Ok(Self {
+            open,
+            feedback,
+            result,
+        })
+    }
+}
+
 /// Makes the goal that does the rest of a paused one, from it and its last feedback.
 pub(crate) type Again<'a> = &'a (dyn Fn(&Value, &Value) -> Value + Sync);
 
@@ -379,20 +486,11 @@ pub(crate) async fn run_goal(
         if ctl.stopped() {
             return Err("stopped".to_owned());
         }
-        let sent = robot
-            .send_goal(action, action_type, goal.clone(), SEND_WAIT)
-            .await
-            .map_err(|e| format!("{action} did not take the goal: {e}"))?;
-        let mut unfinished = Unfinished(Some((
-            sent.canceller(),
-            goals.track(action, &sent),
-            action.to_owned(),
-        )));
-        let nervros_ros::Goal {
+        let Underway {
+            open: mut unfinished,
             mut feedback,
             result,
-            ..
-        } = sent;
+        } = Underway::send(robot, goals, (action, action_type), goal.clone()).await?;
         tokio::pin!(result);
         let mut last = Value::Null;
         let ended = loop {
@@ -560,10 +658,32 @@ impl Integrations {
 }
 
 #[async_trait]
-impl crate::mission::ArmPoses for Integrations {
+impl crate::mission::Arms for Integrations {
     async fn arm_poses(&self) -> std::collections::BTreeMap<String, String> {
         let all = futures::future::join_all(self.all.iter().map(|i| i.arm_poses())).await;
         all.into_iter().flatten().collect()
+    }
+
+    async fn pose_joints(
+        &self,
+        arm: &str,
+        pose: &str,
+    ) -> Option<std::collections::BTreeMap<String, f64>> {
+        for stack in &self.all {
+            if let Some(joints) = stack.pose_joints(arm, pose).await {
+                return Some(joints);
+            }
+        }
+        None
+    }
+
+    async fn reach(&self) -> Option<crate::mission::ReachFn> {
+        for stack in &self.all {
+            if let Some(reach) = stack.reach().await {
+                return Some(reach);
+            }
+        }
+        None
     }
 }
 
@@ -615,6 +735,28 @@ pub async fn discover(profile: &Profile, robot: &dyn RobotPort) -> Vec<Check> {
     out
 }
 
+/// A call that reads a stack's state: the service, its type and the request.
+pub(crate) type Asked = (String, &'static str, Value);
+
+/// What the profile's stacks answer where its tools read their state, by service: a recording of the
+/// robot without it has them down.
+pub async fn states(profile: &Profile, robot: &dyn RobotPort) -> Vec<(String, Value)> {
+    let nav2 = profile.nav2.iter().map(nav2::asked);
+    let moveit = profile.moveit.iter().flat_map(moveit::asked);
+    let mut out = Vec::new();
+    for (service, ty, request) in nav2.chain(moveit) {
+        if let Ok(answer) = robot.call(&service, ty, request, READ_WAIT).await {
+            out.push((service, answer));
+        }
+    }
+    out
+}
+
+/// The frame the profile's `MoveIt` plans in, if it has one and says so.
+pub async fn planning_frame(profile: &Profile, robot: &dyn RobotPort) -> Option<String> {
+    moveit::planning_frame(profile.moveit.as_ref()?, robot).await
+}
+
 /// `name` under `namespace` when it is relative, as a node in that namespace resolves it.
 pub(crate) fn resolve(namespace: &str, name: &str) -> String {
     if name.starts_with('/') {
@@ -660,9 +802,13 @@ pub(crate) async fn get_params(
         .collect())
 }
 
-/// `names`' values in one read; one by one when a name declared without a value spoils it, as
-/// rclcpp then answers none.
-async fn get_each(
+/// The values of `names`, all of which `node` declares, each with its type id: in one read, or one
+/// by one when a name declared without a value spoils it, as rclcpp then answers none.
+///
+/// # Errors
+///
+/// The node did not answer.
+pub async fn get_each(
     robot: &dyn RobotPort,
     node: &str,
     names: &[String],
@@ -775,6 +921,32 @@ pub(crate) fn has_action(topics: &nervros_ros::NamesAndTypes, name: &str) -> boo
 mod tests {
     use super::*;
     use crate::memory::Notes as _;
+
+    #[tokio::test]
+    async fn the_stacks_say_how_they_stand_and_one_that_is_down_is_left_out() {
+        let profile: Profile = toml::from_str(
+            "[robot]\nname = \"x\"\n[models]\nfile = \"m.toml\"\n[nav2]\n[moveit]\n",
+        )
+        .unwrap();
+        let robot = nervros_ros::fake::FakeRobot::new()
+            .with_service("/lifecycle_manager_navigation/is_active", |_| {
+                Ok(json!({"success": true}))
+            })
+            .with_service("/get_planning_scene", |request| {
+                assert_eq!(request["components"]["components"], 28);
+                Ok(json!({"scene": {"name": "home"}}))
+            });
+        let states = states(&profile, &robot).await;
+        let names: Vec<&str> = states.iter().map(|(service, _)| service.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "/lifecycle_manager_navigation/is_active",
+                "/get_planning_scene"
+            ]
+        );
+        assert_eq!(states[1].1["scene"]["name"], "home");
+    }
 
     #[derive(Debug)]
     struct Says(&'static str);

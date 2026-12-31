@@ -13,8 +13,11 @@ use crate::tools::Status;
 /// What a UI or the CLI asks the session to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    /// A message from the operator.
+    /// A message the operator typed or spoke: it answers what waits for them, if anything does.
     User(String),
+    /// What a button of a front end, or the harness, says for the operator, such as Explore: a
+    /// request of its own, whatever waits.
+    Begin(String),
     /// Stop the model's reply; the robot is not touched.
     StopGeneration,
     /// Say again what is open, for a window that fell behind on events: answered with
@@ -37,6 +40,24 @@ pub enum Command {
         /// What to check instead.
         args: Value,
     },
+    /// Answer a pending request in words instead of a yes or a no, such as "with the left hand":
+    /// nothing runs, and the model changes what it asked for.
+    Change {
+        /// The request.
+        id: u64,
+        /// What the operator said.
+        text: String,
+    },
+    /// Answer a question the operator was asked.
+    Answer {
+        /// The question.
+        id: u64,
+        /// The answer: a choice's label, or words of their own.
+        text: String,
+    },
+    /// Leave a question unanswered, as a front end nobody sits at does: it does not wait for its
+    /// time to run out.
+    TurnDown(u64),
     /// Call a tool for the operator, such as a plan made by a click on the map: checked and
     /// approved as a call of the model's is, outside any turn. The model hears of it only
     /// through what the tool reports, such as a mission's end.
@@ -67,6 +88,9 @@ pub enum Command {
     },
     /// Carry on an earlier conversation instead of this one.
     Restore(History),
+    /// Start a new conversation once the reply under way is given, and keep nothing of this one:
+    /// what was said in it is to be forgotten.
+    StartAfresh,
 }
 
 /// Why a request asked of the operator did not run.
@@ -79,6 +103,8 @@ pub enum NotApproved {
     Disarmed,
     /// Nobody answered before it ran out.
     Unanswered,
+    /// The operator said what to change instead.
+    Changed,
 }
 
 /// What the session reports.
@@ -144,6 +170,9 @@ pub enum Event {
         status: Status,
         /// The outcome's message.
         message: String,
+        /// What the model read of it; not logged.
+        #[serde(skip)]
+        data: Arc<Value>,
         /// Duration in milliseconds.
         ms: u64,
     },
@@ -218,11 +247,13 @@ pub enum Event {
         /// The model's window.
         window: u64,
     },
-    /// What is open now, for a window that fell behind on events: the approvals still waiting
-    /// and whether a turn runs.
+    /// What is open now, for a window that fell behind on events: the approvals and questions still
+    /// waiting and whether a turn runs.
     Open {
         /// The approvals waiting for an answer.
         approvals: Vec<u64>,
+        /// The questions waiting for one, oldest first.
+        questions: Vec<(u64, crate::asks::Question)>,
         /// Whether a turn runs.
         turn: bool,
     },
@@ -231,6 +262,8 @@ pub enum Event {
         /// Each message's text, and whether the operator wrote it.
         exchanges: Vec<(bool, String)>,
     },
+    /// The conversation so far was dropped, as what was said in it is forgotten: a new one starts.
+    StartedAfresh,
     /// The conversation was condensed to stay inside the model's context.
     Compacted {
         /// Its estimated size before, in tokens.
@@ -283,6 +316,21 @@ pub enum Event {
         /// Why not, when it may not.
         #[serde(skip_serializing_if = "Option::is_none")]
         not_approved: Option<NotApproved>,
+    },
+    /// The operator is asked something only they know.
+    Asked {
+        /// Answer with [`Command::Answer`], or by typing.
+        id: u64,
+        /// The question and its choices.
+        #[serde(flatten)]
+        question: crate::asks::Question,
+    },
+    /// A question was answered, or nobody did in time.
+    Answered {
+        /// The question.
+        id: u64,
+        /// The operator's answer; `None` without one.
+        answer: Option<String>,
     },
     /// Arming changed.
     Armed {
@@ -365,6 +413,16 @@ pub enum Event {
         /// Since the mission started.
         elapsed_s: f64,
     },
+    /// A step that reported success was judged by what it should have left behind.
+    StepJudged {
+        /// Mission id.
+        id: String,
+        /// `s1`, `s2`, ...
+        step: String,
+        /// Whether it did its work, and what was found.
+        #[serde(flatten)]
+        judged: crate::mission::check::Judged,
+    },
     /// A mission was paused, or went on again.
     MissionPaused {
         /// Mission id.
@@ -382,6 +440,9 @@ pub enum Event {
         failed_step: String,
         /// The skill's own text.
         reason: String,
+        /// What was measured over the step that failed, a line per fact.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        measured: Vec<String>,
         /// How long it ran.
         elapsed_s: f64,
         /// What its steps handed on, by key (`s2_object_id`), when the executor says.

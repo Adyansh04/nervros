@@ -4,17 +4,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
-
 use super::Shared;
-use super::calls::Caller;
 use super::event::Event;
+use super::toolset::{Given, Toolset};
 use super::window::{condense_after_overflow, fit_window, report_context};
-use crate::contain::contained;
-use crate::llm::{AgentSource, History, LoopTool, ToolReply};
+use crate::llm::{AgentSource, History};
 use crate::providers::Role;
 use crate::providers::router::Need;
-use crate::tools::{Registry, Status};
+use crate::tools::Registry;
 use crate::{llm, lock};
 
 /// Each model call's cost, to the log and to `used`, the context gauge's count; `answered` notes
@@ -98,10 +95,13 @@ pub(super) async fn limited(
         tokio::select! {
             out = &mut task => return out,
             () = tokio::time::sleep_until(deadline.into()) => {
-                if !lock(&shared.approvals).is_empty() {
+                let asks = shared.config.asks.as_ref();
+                if !lock(&shared.approvals).is_empty() || asks.is_some_and(|a| a.waiting()) {
                     deadline = Instant::now() + Duration::from_secs(1);
                     continue;
                 }
+                let waited = asks.map_or(0, |a| a.take_waited());
+                shared.waited_ms.fetch_add(waited, Ordering::Relaxed);
                 let credited = started + limit + Duration::from_millis(shared.waited_ms.load(Ordering::Relaxed));
                 if credited > Instant::now() {
                     deadline = credited;
@@ -149,47 +149,6 @@ pub(super) struct TurnFlags {
     pub(super) last_calls: Arc<AtomicBool>,
 }
 
-/// This turn's tools, each call going through the guard and recorded in `flags`.
-fn loop_tools(
-    registry: &Registry,
-    shared: &Arc<Shared>,
-    turn: u64,
-    flags: &Arc<TurnFlags>,
-) -> Vec<LoopTool> {
-    registry
-        .iter()
-        .map(|tool| {
-            let (tool, shared, flags) = (Arc::clone(tool), Arc::clone(shared), Arc::clone(flags));
-            let spec = tool.spec().into_owned();
-            LoopTool {
-                name: spec.name,
-                description: spec.description,
-                parameters: spec.parameters,
-                invoke: Arc::new(move |args| {
-                    let (tool, shared, flags) =
-                        (Arc::clone(&tool), Arc::clone(&shared), Arc::clone(&flags));
-                    Box::pin(async move {
-                        let call = shared.invoke(&tool, turn, args, &flags, Caller::Model);
-                        contained(call).await.unwrap_or_else(|why| crashed(&why))
-                    })
-                }),
-            }
-        })
-        .collect()
-}
-
-/// What the model reads of a call that crashed.
-fn crashed(why: &str) -> ToolReply {
-    tracing::error!(why, "a tool crashed");
-    json!({
-        "status": Status::Failed.as_str(),
-        "message": format!(
-            "the tool crashed ({why}), so what it did is not known: check before trying it again"
-        ),
-    })
-    .into()
-}
-
 /// Logs the turn's start and what started it, and gives the text the model gets.
 fn announce(shared: &Shared, turn: u64, origin: Origin) -> String {
     shared.emit(Event::TurnStarted { turn });
@@ -225,7 +184,7 @@ fn announce(shared: &Shared, turn: u64, origin: Origin) -> String {
 async fn ask(
     (model, last): (&str, bool),
     (shared, source, flags): (&Arc<Shared>, &Arc<dyn AgentSource>, &Arc<TurnFlags>),
-    (turn, text, tools): (u64, &str, &[LoopTool]),
+    (turn, text, given): (u64, &str, &Given),
     history: &History,
 ) -> (Result<String, llm::LlmError>, History, u64) {
     // The reasoning in the history is the last turn's model's, and only it takes it back, or
@@ -243,6 +202,9 @@ async fn ask(
     if !sees {
         updated.drop_images();
     }
+    if !given.looks_up() {
+        updated.drop_fitting_tools();
+    }
     // A try only appends: the next one starts from the same messages without copying them again.
     let start = updated.len();
     loop {
@@ -250,9 +212,9 @@ async fn ask(
         let used = Arc::new(AtomicU64::new(0));
         let answered = Arc::new(AtomicBool::new(false));
         let setup = llm::TurnSetup {
-            preamble: &shared.config.preamble,
+            preamble: &given.preamble,
             max_turns: shared.config.max_model_calls,
-            tools,
+            tools: &given.tools,
             started: Arc::clone(&flags.started),
             last_calls: Arc::clone(&flags.last_calls),
             window: source.context(model),
@@ -307,7 +269,7 @@ async fn wait_for_a_model(
     shared: &Shared,
     source: &Arc<dyn AgentSource>,
     need: Need,
-    tools: &[LoopTool],
+    tools: &Toolset,
     history: &mut History,
 ) -> Option<Vec<String>> {
     let wait = source
@@ -330,6 +292,21 @@ async fn wait_for_a_model(
     Some(candidates)
 }
 
+/// The turn's reply goes out, and with it how full the window of the model that gave it is.
+fn answered(
+    (shared, source): (&Shared, &dyn AgentSource),
+    (turn, model, text): (u64, String, String),
+    given: &Given,
+    (history, used): (&History, u64),
+) {
+    *lock(&shared.answered_by) = Some(model.clone());
+    let window = source.context(&model);
+    shared.emit(Event::Reply { turn, text, model });
+    if let Some(window) = window {
+        report_context(shared, given, history, used, window);
+    }
+}
+
 pub(super) async fn run_turn(
     turn: u64,
     origin: Origin,
@@ -340,13 +317,15 @@ pub(super) async fn run_turn(
 ) -> Option<History> {
     shared.guard.begin_turn();
     *lock(&shared.repeated) = (String::new(), 0);
+    let by_operator = matches!(origin, Origin::User(_));
     let text = announce(&shared, turn, origin);
+    let asked = by_operator.then_some(text.as_str());
     let flags = Arc::new(TurnFlags::default());
     *lock(&shared.working) = Some((text.clone(), Arc::clone(&flags)));
     for tool in registry.iter() {
         tool.ready().await;
     }
-    let tools = loop_tools(&registry, &shared, turn, &flags);
+    let tools = Toolset::new(&registry, &shared, turn, &flags);
     let need = Need {
         tools: !tools.is_empty(),
         ..Need::default()
@@ -381,28 +360,22 @@ pub(super) async fn run_turn(
             failures.clear();
             continue;
         };
-        let window = source.context(&model);
+        let given = tools.given(source.as_ref(), &model);
         let last = candidates.as_slice().is_empty();
         lock(&shared.steer_heard).clear();
         let said = history.with_notes(&text, &shared.config.notes);
+        let said = given.with_fitting_tools(said, asked);
         let (result, updated, used) = ask(
             (&model, last),
             (&shared, &source, &flags),
-            (turn, &said, &tools),
+            (turn, &said, &given),
             &history,
         )
         .await;
         match result {
             Ok(reply) => {
-                *lock(&shared.answered_by) = Some(model.clone());
-                shared.emit(Event::Reply {
-                    turn,
-                    text: reply,
-                    model,
-                });
-                if let Some(window) = window {
-                    report_context(&shared, &tools, &updated, used, window);
-                }
+                let of = (shared.as_ref(), source.as_ref());
+                answered(of, (turn, model, reply), &given, (&updated, used));
                 return Some(updated);
             }
             Err(e) => {
@@ -412,8 +385,15 @@ pub(super) async fn run_turn(
                 if !flags.acted.load(Ordering::SeqCst) {
                     if e.overflowed() && !condensed {
                         condensed = true;
-                        condense_after_overflow(&shared, &source, &tools, window, &mut history, &e)
-                            .await;
+                        let window = source.context(&model);
+                        condense_after_overflow(
+                            &shared,
+                            &source,
+                            (&given, window),
+                            &mut history,
+                            &e,
+                        )
+                        .await;
                         again = Some(model);
                         continue;
                     }

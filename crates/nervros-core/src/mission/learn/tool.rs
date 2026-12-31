@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::body;
 use crate::lock;
+use crate::memory::worth::Kind;
 use crate::mission::catalog::{Catalog, Learnable, Skill};
 use crate::mission::{Missions, SERVICE_TIMEOUT};
 use crate::tools::{Assessment, Risk, Tool, ToolOutcome, ToolSpec};
@@ -280,8 +281,8 @@ fn leaf_lines(learnable: &Learnable, explained: bool) -> Vec<String> {
         .collect()
 }
 
-/// The taught skills, a line each.
-fn taught(catalog: &Catalog) -> Vec<String> {
+/// The taught skills, a line each, with what trials showed of them.
+fn taught(missions: &Missions, catalog: &Catalog) -> Vec<String> {
     catalog
         .skills
         .iter()
@@ -291,6 +292,7 @@ fn taught(catalog: &Catalog) -> Vec<String> {
             if !s.taught_for.is_empty() {
                 let _ = write!(line, " Taught for \"{}\".", s.taught_for);
             }
+            line.push_str(&missions.tried(Kind::Skill, &s.name, s.taught_s));
             line
         })
         .collect()
@@ -342,7 +344,7 @@ impl Tool for TeachSkill {
             Some("forget") => self.forget(&args).await,
             Some("list") => match self.0.catalog().await {
                 Ok(c) => ToolOutcome::ok(json!({
-                    "taught": taught(&c),
+                    "taught": taught(&self.0, &c),
                     "leaves": c.learnable.as_ref().map(|l| leaf_lines(l, true)).unwrap_or_default(),
                 })),
                 Err(e) => ToolOutcome::failed(e),

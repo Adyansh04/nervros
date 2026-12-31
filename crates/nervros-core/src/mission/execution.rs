@@ -4,17 +4,19 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
-use nervros_ros::{Goal, GoalResult, RosError};
+use nervros_ros::{Goal, GoalResult, RobotPort, RosError};
 use serde_json::{Value, json};
 use tracing::Instrument as _;
 
-use super::check::Observed;
+use super::check::{Judged, Observed, Work};
 use super::ledger::{MissionRecord, StepRecord};
+use super::measured::Measuring;
 use super::plan::{Author as By, Compiled, PlannedStep, arg};
 use super::report::Evidence;
+use super::rules::Forbidden;
 use super::{
-    Claim, EXECUTE, Fault, LIVENESS, LOST_AFTER, Missions, Outcome, Running, SERVICE_TIMEOUT,
-    STATE, STATE_FRESH, STATUSES, camera, check, goals, history, inbox, ledger,
+    Claim, EXECUTE, Fault, LIVENESS, LOST_AFTER, MissionConfig, Missions, Outcome, Running,
+    SERVICE_TIMEOUT, STATE, STATE_FRESH, STATUSES, camera, check, goals, history, inbox, ledger,
 };
 use crate::lock;
 use crate::session::{Command, Event};
@@ -22,6 +24,10 @@ use crate::tools::{Status, ToolOutcome};
 
 /// How long stopping a lost mission waits on its goal's cancel, and then on `StopAll`.
 const LOST_STOP: Duration = Duration::from_secs(5);
+/// How long the executor's state is waited for.
+const STATE_WAIT: Duration = Duration::from_secs(1);
+/// What the executor may take past its deadman's time to stop a mission and to say so.
+const DEADMAN_MARGIN: Duration = Duration::from_millis(1500);
 
 impl Missions {
     /// Runs an approved plan, unless a mission runs or this one just failed the same way.
@@ -47,48 +53,67 @@ impl Missions {
         {
             return refusal;
         }
-        let goal = match args["goal"].as_u64() {
-            None => None,
-            Some(n) => match u32::try_from(n)
-                .ok()
-                .filter(|g| self.goals.get().is_some_and(|goals| goals.active(*g)))
-            {
-                Some(g) => Some(g),
-                None => {
-                    return ToolOutcome::refused(format!(
-                        "no active goal {n}; list the goals, or run it without `goal`"
-                    ));
-                }
-            },
+        let goal = match self.goal_of(args) {
+            Ok(goal) => goal,
+            Err(e) => return ToolOutcome::refused(e),
         };
+        let steps: Vec<String> = compiled
+            .steps
+            .iter()
+            .map(|s| format!("{} {}", s.id, s.summary))
+            .collect();
         let message = if by == By::Operator {
-            // An edit in the window keeps the plan's name, and the model told what it had planned:
-            // the steps that run name the mission, here and in its report.
-            let steps: Vec<String> = compiled
-                .steps
-                .iter()
-                .map(|s| format!("{} {}", s.id, s.summary))
-                .collect();
-            compiled.plan.intent = format!("the operator's steps: {}", steps.join("; "));
+            // An edit in the window keeps the model's name for the plan, so the mission is named by
+            // the steps that run, here and in its report.
+            let steps = steps.join("; ");
+            compiled.plan.intent = format!("the operator's steps: {steps}");
             format!(
-                "the operator set these steps themselves, in place of any you planned: {}. The \
+                "the operator set these steps themselves, in place of any you planned: {steps}. The \
                  mission is running; a report follows when it ends. Tell the operator it started, \
-                 saying what these steps do, not what was first asked for.",
-                steps.join("; ")
+                 saying what these steps do, not what was first asked for."
             )
-        } else {
+        } else if compiled.answers.is_empty() {
             "the mission is running; a report follows when it ends. Tell the operator it started."
                 .to_owned()
+        } else {
+            format!(
+                "what nobody had said was settled first ({}), and the plan was changed to that: \
+                 what runs is in `steps`. A report follows when it ends. Tell the operator it \
+                 started, by those steps.",
+                compiled.answers.join("; ")
+            )
         };
+        let mut data = json!({});
+        if !compiled.answers.is_empty() {
+            data["steps"] = json!(steps);
+        }
         match self.launch(compiled, Reported::ToModel, goal).await {
-            Ok(id) => ToolOutcome {
-                status: Status::Accepted,
-                data: json!({"mission_id": id}),
-                message,
-                images: Vec::new(),
-                sight: None,
-            },
+            Ok(id) => {
+                data["mission_id"] = json!(id);
+                ToolOutcome {
+                    status: Status::Accepted,
+                    data,
+                    message,
+                    images: Vec::new(),
+                    sight: None,
+                }
+            }
             Err(e) => ToolOutcome::failed(e),
+        }
+    }
+
+    /// The goal that a run given `args` serves, when they name one; an error when no such goal is
+    /// active.
+    pub(super) fn goal_of(&self, args: &Value) -> Result<Option<u32>, String> {
+        let Some(n) = args["goal"].as_u64() else {
+            return Ok(None);
+        };
+        let active = |g: &u32| self.goals.get().is_some_and(|goals| goals.active(*g));
+        match u32::try_from(n).ok().filter(active) {
+            Some(goal) => Ok(Some(goal)),
+            None => Err(format!(
+                "no active goal {n}; list the goals, or run it without `goal`"
+            )),
         }
     }
 
@@ -97,13 +122,13 @@ impl Missions {
     /// it works toward, counted when it ends.
     pub(super) async fn launch(
         self: &Arc<Self>,
-        compiled: Compiled,
+        mut compiled: Compiled,
         reported: Reported,
         for_goal: Option<u32>,
     ) -> Result<String, String> {
-        // Run by its hash or on a schedule, a plan was checked when it was made: a zone may have
-        // been added since, and a straight walk starts from where the robot stands now.
-        self.still_clear(&compiled).await?;
+        // Run by its hash or on a schedule, a plan was checked when it was made: a zone or a rule
+        // may have been added since, and a straight walk starts from where the robot stands now.
+        compiled.forbidden = self.still_clear(&compiled).await?;
         self.same_skills(&compiled).await?;
         // The executor stops a mission whose agent goes quiet only if it hears the agent at all.
         if self.config.heartbeat.is_some() && lock(&self.heartbeat).is_none() {
@@ -163,13 +188,7 @@ impl Missions {
             .await
             .map_err(|e| format!("the executor did not start the mission: {e}"))?;
         claim.kept = true;
-        if let Some(r) = lock(&self.running).as_mut().filter(|r| r.id == id) {
-            r.cancel = Some(goal.canceller());
-        }
-        self.emit(Event::MissionStarted {
-            id: id.clone(),
-            hash: compiled.sha256.clone(),
-        });
+        self.started(&id, &compiled, goal.canceller());
         let before = self
             .vision
             .get()
@@ -211,6 +230,18 @@ impl Missions {
         Ok(id)
     }
 
+    /// Notes that the executor took mission `id`, which `cancel` cancels, and tells it.
+    fn started(&self, id: &str, compiled: &Compiled, cancel: nervros_ros::CancelFn) {
+        if let Some(r) = lock(&self.running).as_mut().filter(|r| r.id == id) {
+            r.cancel = Some(cancel);
+        }
+        self.deals_with(compiled);
+        self.emit(Event::MissionStarted {
+            id: id.to_owned(),
+            hash: compiled.sha256.clone(),
+        });
+    }
+
     /// Runs a plan a schedule's approval covers: it repeats on purpose, so the guard against an
     /// unchanged rerun does not apply; `label` names the run in its report.
     ///
@@ -226,7 +257,7 @@ impl Missions {
             return Err(format!("mission {} was still running", r.id));
         }
         compiled.plan.intent = label.to_owned();
-        self.launch(compiled, Reported::ToModel, None).await
+        self.launch(compiled, Reported::OfSchedule, None).await
     }
 
     /// Checks a plan for a schedule: its hash, and its steps as the operator reads them.
@@ -269,28 +300,19 @@ impl Missions {
         (started_s, began_s, launched): (f64, f64, Option<tokio::task::JoinHandle<()>>),
     ) {
         let started = Instant::now();
+        // What the operator corrects is corrected in a plan of their request.
+        let corrected = match reported {
+            Reported::ToModel => self.corrected(&compiled).await,
+            Reported::OfSchedule | Reported::ToJob => Vec::new(),
+        };
         let mut times = StepTimes::default();
-        let result = self.outcome_of(&id, goal, &mut times, &compiled).await;
+        let mut measuring = Measuring::default();
+        let result = self
+            .outcome_of(&id, goal, (&mut times, &mut measuring), &compiled)
+            .await;
+        let unjudged = times.unjudged(&compiled);
         let outputs = outputs_of(&result);
         let ended = summarise(result, started.elapsed().as_secs_f64());
-        drop(held);
-        self.release(&id);
-        tracing::Span::current().record("nervros.outcome", ended.outcome.as_str());
-        // The guard against rerunning a plan unchanged is the model's: a job's look that saw
-        // nothing does not stand against the model's own plan.
-        if reported == Reported::ToModel {
-            *lock(&self.last) = Some((compiled.sha256.clone(), ended.how()));
-        }
-        self.emit(Event::MissionFinished {
-            id: id.clone(),
-            outcome: ended.outcome,
-            failed_step: ended.step.clone(),
-            reason: ended.reason.clone(),
-            elapsed_s: ended.elapsed_s,
-            outputs,
-            by_job: reported == Reported::ToJob,
-            fault: ended.fault,
-        });
         let cut = ended.outcome == Outcome::Canceled;
         let steps: Vec<StepRecord> = compiled
             .steps
@@ -299,6 +321,30 @@ impl Missions {
             .collect();
         let passed_over = passed_over(&compiled, &steps, &ended.step);
         let failed = failed_ids(&compiled, &steps);
+        let found = said_found(&outputs, &failed);
+        let measured = self.measured_at(&compiled, &ended, measuring).await;
+        drop(held);
+        self.release(&id);
+        tracing::Span::current().record("nervros.outcome", ended.outcome.as_str());
+        // The guard against rerunning a plan unchanged is the model's: a job's look that saw
+        // nothing does not stand against the model's own plan.
+        if reported == Reported::ToModel {
+            *lock(&self.last) = Some((compiled.sha256.clone(), ended.how()));
+            if ended.outcome == Outcome::Success {
+                self.succeeded.store(true, Ordering::SeqCst);
+            }
+        }
+        self.emit(Event::MissionFinished {
+            id: id.clone(),
+            outcome: ended.outcome,
+            failed_step: ended.step.clone(),
+            reason: ended.reason.clone(),
+            measured: measured.clone(),
+            elapsed_s: ended.elapsed_s,
+            outputs,
+            by_job: reported == Reported::ToJob,
+            fault: ended.fault,
+        });
         if let Some(launched) = launched {
             let _ = launched.await;
         }
@@ -326,13 +372,38 @@ impl Missions {
             self.settle_taught(&compiled, ended.outcome, (&ended.step, &failed), &drafts)
                 .await;
         }
-        // A job hears its mission end from the event; the report, and the failures it counts
-        // against the model's request, are the model's.
-        if reported == Reported::ToModel {
-            let evidence = (before, passed_over, began_s);
-            self.tell_model(&id, &compiled, &ended, evidence, for_goal)
+        // A job hears its mission end from the event; only the model is sent a report.
+        if reported != Reported::ToJob {
+            let evidence = (before, found, passed_over, unjudged, measured, began_s);
+            let asked = reported == Reported::ToModel;
+            self.tell_model(&id, &compiled, &ended, evidence, (for_goal, asked))
                 .await;
         }
+        if ended.outcome == Outcome::Success && !corrected.is_empty() {
+            self.learn_from(corrected).await;
+        }
+    }
+
+    /// The table of what was measured over the step a mission failed at; empty for any other end.
+    async fn measured_at(
+        &self,
+        compiled: &Compiled,
+        ended: &Ended,
+        measuring: Measuring,
+    ) -> Vec<String> {
+        let failed = matches!(ended.outcome, Outcome::Failure | Outcome::Timeout);
+        if !failed || ended.fault.is_some() || self.unmeasured.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Some(step) = compiled.steps.iter().find(|s| s.id == ended.step) else {
+            return Vec::new();
+        };
+        let Some(measured) = measuring.of(&step.id).await else {
+            return Vec::new();
+        };
+        let now = self.observe().await;
+        let before = lock(&self.run_failures).clone();
+        measured.table(step, ended, &now, &before)
     }
 
     /// Finds out what the model needs to know of a mission that ended, and sends it the report.
@@ -341,10 +412,17 @@ impl Missions {
         id: &str,
         compiled: &Compiled,
         ended: &Ended,
-        (before, passed_over, began_s): (camera::Frames, Vec<String>, f64),
-        for_goal: Option<u32>,
+        (before, found, passed_over, unjudged, measured, began_s): (
+            camera::Frames,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+            f64,
+        ),
+        (for_goal, asked): (Option<u32>, bool),
     ) {
-        let seen = self.observe().await;
+        let seen = self.observe_for(&compiled.goal).await;
         // What happened to what the failed step was about: often it was moved, not missed. The
         // robot's own missions with it say so where the world model cannot tell which it is.
         let failed = compiled
@@ -387,16 +465,25 @@ impl Missions {
             story: &story,
             moves: &moves,
             camera: &camera.lines,
+            found: &found,
             passed_over: &passed_over,
+            unjudged: &unjudged,
+            measured: &measured,
             changes: &changes,
             began_s,
+            asked,
         };
         let mut report = self.report(id, compiled, ended, &evidence);
         report.push_str(&self.settle_goals(id, ended, &seen, for_goal).await);
         if let Some(s) = self.session.get() {
             s.send(Command::Report(report));
         }
-        self.propose_fix(id, compiled, ended, &seen);
+        self.propose_fix(id, compiled, ended, &seen, &measured);
+        let failed =
+            ended.fault.is_none() && matches!(ended.outcome, Outcome::Failure | Outcome::Timeout);
+        if asked && failed && lock(&self.run_failures).len() > self.config.max_replans as usize {
+            self.ask_what_now(ended);
+        }
     }
 
     /// After a step failed again on a fair run, asks the inbox for a fix, off the report's way:
@@ -407,6 +494,7 @@ impl Missions {
         compiled: &Compiled,
         ended: &Ended,
         seen: &Observed,
+        measured: &[String],
     ) {
         let (Some(inbox), Some(ledger)) = (self.inbox.get().cloned(), self.ledger.get().cloned())
         else {
@@ -435,7 +523,15 @@ impl Missions {
                 typical_s: None,
                 last_failure: None,
             },
-            world: check::last_seen(step, seen),
+            does: lock(&self.catalog)
+                .as_deref()
+                .and_then(|c| c.skill(&step.skill))
+                .map_or_else(String::new, |s| s.description.clone()),
+            facts: if measured.is_empty() {
+                check::last_seen(step, seen).into_iter().collect()
+            } else {
+                measured.to_vec()
+            },
         };
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -463,8 +559,8 @@ impl Missions {
             }
             me.emit(Event::Notice {
                 text: format!(
-                    "a proposed fix waits for you in the Agent tab: {}",
-                    proposal.line()
+                    "a proposed fix waits for you in the Agent tab. {}",
+                    proposal.summary()
                 ),
             });
         });
@@ -486,7 +582,7 @@ impl Missions {
         // run again: its goals wait for the operator too.
         let may_go_on = ended.fault.is_none()
             && ended.outcome != Outcome::Canceled
-            && self.run_failures.load(Ordering::SeqCst) <= self.config.max_replans;
+            && lock(&self.run_failures).len() <= self.replans();
         let (id, counted, seen) = (id.to_owned(), ended.fault.is_none(), seen.clone());
         // Both write the goals file.
         let settled = tokio::task::spawn_blocking(move || {
@@ -525,10 +621,10 @@ impl Missions {
     /// How mission `id` ends: its result, or an error once the executor no longer says it runs it.
     /// Its steps' progress goes out as it comes, into `times` too.
     async fn outcome_of(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         goal: Goal,
-        times: &mut StepTimes,
+        (times, measuring): (&mut StepTimes, &mut Measuring),
         compiled: &Compiled,
     ) -> Result<GoalResult, RosError> {
         let cancel = goal.canceller();
@@ -547,6 +643,8 @@ impl Missions {
         // with it.
         let mut boot = None;
         let mut restarted = false;
+        // The checkpoints being judged, beside the loop: a look can take seconds.
+        let mut judging = tokio::task::JoinSet::new();
         // A zone drawn while it runs is checked against the steps still to come.
         let mut zones = self
             .guard
@@ -556,19 +654,9 @@ impl Missions {
         let result = loop {
             tokio::select! {
                 Some(()) = changed(zones.as_mut()) => {
-                    let left: Vec<PlannedStep> = compiled
-                        .steps
-                        .iter()
-                        .filter(|s| !times.ended(&s.id))
-                        .cloned()
-                        .collect();
+                    let left = times.left_of(compiled);
                     if let Some(why) = self.fenced_now(&left).await {
-                        self.emit(Event::Notice {
-                            text: format!("Mission {id} is stopped: {why}"),
-                        });
-                        if !matches!(tokio::time::timeout(LOST_STOP, cancel()).await, Ok(Ok(()))) {
-                            tracing::warn!(mission = %id, "a fenced mission did not take its cancel");
-                        }
+                        self.end_for(id, &why, &cancel).await;
                     }
                 }
                 Some(fb) = feedback.recv() => {
@@ -578,7 +666,15 @@ impl Missions {
                         self.paused.store(paused, Ordering::SeqCst);
                         self.emit(Event::MissionPaused { id: id.to_owned(), paused });
                     }
-                    self.progress(id, &fb, times);
+                    let turned = self.progress(id, &fb, times);
+                    if let Some(why) = forbidden_at(crate::now_s(), &compiled.forbidden, &turned) {
+                        self.end_for(id, why, &cancel).await;
+                    }
+                    measuring.follow(self, compiled, &turned);
+                    self.judge_steps(id, &fb, compiled, times, &mut judging);
+                }
+                Some(judged) = judging.join_next(), if !judging.is_empty() => {
+                    self.note_judged(id, judged, times);
                 }
                 r = &mut result => {
                     break r
@@ -624,9 +720,72 @@ impl Missions {
         while let Ok(Some(fb)) =
             tokio::time::timeout(Duration::from_millis(50), feedback.recv()).await
         {
-            self.progress(id, &fb, times);
+            let _ = self.progress(id, &fb, times);
+        }
+        // The answer that ended the mission can come back just behind its result too.
+        while let Ok(Some(judged)) =
+            tokio::time::timeout(Duration::from_millis(50), judging.join_next()).await
+        {
+            self.note_judged(id, judged, times);
         }
         result
+    }
+
+    /// Judges, beside the mission, the steps whose checkpoints `fb` says have begun to wait.
+    fn judge_steps(
+        self: &Arc<Self>,
+        id: &str,
+        fb: &Value,
+        compiled: &Compiled,
+        times: &StepTimes,
+        judging: &mut tokio::task::JoinSet<(String, Judged)>,
+    ) {
+        let catalog = lock(&self.catalog).clone();
+        for step in asked_about(fb, compiled) {
+            let next = catalog
+                .as_deref()
+                .and_then(|c| super::reach::used_from(&compiled.steps, &step.id, c))
+                .cloned();
+            judging.spawn(Arc::clone(self).answer_checkpoint(
+                id.to_owned(),
+                (step.clone(), next),
+                handed_on(&fb["outputs_json"]),
+                times.began_at(&step.id),
+            ));
+        }
+    }
+
+    /// Keeps a step's verdict and tells it.
+    fn note_judged(
+        &self,
+        id: &str,
+        judged: Result<(String, Judged), tokio::task::JoinError>,
+        times: &mut StepTimes,
+    ) {
+        let (step, judged) = match judged {
+            Ok(judged) => judged,
+            Err(e) => {
+                tracing::error!(error = %e, "judging a step failed");
+                return;
+            }
+        };
+        times.judged.insert(step.clone(), judged.clone());
+        self.emit(Event::StepJudged {
+            id: id.to_owned(),
+            step,
+            judged,
+        });
+    }
+
+    /// Cancels mission `id`, which a zone or a rule no longer lets go on, and tells the operator
+    /// why.
+    async fn end_for(&self, id: &str, why: &str, cancel: &nervros_ros::CancelFn) {
+        self.emit(Event::Notice {
+            text: format!("Mission {id} is stopped: {why}"),
+        });
+        if !matches!(tokio::time::timeout(LOST_STOP, cancel()).await, Ok(Ok(()))) {
+            tracing::warn!(mission = %id, "a mission that may not go on did not take its cancel");
+        }
     }
 
     /// Stops mission `id`, which the executor may still run though NervROS lost track of it: its
@@ -667,7 +826,8 @@ impl Missions {
             return;
         };
         // Unread is not idle: a mission the executor still runs would be recorded as cut short.
-        let Some(state) = self.executor_state().await else {
+        let config = &self.config;
+        let Some(state) = settled_state(self.robot.as_ref(), config, STATE_WAIT).await else {
             tracing::info!(
                 "the executor's state is not known yet: the missions left running stay open"
             );
@@ -699,8 +859,14 @@ impl Missions {
         }
     }
 
-    /// Maps one feedback message's node events onto steps.
-    fn progress(&self, id: &str, feedback: &Value, times: &mut StepTimes) {
+    /// Maps one feedback message's node events onto steps; what the steps themselves turned to.
+    fn progress(
+        &self,
+        id: &str,
+        feedback: &Value,
+        times: &mut StepTimes,
+    ) -> Vec<(String, &'static str)> {
+        let mut turned = Vec::new();
         let elapsed = feedback["elapsed_s"].as_f64().unwrap_or(0.0);
         for e in feedback["events"].as_array().map_or(&[][..], Vec::as_slice) {
             let name = e["name"].as_str().unwrap_or_default();
@@ -718,7 +884,8 @@ impl Missions {
                 continue;
             }
             let node = if step_of(name).is_some() {
-                times.note(&step, status, elapsed);
+                times.note(&step, status, elapsed, self.robot.ros_now_s());
+                turned.push((step.clone(), status));
                 String::new()
             } else {
                 name.to_owned()
@@ -732,20 +899,51 @@ impl Missions {
                 elapsed_s: elapsed,
             });
         }
+        turned
     }
 
     /// The executor's state, if it sent one lately.
     pub(super) async fn executor_state(&self) -> Option<Value> {
         self.robot
-            .latest_fresh(
-                &self.config.state,
-                STATE,
-                Duration::from_secs(1),
-                STATE_FRESH,
-            )
+            .latest_fresh(&self.config.state, STATE, STATE_WAIT, STATE_FRESH)
             .await
             .ok()
     }
+}
+
+/// The executor's state at start, waited for `wait`. While it runs a mission it is read again once
+/// the executor's deadman has had its time: a mission no NervROS beats for is over by then.
+pub(crate) async fn settled_state(
+    robot: &dyn RobotPort,
+    config: &MissionConfig,
+    wait: Duration,
+) -> Option<Value> {
+    let read = || robot.latest_fresh(&config.state, STATE, wait, STATE_FRESH);
+    let state = read().await.ok()?;
+    let runs = state["mission_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty());
+    if !runs || config.heartbeat.is_none() {
+        return Some(state);
+    }
+    tokio::time::sleep(Duration::from_secs_f64(config.heartbeat_timeout_s) + DEADMAN_MARGIN).await;
+    read().await.ok()
+}
+
+/// Why a step that has just begun may not run at the hour of `now_s`, if it may not: the one before it
+/// began in time and was left to end.
+fn forbidden_at<'c>(
+    now_s: f64,
+    forbidden: &'c Forbidden,
+    turned: &[(String, &'static str)],
+) -> Option<&'c str> {
+    turned
+        .iter()
+        .filter(|(_, status)| *status == "running")
+        .filter_map(|(step, _)| forbidden.get(step))
+        .flatten()
+        .find(|(hours, _)| hours.hold(now_s))
+        .map(|(_, why)| why.as_str())
 }
 
 /// The executor run a state comes from; none from an executor that does not say.
@@ -761,6 +959,9 @@ pub(super) fn boot_of(state: &Value) -> Option<String> {
 pub(super) enum Reported {
     /// The model, which answers the report.
     ToModel,
+    /// The model too, of a mission a schedule ran: it is not what the operator asked for now, so
+    /// neither its success nor its failure counts for that.
+    OfSchedule,
     /// The job that ran it, which reports once it ends: a model answering each of a search's
     /// missions would spend its calls on what the job's own report says.
     ToJob,
@@ -771,14 +972,56 @@ pub(super) enum Reported {
 fn outputs_of(result: &Result<GoalResult, RosError>) -> serde_json::Map<String, Value> {
     result
         .as_ref()
-        .ok()
-        .and_then(|r| r.result["outputs_json"].as_str())
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .and_then(|v| match v {
-            Value::Object(map) => Some(map),
-            _ => None,
-        })
+        .map(|r| handed_on(&r.result["outputs_json"]))
         .unwrap_or_default()
+}
+
+/// What the steps handed on as the model reads it, `s1_target_id = O17` each. A step that `failed`
+/// found nothing, whatever it had written by then.
+fn said_found(outputs: &serde_json::Map<String, Value>, failed: &[String]) -> Vec<String> {
+    let of_failed = |key: &str| {
+        let mut rests = failed.iter().filter_map(|id| key.strip_prefix(id.as_str()));
+        rests.any(|rest| rest.starts_with('_'))
+    };
+    let said = |(key, value): (&String, &Value)| {
+        value
+            .as_str()
+            .map(|v| format!("{key} = {}", crate::tools::world_label(v)))
+    };
+    outputs
+        .iter()
+        .filter(|(key, _)| !of_failed(key))
+        .filter_map(said)
+        .collect()
+}
+
+/// The keys and values in an `outputs_json`; none where it holds none.
+fn handed_on(outputs: &Value) -> serde_json::Map<String, Value> {
+    outputs
+        .as_str()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
+}
+
+/// The steps whose checkpoints `feedback` says have begun to wait.
+fn asked_about<'c>(
+    feedback: &Value,
+    compiled: &'c Compiled,
+) -> impl Iterator<Item = &'c PlannedStep> {
+    feedback["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            e["status"]
+                .as_u64()
+                .and_then(|s| STATUSES.get(usize::try_from(s).ok()?))
+                == Some(&"running")
+        })
+        .filter_map(|e| super::checkpoint::judged_by(e["name"].as_str()?))
+        .filter_map(|id| compiled.steps.iter().find(|s| s.id == id))
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 /// The ids of the steps that failed, those the mission went on past included: a draft taught
@@ -812,6 +1055,8 @@ pub(super) struct Ended {
     pub(super) step: String,
     /// Why, in the executor's words.
     pub(super) reason: String,
+    /// The stack's error code, such as `nav2:208`; empty for none.
+    pub(super) code: String,
     pub(super) fault: Option<Fault>,
     /// How long it ran.
     pub(super) elapsed_s: f64,
@@ -873,6 +1118,7 @@ fn summarise(result: Result<GoalResult, RosError>, elapsed_s: f64) -> Ended {
                 outcome,
                 step: text("failed_step_id"),
                 reason,
+                code: text("failure_code"),
                 fault,
                 elapsed_s,
             }
@@ -881,6 +1127,7 @@ fn summarise(result: Result<GoalResult, RosError>, elapsed_s: f64) -> Ended {
             outcome: Outcome::Error,
             step: String::new(),
             reason: e.to_string(),
+            code: String::new(),
             fault: Some(Fault::ExecutorLost),
             elapsed_s,
         },
@@ -899,6 +1146,8 @@ async fn changed(zones: Option<&mut tokio::sync::watch::Receiver<u64>>) -> Optio
 #[derive(Debug, Clone, Copy)]
 struct StepTime {
     start: f64,
+    /// The start on the robot's clock, s.
+    began_s: f64,
     end: Option<(f64, &'static str)>,
 }
 
@@ -907,12 +1156,20 @@ struct StepTime {
 #[derive(Debug, Default)]
 struct StepTimes {
     steps: std::collections::BTreeMap<String, StepTime>,
+    /// What each step's checkpoint found, by step.
+    judged: std::collections::BTreeMap<String, Judged>,
     /// Seconds paused so far, and since when it is paused now.
     paused: f64,
     paused_at: Option<f64>,
 }
 
 impl StepTimes {
+    /// The steps of `compiled` that have not ended.
+    fn left_of(&self, compiled: &Compiled) -> Vec<PlannedStep> {
+        let steps = compiled.steps.iter();
+        steps.filter(|s| !self.ended(&s.id)).cloned().collect()
+    }
+
     /// Notes that the mission paused, or went on, `elapsed` seconds in.
     fn pause(&mut self, on: bool, elapsed: f64) {
         match (on, self.paused_at.take()) {
@@ -927,13 +1184,46 @@ impl StepTimes {
         self.steps.get(step).is_some_and(|t| t.end.is_some())
     }
 
-    /// Notes a step event: its first one starts the step, a success or failure ends it.
-    fn note(&mut self, step: &str, status: &'static str, elapsed: f64) {
+    /// When `step` began on the robot's clock, s; zero before it has.
+    fn began_at(&self, step: &str) -> f64 {
+        self.steps.get(step).map_or(0.0, |t| t.began_s)
+    }
+
+    /// What `step` left undone, when its checkpoint found that it had not done its work.
+    fn not_done(&self, step: &str) -> Option<&str> {
+        let judged = self.judged.get(step)?;
+        (judged.work == Work::NotDone).then_some(judged.detail.as_str())
+    }
+
+    /// The steps that went on with nobody able to say whether they did their work, and why.
+    fn unjudged(&self, compiled: &Compiled) -> Vec<String> {
+        compiled
+            .steps
+            .iter()
+            .filter_map(|s| Some((s, self.judged.get(&s.id)?)))
+            .filter(|(_, judged)| judged.work == Work::Unknown)
+            .map(|(s, judged)| {
+                if judged.detail.is_empty() {
+                    format!("{} {}", s.id, s.summary)
+                } else {
+                    format!("{} {} ({})", s.id, s.summary, judged.detail)
+                }
+            })
+            .collect()
+    }
+
+    /// Notes a step event: its first one starts the step, a success or failure ends it. `now_s` is
+    /// the robot's clock.
+    fn note(&mut self, step: &str, status: &'static str, elapsed: f64, now_s: f64) {
         let elapsed = elapsed - self.paused;
         let time = self.steps.entry(step.to_owned()).or_insert(StepTime {
             start: elapsed,
+            began_s: now_s,
             end: None,
         });
+        if status == "running" && time.end.take().is_some() {
+            time.began_s = now_s; // Another try.
+        }
         if matches!(status, "success" | "failure") {
             time.end = Some((elapsed, status));
         }
@@ -948,7 +1238,16 @@ impl StepTimes {
             Some(&StepTime {
                 start,
                 end: Some((end, status)),
-            }) => (Some(end - start), if stopped { "stopped" } else { status }),
+                ..
+            }) => (
+                Some(end - start),
+                match status {
+                    _ if stopped => "stopped",
+                    // Its skill succeeded and its checkpoint did not, also in one that may fail.
+                    _ if step.id == failed || self.not_done(&step.id).is_some() => "failure",
+                    status => status,
+                },
+            ),
             _ if stopped => (None, "stopped"),
             _ if step.id == failed => (None, "failure"),
             _ => (None, "skipped"),
@@ -969,7 +1268,10 @@ impl StepTimes {
             // has none of its own.
             reason: match outcome {
                 "failure" | "stopped" if step.id == failed => reason.to_owned(),
-                "failure" => "failed; the mission went on".to_owned(),
+                "failure" => self.not_done(&step.id).map_or_else(
+                    || "failed; the mission went on".to_owned(),
+                    |why| format!("did not do its work: {why}; the mission went on"),
+                ),
                 _ => String::new(),
             },
         }
@@ -995,12 +1297,64 @@ mod tests {
     #[test]
     fn time_spent_paused_is_no_steps() {
         let mut times = StepTimes::default();
-        times.note("s1", "running", 1.0);
+        times.note("s1", "running", 1.0, 0.0);
         times.pause(true, 3.0);
         times.pause(false, 303.0);
-        times.note("s1", "success", 304.0);
+        times.note("s1", "success", 304.0, 0.0);
         let s1 = &times.steps["s1"];
         let end = s1.end.map_or(f64::NAN, |(at, _)| at);
         assert!((end - s1.start - 3.0).abs() < 1e-9, "{s1:?}");
+    }
+
+    #[test]
+    fn a_step_that_may_fail_and_did_not_do_its_work_is_not_called_done() {
+        let step = PlannedStep {
+            id: "s2".to_owned(),
+            optional: true,
+            ..PlannedStep::default()
+        };
+        let mut times = StepTimes::default();
+        times.note("s2", "running", 1.0, 0.0);
+        times.note("s2", "success", 2.0, 0.0);
+        assert_eq!(times.record(&step, "", "", false).outcome, "success");
+        let not_done = Judged {
+            work: Work::NotDone,
+            detail: "the left hand holds nothing".to_owned(),
+            unseen: false,
+        };
+        times.judged.insert("s2".to_owned(), not_done);
+        let record = times.record(&step, "", "", false);
+        assert_eq!(record.outcome, "failure");
+        assert_eq!(
+            record.reason,
+            "did not do its work: the left hand holds nothing; the mission went on"
+        );
+    }
+
+    #[test]
+    fn a_step_that_begins_in_its_forbidden_hours_is_stopped_and_one_under_way_is_not() {
+        let hours = |from: u16, to: u16| serde_json::from_value(json!({"from": from, "to": to}));
+        let now = jiff::Zoned::now();
+        let minute = |plus: i32| {
+            let of_day = i32::from(now.hour()) * 60 + i32::from(now.minute());
+            u16::try_from((of_day + plus).rem_euclid(1440)).unwrap()
+        };
+        let forbidden = Forbidden::from([
+            (
+                "s2".to_owned(),
+                vec![(hours(minute(-60), minute(60)).unwrap(), "rule 1".to_owned())],
+            ),
+            (
+                "s3".to_owned(),
+                vec![(hours(minute(60), minute(120)).unwrap(), "rule 2".to_owned())],
+            ),
+        ]);
+        let why = |step: &str, status| {
+            forbidden_at(crate::now_s(), &forbidden, &[(step.to_owned(), status)])
+        };
+        assert_eq!(why("s2", "running"), Some("rule 1"));
+        assert_eq!(why("s2", "success"), None, "it began in time");
+        assert_eq!(why("s3", "running"), None, "its hours are to come");
+        assert_eq!(why("s1", "running"), None);
     }
 }

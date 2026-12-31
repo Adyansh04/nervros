@@ -315,13 +315,14 @@ impl Watcher {
 
     async fn look(&self, robot: &dyn RobotPort, served: &[String]) -> Seen {
         let c = &self.config;
+        let (is_active, trigger, nothing) = super::asked(c);
         let names = (
-            c.name(&format!("{}/is_active", c.lifecycle_manager)),
+            is_active,
             c.name("amcl_pose"),
             format!("{}/_action/feedback", c.name("navigate_to_pose")),
             c.name("speed_limit"),
         );
-        let lifecycle = robot.call(&names.0, "std_srvs/srv/Trigger", json!({}), READ_WAIT);
+        let lifecycle = robot.call(&names.0, trigger, nothing, READ_WAIT);
         let pose = robot.latest(
             &names.1,
             "geometry_msgs/msg/PoseWithCovarianceStamped",
@@ -424,7 +425,7 @@ impl Tool for NavStatus {
             );
         }
         let mut out = seen.json();
-        let zones = self.zones.all();
+        let zones = self.zones.in_force();
         let count =
             |keep: fn(&crate::zones::Zone) -> bool| zones.iter().filter(|z| keep(z)).count();
         out["zones"] = json!({

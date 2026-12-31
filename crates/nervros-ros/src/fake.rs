@@ -37,6 +37,16 @@ impl std::fmt::Debug for OnEnd {
     }
 }
 
+/// What a scripted goal does as each of its feedback messages goes out, given the message's number.
+#[derive(Clone)]
+pub struct OnFeedback(pub Arc<dyn Fn(usize) + Send + Sync>);
+
+impl std::fmt::Debug for OnFeedback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnFeedback")
+    }
+}
+
 /// A scripted action run.
 #[derive(Debug, Clone)]
 pub struct ScriptedRun {
@@ -46,6 +56,8 @@ pub struct ScriptedRun {
     pub result: Result<GoalResult, RosError>,
     /// Time between feedback messages and before the result.
     pub step: Duration,
+    /// Runs as each feedback message goes out: a hand closes while its step runs.
+    pub on_feedback: Option<OnFeedback>,
     /// Runs when the goal ends as scripted, never once it was cancelled: a walk arrives then.
     pub on_end: Option<OnEnd>,
     /// The server refuses to cancel it, as one that cannot stop.
@@ -62,9 +74,55 @@ impl Default for ScriptedRun {
                 result: Value::Object(serde_json::Map::new()),
             }),
             step: Duration::from_millis(10),
+            on_feedback: None,
             on_end: None,
             refuse_cancel: false,
         }
+    }
+}
+
+/// The checkpoints a scripted mission waits at: the newest verdict and reason per step.
+#[derive(Debug, Default)]
+struct Checkpoints {
+    answers: Mutex<HashMap<String, (u64, String)>>,
+    answered: tokio::sync::Notify,
+}
+
+impl Checkpoints {
+    /// The longest a scripted mission waits for a verdict; without one it goes on.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// The answer to `request`, taken as the executor takes one.
+    fn take(&self, request: &Value) -> Value {
+        let text = |key: &str| request[key].as_str().unwrap_or_default().to_owned();
+        let verdict = request["verdict"].as_u64().unwrap_or(2);
+        lock(&self.answers).insert(text("step_id"), (verdict, text("reason")));
+        self.answered.notify_waiters();
+        serde_json::json!({"ok": true, "message": ""})
+    }
+
+    /// Waits at the checkpoints `feedback` says have begun, named `check_<step>`: the step whose
+    /// work did not hold, and why.
+    async fn wait(&self, feedback: &Value) -> Option<(String, String)> {
+        let events = feedback["events"].as_array().into_iter().flatten();
+        for step in events
+            .filter(|e| e["status"] == 1)
+            .filter_map(|e| e["name"].as_str()?.strip_prefix("check_"))
+        {
+            let answer = async {
+                loop {
+                    let answered = self.answered.notified();
+                    if let Some(answer) = lock(&self.answers).remove(step) {
+                        return answer;
+                    }
+                    answered.await;
+                }
+            };
+            if let Ok((1, why)) = tokio::time::timeout(Self::WAIT, answer).await {
+                return Some((step.to_owned(), why));
+            }
+        }
+        None
     }
 }
 
@@ -74,16 +132,36 @@ pub type ActionFn = Arc<dyn Fn(&Value) -> ScriptedRun + Send + Sync>;
 /// Where a camera's frames come from.
 type FrameSender = watch::Sender<Option<Arc<Frame>>>;
 
+/// The newest message of each topic.
+#[derive(Default)]
+pub(crate) struct Topics {
+    messages: Mutex<HashMap<String, Value>>,
+    /// Those whose newest message is older than any freshness asked for.
+    quiet: Mutex<std::collections::HashSet<String>>,
+    /// When each one's newest message was set.
+    arrived: Mutex<HashMap<String, std::time::Instant>>,
+}
+
+impl Topics {
+    /// A topic's newest message, however old.
+    pub(crate) fn newest(&self, name: &str) -> Option<Value> {
+        lock(&self.messages).get(name).cloned()
+    }
+
+    /// Replaces a topic's newest message, just arrived.
+    pub(crate) fn set(&self, name: &str, value: Value) {
+        lock(&self.quiet).remove(name);
+        lock(&self.arrived).insert(name.to_owned(), std::time::Instant::now());
+        lock(&self.messages).insert(name.to_owned(), value);
+    }
+}
+
 /// A robot made of scripts.
 #[derive(Default)]
 pub struct FakeRobot {
     services: HashMap<String, ServiceFn>,
     actions: HashMap<String, ActionFn>,
-    topics: Mutex<HashMap<String, Value>>,
-    /// Topics whose newest message is older than any freshness asked for.
-    quiet: Mutex<std::collections::HashSet<String>>,
-    /// When each topic's newest message was set.
-    arrived: Mutex<HashMap<String, std::time::Instant>>,
+    topics: Arc<Topics>,
     /// Goal cancels asked for.
     cancels: Arc<std::sync::atomic::AtomicUsize>,
     frames: HashMap<String, Arc<FrameSender>>,
@@ -105,6 +183,8 @@ pub struct FakeRobot {
     live_stamps: Option<Duration>,
     /// How far its clock is behind the wall's, seconds.
     clock_behind_s: f64,
+    /// Where its missions' checkpoints are answered.
+    checkpoints: Option<Arc<Checkpoints>>,
 }
 
 /// `now` on a grid of `period`: cameras of one period stamp their frames alike, and a message
@@ -190,6 +270,15 @@ impl FakeRobot {
         self
     }
 
+    /// Has its actions wait at a checkpoint their feedback names (`check_s1`, running) for the
+    /// verdict `service` takes: one that says the step's work does not hold ends the run there.
+    #[must_use]
+    pub fn with_checkpoints(mut self, service: &str) -> Self {
+        let checkpoints = Arc::new(Checkpoints::default());
+        self.checkpoints = Some(Arc::clone(&checkpoints));
+        self.with_service(service, move |request| Ok(checkpoints.take(request)))
+    }
+
     /// Sets a topic's newest message.
     #[must_use]
     pub fn with_topic(self, name: &str, value: Value) -> Self {
@@ -212,6 +301,11 @@ impl FakeRobot {
         self
     }
 
+    /// Its topics, for what changes them as it runs.
+    pub(crate) fn topics(&self) -> Arc<Topics> {
+        Arc::clone(&self.topics)
+    }
+
     /// Its transforms, for what moves it as it runs.
     pub(crate) fn tf(&self) -> Arc<Mutex<TfBuffer>> {
         Arc::clone(&self.tf)
@@ -226,9 +320,12 @@ impl FakeRobot {
 
     /// Replaces a topic's newest message, just arrived.
     pub fn set_topic(&self, name: &str, value: Value) {
-        lock(&self.quiet).remove(name);
-        lock(&self.arrived).insert(name.to_owned(), std::time::Instant::now());
-        lock(&self.topics).insert(name.to_owned(), value);
+        self.topics.set(name, value);
+    }
+
+    /// Moves `child` to a new pose in `parent`.
+    pub fn set_transform(&self, parent: &str, child: &str, t: Transform) {
+        lock(&self.tf).insert(parent, child, t);
     }
 
     /// How many goal cancels were asked for.
@@ -240,7 +337,7 @@ impl FakeRobot {
     /// Ages a topic's newest message past any freshness asked for, as a publisher that died
     /// leaves it, until the topic is set again.
     pub fn go_quiet(&self, name: &str) {
-        lock(&self.quiet).insert(name.to_owned());
+        lock(&self.topics.quiet).insert(name.to_owned());
     }
 
     /// Header stamps of the topics' messages set at each read to the newest time on the grid of
@@ -391,20 +488,38 @@ impl RobotPort for FakeRobot {
         let ended = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&ended);
         let refuse = run.refuse_cancel;
+        let checkpoints = self.checkpoints.clone();
         tokio::spawn(async move {
-            for item in run.feedback {
+            let mut failed = None;
+            for (number, item) in run.feedback.into_iter().enumerate() {
                 tokio::time::sleep(run.step).await;
                 if flag.load(Ordering::SeqCst) {
                     break;
                 }
                 // A dropped receiver only means nobody watches the feedback.
-                let _ = fb_tx.send(item).await;
+                let _ = fb_tx.send(item.clone()).await;
+                if let Some(changes) = &run.on_feedback {
+                    (changes.0)(number);
+                }
+                if let Some(checkpoints) = &checkpoints {
+                    failed = checkpoints.wait(&item).await;
+                    if failed.is_some() {
+                        break;
+                    }
+                }
             }
             tokio::time::sleep(run.step).await;
             let result = if flag.load(Ordering::SeqCst) {
                 Ok(GoalResult {
                     status: GoalStatus::Canceled,
                     result: Value::Null,
+                })
+            } else if let Some((step, why)) = failed {
+                Ok(GoalResult {
+                    status: GoalStatus::Aborted,
+                    result: serde_json::json!({
+                        "outcome": 1, "failed_step_id": step, "failure_reason": why,
+                    }),
                 })
             } else {
                 if let Some(end) = &run.on_end {
@@ -436,7 +551,7 @@ impl RobotPort for FakeRobot {
 
     async fn latest(&self, topic: &str, ty: &str, _wait: Duration) -> Result<Value, RosError> {
         self.typed(topic, ty)?;
-        let mut msg = lock(&self.topics)
+        let mut msg = lock(&self.topics.messages)
             .get(topic)
             .cloned()
             .ok_or_else(|| RosError::NoData(topic.to_owned()))?;
@@ -466,10 +581,10 @@ impl RobotPort for FakeRobot {
     ) -> Result<Value, RosError> {
         // Answered at once, as `latest` is: what a script set is all there is to wait for.
         let stale = self.live_stamps.is_none()
-            && lock(&self.arrived)
+            && lock(&self.topics.arrived)
                 .get(topic)
                 .is_some_and(|at| at.elapsed() > max_age);
-        if stale || lock(&self.quiet).contains(topic) {
+        if stale || lock(&self.topics.quiet).contains(topic) {
             return Err(RosError::NoData(topic.to_owned()));
         }
         self.latest(topic, ty, wait).await
@@ -512,7 +627,7 @@ impl RobotPort for FakeRobot {
                 topics: graph.topics.clone(),
             });
         }
-        let mut topics: Vec<(String, Vec<String>)> = lock(&self.topics)
+        let mut topics: Vec<(String, Vec<String>)> = lock(&self.topics.messages)
             .keys()
             .map(|k| (k.clone(), Vec::new()))
             .collect();
@@ -588,7 +703,7 @@ impl RobotPort for FakeRobot {
         topic: &str,
         _ty: &str,
     ) -> Result<BoxStream<'static, Result<Value, RosError>>, RosError> {
-        let Some(value) = lock(&self.topics).get(topic).cloned() else {
+        let Some(value) = lock(&self.topics.messages).get(topic).cloned() else {
             return Ok(futures::stream::pending().boxed());
         };
         Ok(futures::stream::repeat(value)
@@ -606,7 +721,7 @@ impl RobotPort for FakeRobot {
         count: usize,
         _timeout: Duration,
     ) -> Result<Vec<Value>, RosError> {
-        Ok(lock(&self.topics)
+        Ok(lock(&self.topics.messages)
             .get(topic)
             .map(|v| vec![v.clone(); count])
             .unwrap_or_default())

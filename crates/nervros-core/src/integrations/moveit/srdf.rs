@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use super::urdf::Model;
+
 /// One planning group.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Group {
@@ -50,6 +52,8 @@ pub(crate) struct Srdf {
     pub(crate) end_effectors: Vec<EndEffector>,
     /// The frame a virtual joint ties the robot to, if any: where its plans are drawn.
     pub(crate) root_frame: Option<String>,
+    /// How its links hang together, once its URDF is read.
+    pub(crate) model: Model,
 }
 
 impl Srdf {
@@ -125,25 +129,18 @@ impl Srdf {
         Ok(srdf)
     }
 
-    /// Adds to each group the links its joints move, from the robot's URDF: an SRDF may give a
-    /// hand by its joints alone. A URDF that does not parse adds nothing.
+    /// Adds how the robot's links hang together, from its URDF, and to each group the links its
+    /// joints move: an SRDF may give a hand by its joints alone. A URDF that does not parse adds
+    /// nothing.
     #[must_use]
     pub(crate) fn with_urdf(mut self, urdf: &str) -> Self {
-        let Ok(doc) = roxmltree::Document::parse(urdf) else {
-            return self;
-        };
-        let moves: BTreeMap<&str, &str> = doc
-            .root_element()
-            .children()
-            .filter(|n| n.has_tag_name("joint"))
-            .filter_map(|j| {
-                let child = j.children().find(|c| c.has_tag_name("child"))?;
-                Some((j.attribute("name")?, child.attribute("link")?))
-            })
-            .collect();
+        self.model = Model::parse(urdf).unwrap_or_else(|why| {
+            tracing::warn!(%why, "the arms' reach is not known");
+            Model::default()
+        });
         for group in &mut self.groups {
             for joint in &group.joints {
-                if let Some(&link) = moves.get(joint.as_str())
+                if let Some(link) = self.model.moved_by(joint)
                     && !group.links.iter().any(|l| l == link)
                 {
                     group.links.push(link.to_owned());
@@ -174,6 +171,17 @@ impl Srdf {
                     .and_then(|g| g.chains.last())
                     .map(|(_, tip)| tip.clone())
             })
+    }
+
+    /// The link `group` hangs from: its chain's base, or for one given by its joints or links the
+    /// link that the innermost of them is fixed to.
+    pub(crate) fn base(&self, group: &str) -> Option<String> {
+        let links = self.group(group)?;
+        if let Some((base, _)) = links.chains.first() {
+            return Some(base.clone());
+        }
+        let base = self.model.hangs_from(&self.tip(group)?, &links.links)?;
+        Some(base.to_owned())
     }
 
     /// The links of the end effector hanging from `group`, which an object it holds may touch.

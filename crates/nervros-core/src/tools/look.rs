@@ -327,7 +327,7 @@ pub(crate) mod tests {
         robot: Arc<dyn RobotPort>,
         store: Arc<SnapshotStore>,
     ) -> LookTool {
-        let cameras = Cameras::start(config, &robot).unwrap();
+        let cameras = Cameras::start(config, "", &robot).unwrap();
         LookTool::new(cameras, robot, store)
     }
 
@@ -397,6 +397,25 @@ pub(crate) mod tests {
         draw_marks(&mut img, &inst);
         // The first mark's box outline at its top-left corner.
         assert_eq!(img.get_pixel(30, 30).0, PALETTE[0]);
+    }
+
+    #[test]
+    fn a_marked_thing_keeps_its_own_colours_inside_its_edge() {
+        let grey = image::Rgb([120, 120, 120]);
+        let mut img = RgbImage::from_pixel(100, 100, grey);
+        // A disc of 20 px in a box of 40.
+        let disc = |i: i64| (i % 40 - 20).pow(2) + (i / 40 - 20).pow(2) <= 100;
+        let mask = (0..1600).map(|i| u8::from(disc(i))).collect();
+        let round = Instance {
+            label: "ball".to_owned(),
+            score: 0.9,
+            bbox: (30, 40, 40, 40),
+            mask: Some(mask),
+        };
+        draw_marks(&mut img, &[round]);
+        assert_eq!(*img.get_pixel(50, 60), grey, "its middle");
+        assert_eq!(img.get_pixel(41, 60).0, PALETTE[0], "its edge");
+        assert_eq!(*img.get_pixel(36, 60), grey, "beside it, in the box");
     }
 
     #[tokio::test]

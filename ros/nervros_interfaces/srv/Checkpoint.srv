@@ -1,0 +1,18 @@
+# Answers a checkpoint. A mission waits at one after a step whose skill reported success, for the
+# agent to say whether what the step should have left is so.
+string mission_id
+# The step the checkpoint belongs to, such as "s2".
+string step_id
+
+uint8 VERDICT_HOLDS=0
+# It is not so: the checkpoint fails, as if the step had.
+uint8 VERDICT_FAILS=1
+# Nobody could tell: the mission goes on.
+uint8 VERDICT_UNKNOWN=2
+uint8 verdict
+# What was found, for people and models. With VERDICT_FAILS it is the failure's reason.
+string reason
+---
+# False when no such checkpoint waits: the mission went on, or ended.
+bool ok
+string message

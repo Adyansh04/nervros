@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use nervros_core::look::LookTool;
+use nervros_core::mission::Reached;
 use nervros_core::segment::SegmentTool;
 use nervros_core::tools::{Status, Tool};
 use nervros_core::vision::{Cameras, SnapshotStore};
@@ -16,7 +17,8 @@ pub(crate) async fn look(profile_path: &Path, camera: Option<String>, out: &Path
         .clone()
         .context("the profile has no [look] section")?;
     let robot = nervros_core::app::connect(&profile)?;
-    let cameras = Cameras::start(&config, &robot).context("subscribing to the cameras")?;
+    let cameras = Cameras::start(&config, profile.named_to_world(), &robot)
+        .context("subscribing to the cameras")?;
     let tool = LookTool::new(cameras, robot, Arc::new(SnapshotStore::default()));
     run_once(&tool, serde_json::json!({ "camera": camera }), out).await
 }
@@ -40,7 +42,8 @@ pub(crate) async fn segment(
     let router = nervros_core::app::router(&profile).context("loading the models")?;
     let llm = Arc::new(Llm::new(router));
     let robot = nervros_core::app::connect(&profile)?;
-    let cameras = Cameras::start(&look, &robot).context("subscribing to the cameras")?;
+    let cameras = Cameras::start(&look, profile.named_to_world(), &robot)
+        .context("subscribing to the cameras")?;
     let tool = SegmentTool::new(
         config,
         cameras,
@@ -136,6 +139,7 @@ pub(crate) async fn ros(profile_path: &Path, name: &str, args: &str) -> Result<(
     Ok(())
 }
 
+use nervros_core::mission::check::Work;
 use nervros_core::session::{Command as SessionCommand, Event};
 use tokio::io::AsyncBufReadExt as _;
 use tokio::sync::broadcast::error::RecvError;
@@ -171,6 +175,10 @@ fn print_plan(
             format!("  ({} of {} ok{typical})", t.succeeded, t.runs)
         });
         println!("    {} {}{record}", s.id, s.summary);
+        // Out of reach is among the concerns below.
+        if let Some(r) = s.reach.as_ref().filter(|r| r.how == Reached::Barely) {
+            println!("       {}", safe(&r.said));
+        }
     }
     for c in concerns {
         let step = if c.step.is_empty() {
@@ -213,10 +221,19 @@ fn print_mission(e: &Event) {
                 println!("  [{step} {node} {status}]");
             }
         }
+        Event::StepJudged { step, judged, .. } => {
+            let what = match judged.work {
+                Work::Done => "checked",
+                Work::NotDone => "did not do its work",
+                Work::Unknown => "could not be checked",
+            };
+            println!("  [{step} {what}: {}]", safe(&judged.detail));
+        }
         Event::MissionFinished {
             outcome,
             failed_step,
             reason,
+            measured,
             elapsed_s,
             fault,
             ..
@@ -228,6 +245,9 @@ fn print_mission(e: &Event) {
             };
             let fault = fault.map_or_else(String::new, |f| format!(", fault: {}", f.as_str()));
             println!("  [mission {outcome}{fault} after {elapsed_s:.0} s{why}]");
+            for line in measured {
+                println!("    {}", safe(line));
+            }
         }
         _ => {}
     }
@@ -324,6 +344,28 @@ fn print_event(e: &Event, logs: &Path) {
             None => println!("  approval #{id}: yes"),
             Some(why) => println!("  approval #{id}: no ({why:?})"),
         },
+        Event::Asked { question, .. } => {
+            println!("  ? {}", safe(&question.text));
+            let numbered = question.takes_numbers();
+            for (n, choice) in question.choices.iter().enumerate() {
+                let label = safe(&choice.label);
+                if numbered {
+                    println!("    {}. {label}", n + 1);
+                } else {
+                    println!("    - {label}");
+                }
+            }
+            let or_number = if numbered && !question.choices.is_empty() {
+                ", or its number"
+            } else {
+                ""
+            };
+            println!("    type the answer{or_number}");
+        }
+        Event::Answered { answer, .. } => match answer {
+            Some(answer) => println!("  answered: {}", safe(answer)),
+            None => println!("  nobody answered"),
+        },
         Event::Armed { armed } => println!("  [{}]", if *armed { "armed" } else { "disarmed" }),
         Event::Halted { reason } => println!("  [halted: {}]", safe(reason)),
         Event::Stopped { ok: true, detail } => println!("  [the robot stopped: {}]", safe(detail)),
@@ -337,6 +379,7 @@ fn print_event(e: &Event, logs: &Path) {
         | Event::MissionPreview { .. }
         | Event::MissionStarted { .. }
         | Event::MissionProgress { .. }
+        | Event::StepJudged { .. }
         | Event::MissionPaused { .. }
         | Event::MissionFinished { .. } => print_mission(e),
         Event::JobStarted { .. }
@@ -361,6 +404,7 @@ fn print_event(e: &Event, logs: &Path) {
                 exchanges.len()
             );
         }
+        Event::StartedAfresh => println!("  [forgotten, with the conversation up to here]"),
         Event::Compacted {
             before,
             after,
@@ -481,7 +525,8 @@ const SAY_LIMIT: std::time::Duration = std::time::Duration::from_mins(30);
 const SAY_QUIET_AFTER_LOSS: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Sends each message in turn and waits for its turn, the missions it starts and their reports;
-/// approves each request when `approve`, but denies one the operator is asked every time.
+/// approves each request and answers each question when `approve`, but denies one the operator is
+/// asked every time. Without it a question is left unanswered at once.
 async fn say_all(
     agent: &nervros_core::app::Agent,
     events: &mut tokio::sync::broadcast::Receiver<Event>,
@@ -544,6 +589,15 @@ async fn say_all(
                 } else {
                     agent.session.send(SessionCommand::Approve(*id));
                 }
+            }
+            if let Event::Asked { id, question } = &e {
+                agent.session.send(if approve {
+                    let text = question.any_answer();
+                    SessionCommand::Answer { id: *id, text }
+                } else {
+                    println!("  [nobody is here to answer]");
+                    SessionCommand::TurnDown(*id)
+                });
             }
             if exchange.over(&text, &e) {
                 break;

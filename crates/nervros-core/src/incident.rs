@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use playbook::Loaded;
 pub use playbook::{Kind, Playbook};
 use recorder::Recorder;
-pub use report::{Incident, Verdict, read};
+pub use report::{Incident, Store, Verdict, read};
 pub use trigger::Trigger;
 
 use crate::profile::Profile;
@@ -45,7 +45,7 @@ pub struct Investigator {
     remembered: Option<PathBuf>,
     /// Topics the profile keeps from being read, by playbooks too.
     read_deny: Vec<String>,
-    store: Arc<report::Store>,
+    store: Arc<Store>,
     session: OnceLock<SessionHandle>,
     /// Incidents opened and not yet investigated.
     pending: AtomicUsize,
@@ -99,7 +99,7 @@ impl Investigator {
             problems,
             remembered,
             read_deny,
-            store: Arc::new(report::Store::open(file)),
+            store: Arc::new(Store::open(file)),
             session: OnceLock::new(),
             pending: AtomicUsize::new(0),
             history_read: AtomicBool::new(false),
@@ -183,6 +183,12 @@ impl Investigator {
     #[must_use]
     pub fn incidents(&self) -> Arc<[Incident]> {
         self.store.list()
+    }
+
+    /// Where they are kept, for what goes over the robot's records together.
+    #[must_use]
+    pub fn store(&self) -> Arc<Store> {
+        Arc::clone(&self.store)
     }
 
     /// Waits, a while at most, for the incidents opened to be investigated: a question asked as

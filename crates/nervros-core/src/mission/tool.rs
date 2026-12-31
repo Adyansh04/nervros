@@ -13,6 +13,9 @@ use super::{Missions, SERVICE_TIMEOUT, plan, sanity};
 use crate::lock;
 use crate::tools::{Assessment, Risk, Status, Tool, ToolOutcome, ToolSpec};
 
+/// The tool's name.
+pub(super) const NAME: &str = "run_mission";
+
 impl Missions {
     /// `run_mission`'s spec, its skill list read off the catalog as it is now.
     fn run_spec(&self) -> ToolSpec {
@@ -70,7 +73,7 @@ impl Missions {
         });
         ToolSpec {
             timeout: SERVICE_TIMEOUT * 2,
-            ..ToolSpec::new("run_mission", &description, parameters, Risk::Manipulation)
+            ..ToolSpec::new(NAME, &description, parameters, Risk::Manipulation)
         }
     }
 }
@@ -155,7 +158,11 @@ impl RunMission {
                     .into(),
             );
         };
-        let compiled = match self.0.find(hash) {
+        let compiled = match self
+            .0
+            .find(hash)
+            .and_then(|c| self.0.goal_of(args).map(|_| c))
+        {
             Ok(c) => c,
             Err(e) => return refused(e),
         };
@@ -193,6 +200,7 @@ impl RunMission {
     /// A plan checked and ready for the operator: run by its hash once approved, with its
     /// preview on the way.
     async fn approvable(&self, args: Value, by: By) -> Result<Assessment, ToolOutcome> {
+        self.0.goal_of(&args).map_err(ToolOutcome::refused)?;
         let goal = args.get("goal").cloned();
         let out = self.0.plan(args, by).await;
         if out.status != Status::Succeeded {

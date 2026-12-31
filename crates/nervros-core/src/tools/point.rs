@@ -10,9 +10,9 @@ use image::{Rgb, RgbImage};
 use nervros_ros::RobotPort;
 use serde_json::{Value, json};
 
-use crate::segment::{Outliner, inside};
+use crate::segment::Outliner;
 use crate::tools::{Risk, Tool, ToolOutcome, ToolSpec};
-use crate::vision::{Cameras, Instance, SnapshotStore, draw_marks, marks_json};
+use crate::vision::{Cameras, Instance, SnapshotStore, draw_marks, inside, marks_json};
 
 /// A point this near a mark's box centre, and inside no mark, is on that mark, px.
 const SNAP_PX: f64 = 40.0;
@@ -296,7 +296,7 @@ mod tests {
              detections = { topic = \"/masks\", type = \"canopy_msgs/msg/InstanceMaskArray\" }\n",
         )
         .unwrap();
-        let cameras = Cameras::start(&look, &robot).unwrap();
+        let cameras = Cameras::start(&look, "", &robot).unwrap();
         tokio::task::yield_now().await;
         let point = PointTool::new(cameras, robot, Arc::default(), Arc::new(Bin));
         let out = point.call(json!({"what": "the bin"})).await;
@@ -330,7 +330,7 @@ mod tests {
              detections = { topic = \"/masks\", type = \"canopy_msgs/msg/InstanceMaskArray\" }\n",
         )
         .unwrap();
-        let cameras = Cameras::start(&look, &robot).unwrap();
+        let cameras = Cameras::start(&look, "", &robot).unwrap();
         tokio::task::yield_now().await;
         let camera = cameras.get(None).unwrap();
         let newest = camera.newest_soon().await.unwrap();

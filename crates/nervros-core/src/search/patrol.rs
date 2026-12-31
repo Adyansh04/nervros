@@ -309,11 +309,7 @@ fn things(kinds: &[(&str, usize)]) -> String {
     if kinds.len() > MOST_KINDS {
         said.push(format!("{} more kinds", kinds.len() - MOST_KINDS));
     }
-    match said.pop() {
-        Some(last) if said.is_empty() => last,
-        Some(last) => format!("{} and {last}", said.join(", ")),
-        None => String::new(),
-    }
+    crate::listed(&said)
 }
 
 fn list(places: &[String]) -> String {
