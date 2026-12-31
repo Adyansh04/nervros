@@ -6,16 +6,18 @@
 //! a dropped link stops the robot too.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::theme;
 use nervros_core::mission::hands::{Hands, in_words};
 use nervros_core::profile::Profile;
 use nervros_ros::{Publisher, RobotPort, lock};
 use rerun::external::egui::{self, Key, RichText};
-use rerun::external::re_ui::ReButton;
 use serde_json::{Value, json};
+
+use crate::kit::{self, Boxed, Group, Tone};
+use crate::{icons, theme};
 
 /// How often a held command is sent; the executor stops the base after 0.4 s without one.
 const SEND_EVERY: Duration = Duration::from_millis(100);
@@ -28,18 +30,18 @@ pub type Pose = (f64, f64, f64);
 #[derive(Debug, Default, Clone)]
 pub struct Status {
     /// The executor's `RobotState`.
-    pub state: Option<Value>,
+    pub state: Option<Arc<Value>>,
     /// The hands it speaks of.
     pub hands: Hands,
     pub pose: Option<Pose>,
     /// The world model's rooms message.
-    pub rooms: Option<Value>,
+    pub rooms: Option<Arc<Value>>,
     /// Each object's name by id.
-    pub names: std::collections::HashMap<String, String>,
+    pub names: Arc<HashMap<String, String>>,
     /// `sensor_msgs/msg/BatteryState`.
-    pub battery: Option<Value>,
+    pub battery: Option<Arc<Value>>,
     /// `diagnostic_msgs/msg/DiagnosticArray` with motor temperatures.
-    pub motors: Option<Value>,
+    pub motors: Option<Arc<Value>>,
     /// Whether the robot is armed: driving by hand is motion, which Observe only keeps off.
     pub armed: bool,
     /// What NervROS last saw of each of the robot's stacks (Nav2, MoveIt): a headline such as
@@ -246,47 +248,45 @@ fn keys_held(ctx: &egui::Context) -> [f64; 3] {
 
 /// The tab.
 pub fn tab(ui: &mut egui::Ui, status: &Status, drive: Option<&mut Drive>) {
-    state_section(ui, status);
-    stacks_section(ui, &status.stacks);
-    ui.add_space(18.0);
-    if let Some(drive) = drive {
-        drive_section(ui, status, drive);
-    } else {
-        theme::section(ui, "Drive by hand");
-        ui.label(
-            RichText::new("The profile names no teleop service, so the window cannot drive.")
-                .color(theme::DIM),
-        );
+    state_box(ui, status);
+    for parts in &status.stacks {
+        stack_box(ui, parts);
     }
+    let group = Group::new(&icons::WALK, Tone::Good, "Drive by hand");
+    group.show(ui, |ui| match drive {
+        Some(drive) => drive_pad(ui, status, drive),
+        None => kit::empty(
+            ui,
+            "The profile names no teleop service, so the window cannot drive.",
+        ),
+    });
 }
 
-fn state_section(ui: &mut egui::Ui, status: &Status) {
-    theme::section(ui, "Robot");
+/// How the robot is: whether it can move, and what is known of it.
+fn state_box(ui: &mut egui::Ui, status: &Status) {
     let Some(state) = &status.state else {
-        ui.label(
-            RichText::new("No word from the executor: its state shows here once it runs.")
-                .color(theme::DIM),
-        );
+        let title = "No word from the executor";
+        Boxed::new("robot", Tone::Plain, &icons::ROBOT, title)
+            .head(|h| h.about("The robot's state shows here once it runs"))
+            .show(ui, |_| {});
         return;
     };
     let can_move = state["can_move"].as_bool().unwrap_or(true);
-    let (colour, text) = if can_move {
-        (theme::SUCCESS, "Able to move".to_owned())
+    let (tone, title, why) = if can_move {
+        (Tone::Good, "Able to move", "")
     } else {
-        (
-            theme::ERROR,
-            format!(
-                "Cannot move: {}",
-                state["cannot_move_reason"].as_str().unwrap_or("it says so")
-            ),
-        )
+        let why = state["cannot_move_reason"].as_str();
+        (Tone::Bad, "Cannot move", why.unwrap_or("it says so"))
     };
-    theme::status_card(ui, colour, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new(text).strong().color(colour));
-    });
-    ui.add_space(6.0);
-    let mut facts: Vec<(Cow<'_, str>, String)> = Vec::new();
+    let facts = facts(status, state);
+    Boxed::new("robot", tone, &icons::ROBOT, title)
+        .head(|h| h.about(why))
+        .show(ui, |b| b.body(|ui| kit::facts(ui, &facts)));
+}
+
+/// What is known of the robot now, a name and a value each.
+fn facts(status: &Status, state: &Value) -> Vec<(Cow<'static, str>, String)> {
+    let mut facts: Vec<(Cow<'static, str>, String)> = Vec::new();
     if let Some((x, y, yaw)) = status.pose {
         let room = status
             .rooms
@@ -295,7 +295,7 @@ fn state_section(ui: &mut egui::Ui, status: &Status) {
             .map(|r| {
                 let id = r["id"].as_str().unwrap_or_default();
                 let kind = r["type"].as_str().filter(|k| !k.is_empty());
-                kind.map_or_else(|| format!(" · in {id}"), |k| format!(" · in {id} ({k})"))
+                kind.map_or_else(|| format!(", in {id}"), |k| format!(", in {id} ({k})"))
             })
             .unwrap_or_default();
         facts.push((
@@ -321,151 +321,143 @@ fn state_section(ui: &mut egui::Ui, status: &Status) {
     if let Some(step) = state["mission_step"].as_str().filter(|s| !s.is_empty()) {
         facts.push(("Mission".into(), format!("running, at {step}")));
     }
-    if let Some((motor, celsius)) = status.motors.as_ref().and_then(hottest) {
+    if let Some((motor, celsius)) = status.motors.as_deref().and_then(hottest) {
         facts.push(("Motors".into(), format!("hottest {motor}, {celsius:.0} °C")));
     }
-    if let Some(battery) = &status.battery {
-        let percent = battery["percentage"].as_f64().filter(|p| p.is_finite());
-        let volts = battery["voltage"].as_f64().filter(|v| v.is_finite());
-        let text = match (percent, volts) {
-            (Some(p), Some(v)) => format!("{:.0}% · {v:.1} V", p * 100.0),
-            (Some(p), None) => format!("{:.0}%", p * 100.0),
-            (None, Some(v)) => format!("{v:.1} V"),
-            (None, None) => String::new(),
-        };
-        if !text.is_empty() {
-            facts.push(("Battery".into(), text));
-        }
+    if let Some(battery) = status.battery.as_deref().and_then(battery_words) {
+        facts.push(("Battery".into(), battery));
     }
-    // Rows, not a grid: a grid lays its rows over each other on the frame it first shows.
-    for (key, value) in facts {
-        ui.horizontal_top(|ui| {
-            // The keys a column of their own; the values wrap in what is left.
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(84.0, 18.0), egui::Sense::hover());
-            ui.painter().text(
-                rect.left_center(),
-                egui::Align2::LEFT_CENTER,
-                key,
-                egui::FontId::proportional(13.0),
-                theme::FAINT,
-            );
-            ui.add(egui::Label::new(RichText::new(value).size(13.5)).wrap());
-        });
-        ui.add_space(2.0);
+    facts
+}
+
+/// The battery's charge in percent, when it tells it.
+pub fn charge(battery: &Value) -> Option<f64> {
+    let share = battery["percentage"].as_f64().filter(|p| p.is_finite())?;
+    Some(share * 100.0)
+}
+
+/// The battery's charge and voltage, as far as it tells them.
+pub fn battery_words(battery: &Value) -> Option<String> {
+    let known = |k: &str| battery[k].as_f64().filter(|v| v.is_finite());
+    match (known("percentage"), known("voltage")) {
+        (Some(p), Some(v)) => Some(format!("{:.0} %, {v:.1} V", p * 100.0)),
+        (Some(p), None) => Some(format!("{:.0} %", p * 100.0)),
+        (None, Some(v)) => Some(format!("{v:.1} V")),
+        (None, None) => None,
     }
 }
 
-/// A card per stack: its name and state on the strip, the details below.
-fn stacks_section(ui: &mut egui::Ui, stacks: &[Vec<String>]) {
-    if stacks.is_empty() {
+/// A stack such as Nav2: its name and state in the header, the details below.
+fn stack_box(ui: &mut egui::Ui, parts: &[String]) {
+    let Some((head, details)) = parts.split_first() else {
         return;
-    }
-    ui.add_space(18.0);
-    theme::section(ui, "Navigation and arms");
-    for parts in stacks {
-        let Some((head, details)) = parts.split_first() else {
-            continue;
-        };
-        let (name, state) = head.split_once(": ").unwrap_or((head.as_str(), ""));
-        let colour = if state.starts_with("not heard") || state.contains("not active") {
-            theme::WARN
-        } else {
-            theme::SUCCESS
-        };
-        theme::status_card(ui, colour, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(name).strong().color(colour));
-                ui.label(RichText::new(state.replace('`', "")).size(13.5));
-            });
-            for detail in details {
-                let text = RichText::new(detail.replace('`', ""))
-                    .size(13.0)
-                    .color(theme::DIM);
-                ui.add(egui::Label::new(text).wrap());
+    };
+    let (name, state) = head.split_once(": ").unwrap_or((head.as_str(), ""));
+    let state = state.replace('`', "");
+    let tone = if state.starts_with("not heard") || state.contains("not active") {
+        Tone::Warn
+    } else {
+        Tone::Good
+    };
+    let icon = if name.contains("MoveIt") {
+        &icons::ARM
+    } else {
+        &icons::WORLD
+    };
+    // One word is a chip; a sentence is a line of its own.
+    let short = state.len() <= 12;
+    Boxed::new(("stack", name), tone, icon, name)
+        .head(|h| {
+            if short {
+                h.chip(state, tone)
+            } else {
+                h.about(state)
             }
+        })
+        .show(ui, |b| {
+            if details.is_empty() {
+                return;
+            }
+            b.body(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for detail in details {
+                    let text = RichText::new(detail.replace('`', "")).size(13.0);
+                    ui.add(egui::Label::new(text).wrap());
+                }
+            });
         });
-        ui.add_space(6.0);
-    }
 }
 
-fn drive_section(ui: &mut egui::Ui, status: &Status, drive: &mut Drive) {
-    drive.follow(status.state.as_ref());
+fn drive_pad(ui: &mut egui::Ui, status: &Status, drive: &mut Drive) {
+    drive.follow(status.state.as_deref());
     let (on, busy, note) = {
         let l = drive.link();
         (l.on, l.busy, l.note.clone())
     };
-    ui.horizontal(|ui| {
-        theme::section(ui, "Drive by hand");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = if on { "Stop driving" } else { "Drive" };
-            let button = if on {
-                ReButton::new(label).small().blue()
-            } else {
-                ReButton::new(label).small().secondary()
-            };
-            let response = ui
-                .add_enabled(!busy && (on || status.armed), button)
-                .on_disabled_hover_text("Arm the robot in the top bar to drive it");
-            if response.clicked() {
-                drive.set(!on);
-            }
-            let slow = ReButton::new("Slow")
-                .small()
-                .secondary()
-                .selected(drive.slow);
-            if ui.add(slow).on_hover_text("Half speed").clicked() {
-                drive.slow = !drive.slow;
-            }
-        });
-    });
+    let what = if on {
+        "Hold W S to drive, A D to turn, Q E to go sideways, or hold a button."
+    } else {
+        "The executor takes the base while you drive: no mission runs, and the base stops when \
+         commands pause."
+    };
+    kit::empty(ui, what);
     if let Some(note) = note {
-        ui.label(RichText::new(note).size(13.0).color(theme::WARN));
+        ui.label(RichText::new(note).size(13.0).color(theme::warn()));
     }
-    if !on {
-        ui.label(
-            RichText::new(
-                "The executor takes the base while you drive: no mission runs, and the base \
-                 stops when commands pause.",
-            )
-            .size(13.0)
-            .color(theme::DIM),
-        );
-        return;
-    }
-    ui.label(
-        RichText::new("Hold W S to drive, A D to turn, Q E to go sideways, or hold a button.")
-            .size(13.0)
-            .color(theme::DIM),
-    );
     let mut held = keys_held(ui.ctx());
-    egui::Grid::new("drive_pad")
-        .spacing([4.0, 4.0])
-        .show(ui, |ui| {
-            // Wrapped, a button would shrink its column to a few letters.
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            let mut pad = |ui: &mut egui::Ui, text: &str, axis: usize, sign: f64| {
-                // Lit while its key holds it, so what the base is told shows on screen.
-                let button = ReButton::new(text).small();
-                let button = if held[axis] * sign > 0.0 {
-                    button.primary()
-                } else {
-                    button.secondary()
-                };
-                if ui.add(button).is_pointer_button_down_on() {
-                    held[axis] = sign;
+    if on {
+        let gap = 6.0;
+        let each = (ui.available_width() - 2.0 * gap) / 3.0;
+        for row in [
+            [
+                ("Q", "left", 1, 1.0),
+                ("W", "forward", 0, 1.0),
+                ("E", "right", 1, -1.0),
+            ],
+            [
+                ("A", "turn left", 2, 1.0),
+                ("S", "back", 0, -1.0),
+                ("D", "turn right", 2, -1.0),
+            ],
+        ] {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (key, what, axis, sign) in row {
+                    // Lit while its key holds it, so what the base is told shows on screen.
+                    let text = format!("{key}  {what}");
+                    let button = if held[axis] * sign > 0.0 {
+                        kit::primary(text)
+                    } else {
+                        kit::quiet(text)
+                    };
+                    let button = ui.add_sized([each, 32.0], button);
+                    if button.is_pointer_button_down_on() {
+                        held[axis] = sign;
+                    }
                 }
-            };
-            pad(ui, "Q · go left", 1, 1.0);
-            pad(ui, "W · forward", 0, 1.0);
-            pad(ui, "E · go right", 1, -1.0);
-            ui.end_row();
-            pad(ui, "A · turn left", 2, 1.0);
-            pad(ui, "S · back", 0, -1.0);
-            pad(ui, "D · turn right", 2, -1.0);
-            ui.end_row();
-        });
-    if status.armed {
+            });
+        }
+    }
+    ui.horizontal(|ui| {
+        let button = if on {
+            kit::quiet("Stop driving")
+        } else {
+            kit::primary("Drive")
+        };
+        let response = ui
+            .add_enabled(!busy && (on || status.armed), button)
+            .on_disabled_hover_text("Arm the robot in the top bar to drive it");
+        if response.clicked() {
+            drive.set(!on);
+        }
+        let mut slow = drive.slow;
+        let size = egui::vec2(140.0, 27.0);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        if kit::switch_at(ui, rect, "Half speed", &mut slow) {
+            drive.slow = slow;
+        }
+    });
+    if on && status.armed {
         drive.send(ui.ctx(), held);
     }
 }
@@ -500,17 +492,17 @@ mod tests {
         let rooms = json!({"rooms": [{"id": "R1", "type": "kitchen", "outline": {"points": [
             {"x": 0.0, "y": 0.0}, {"x": 4.0, "y": 0.0}, {"x": 4.0, "y": 3.0}, {"x": 0.0, "y": 3.0}]}}]});
         Status {
-            state: Some(
+            state: Some(Arc::new(
                 json!({"can_move": true, "tilt_deg": 2.4, "holding_left": "",
                 "holding_right": "O17", "message": "", "mission_step": "", "teleop": true}),
-            ),
+            )),
             hands: Hands::default(),
             pose: Some((1.2, 2.5, std::f64::consts::FRAC_PI_2)),
-            rooms: Some(rooms),
-            names: [("O17".to_owned(), "red mug".to_owned())].into(),
-            battery: Some(json!({"percentage": 0.87, "voltage": 52.1})),
-            motors: Some(json!({"status": [{"name": "left_knee",
-                "values": [{"key": "winding_temperature_C", "value": "48"}]}]})),
+            rooms: Some(Arc::new(rooms)),
+            names: Arc::new([("O17".to_owned(), "red mug".to_owned())].into()),
+            battery: Some(Arc::new(json!({"percentage": 0.87, "voltage": 52.1}))),
+            motors: Some(Arc::new(json!({"status": [{"name": "left_knee",
+                "values": [{"key": "winding_temperature_C", "value": "48"}]}]}))),
             armed: true,
             stacks: vec![
                 vec![
@@ -542,16 +534,12 @@ mod tests {
             slow: false,
         };
         drive.link().on = on;
-        let mut harness = egui_kittest::Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(360.0, 600.0))
-            .build_ui(move |ui| {
-                egui::Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| tab(ui, &status, Some(&mut drive)));
-            });
-        crate::testkit::style_for_tests(&harness.ctx);
+        let mut harness = crate::testkit::harness(egui::vec2(360.0, 600.0), move |ui| {
+            egui::Frame::new()
+                .fill(theme::pan())
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| tab(ui, &status, Some(&mut drive)));
+        });
         harness.run_steps(3);
         harness.fit_contents();
         crate::testkit::compare(&mut harness, name, &egui_kittest::SnapshotOptions::new());
@@ -565,10 +553,10 @@ mod tests {
     #[test]
     fn snapshot_robot_tab_fallen() {
         let mut fallen = status();
-        fallen.state = Some(json!({"can_move": false,
+        fallen.state = Some(Arc::new(json!({"can_move": false,
             "cannot_move_reason": "fallen: tilted 104 degrees", "tilt_deg": 104.0,
             "holding_left": "", "holding_right": "", "message": "left hand unknown",
-            "mission_step": "", "teleop": false}));
+            "mission_step": "", "teleop": false})));
         fallen.battery = None;
         fallen.motors = None;
         fallen.stacks = vec![vec!["Nav2: not heard from".to_owned()]];

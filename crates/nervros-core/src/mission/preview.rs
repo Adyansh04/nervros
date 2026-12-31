@@ -1,6 +1,8 @@
 //! Where a plan would take the robot, from the executor's `PreviewMission`: drawn in the viewer
 //! beside the approval card, so the operator approves a picture of the walk, not only its words.
 
+use std::collections::BTreeMap;
+
 use nervros_ros::Transform;
 use serde::Serialize;
 use serde_json::Value;
@@ -19,6 +21,9 @@ pub struct PreviewStep {
     pub goal: Option<(f64, f64, f64)>,
     /// Nav2's planned path to `goal`, thinned; empty when none was planned.
     pub path: Vec<(f64, f64)>,
+    /// The joints the step ends at, rad or m, for a step whose arm goes to a pose known now.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub joints: BTreeMap<String, f64>,
     /// For people, such as "walks 1.0 m forward" or "no path: ...".
     pub note: String,
 }
@@ -65,6 +70,12 @@ fn step(s: &Value) -> PreviewStep {
         id: s["step_id"].as_str().unwrap_or_default().to_owned(),
         goal,
         path: thin(path),
+        joints: s["joints"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(joint, at)| Some((joint.clone(), at.as_f64()?)))
+            .collect(),
         note: s["note"].as_str().unwrap_or_default().to_owned(),
     }
 }

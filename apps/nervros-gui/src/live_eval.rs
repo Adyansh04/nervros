@@ -40,7 +40,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use nervros_ros::scripted::ScriptedRobot;
 use rerun::external::eframe::{egui_wgpu, wgpu};
 use rerun::external::egui::{Key, Modifiers};
@@ -64,6 +64,8 @@ const QUIET: Duration = Duration::from_secs(5);
 const TYPING: f64 = 24.0;
 /// How long a stop may take before the run goes on regardless.
 const STOP_WAIT: Duration = Duration::from_secs(25);
+/// A frame past this is told in the log: slower than a picture of a 30 Hz film.
+const SLOW: Duration = Duration::from_millis(33);
 /// How long an approval card shows before it is approved, as an operator would read it.
 const READING: Duration = Duration::from_millis(2500);
 /// How fast the pointer travels to what it clicks, in points a second, within the shortest and
@@ -124,8 +126,19 @@ enum Step {
     /// `:settle`: wait until the session is quiet, as after a prompt.
     Settle,
     /// `:hold W 2`: a key held down for seconds, as when driving by hand; `:hold ctrl+m 3` with
-    /// its modifiers held as long.
-    Hold(Modifiers, Key, Duration),
+    /// its modifiers held as long; `:hold ? 1 name` also saves the window halfway.
+    Hold(Modifiers, Key, Duration, Option<String>),
+    /// `:drag 700 300 800 350 760 420`: the button pressed at the first point of the window,
+    /// moved through the others and let go at the last, as to draw around something.
+    Drag(Vec<egui::Pos2>),
+    /// `:double 480 640`: a double click at that point of the window.
+    Double(egui::Pos2),
+    /// `:hover Label 1.5`: the pointer over the widget of that label for so long.
+    Hover(String, Duration),
+    /// `:walk 1164 182 1592 935 Send|Explore`: presses every button and switch in that part of the
+    /// window once, but for those named, scrolling it down as it goes, and writes what each did to
+    /// `walk.tsv`.
+    Walk(egui::Rect, Vec<String>),
     /// `:focus Name`: the text field of that name gets the keyboard; `:focus 2`, the second.
     Focus(String),
     /// `:limit 40`: minutes a prompt may take to settle, for a long mission such as exploring.
@@ -145,6 +158,7 @@ enum Step {
 }
 
 impl Step {
+    #[expect(clippy::too_many_lines, reason = "one arm for each command")]
     fn parse(line: &str) -> Result<Self, String> {
         let Some(command) = line.strip_prefix(':') else {
             return Ok(Self::Say(line.to_owned()));
@@ -170,8 +184,8 @@ impl Step {
             "approve" => on().map(Self::Approve),
             "tab" => Tab::ALL
                 .iter()
-                .find(|(_, n)| n.eq_ignore_ascii_case(rest))
-                .map(|(t, _)| Self::Tab(*t))
+                .find(|t| t.look().0.eq_ignore_ascii_case(rest))
+                .map(|t| Self::Tab(*t))
                 .ok_or_else(|| bad("no such tab")),
             "click" => Ok(Self::Click(rest.to_owned())),
             "type" => Ok(Self::Type(rest.to_owned())),
@@ -203,15 +217,63 @@ impl Step {
                 .and_then(|m| Duration::try_from_secs_f64(m * 60.0).ok())
                 .map(Self::Limit)
                 .ok_or_else(|| bad("minutes above 0")),
-            "hold" => rest
-                .split_once(' ')
-                .and_then(|(k, secs)| {
-                    let secs = secs.trim().parse::<f64>().ok()?;
-                    let (modifiers, k) = key(k)?;
-                    Some((modifiers, k, Duration::try_from_secs_f64(secs).ok()?))
-                })
-                .map(|(modifiers, k, held)| Self::Hold(modifiers, k, held))
-                .ok_or_else(|| bad("a key and seconds, 0 or more")),
+            "hold" => {
+                let words: Vec<&str> = rest.split_whitespace().collect();
+                let held = words.first().and_then(|k| key(k)).zip(
+                    words
+                        .get(1)
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .and_then(|s| Duration::try_from_secs_f64(s).ok()),
+                );
+                let shot = words.get(2).map(|s| (*s).to_owned());
+                held.map(|((modifiers, k), held)| Self::Hold(modifiers, k, held, shot))
+                    .ok_or_else(|| bad("a key and seconds, 0 or more"))
+            }
+            "drag" => {
+                let numbers: Option<Vec<f32>> = rest
+                    .split_whitespace()
+                    .map(|w| w.parse::<f32>().ok().filter(|v| v.is_finite()))
+                    .collect();
+                numbers
+                    .filter(|n| n.len() >= 4 && n.len() % 2 == 0)
+                    .map(|n| n.chunks_exact(2).map(|p| egui::pos2(p[0], p[1])).collect())
+                    .map(Self::Drag)
+                    .ok_or_else(|| bad("two points or more, each x y"))
+            }
+            "double" => {
+                let at: Option<Vec<f32>> = rest
+                    .split_whitespace()
+                    .map(|w| w.parse::<f32>().ok().filter(|v| v.is_finite()))
+                    .collect();
+                match at.as_deref() {
+                    Some([x, y]) => Ok(Self::Double(egui::pos2(*x, *y))),
+                    _ => Err(bad("a point, x y")),
+                }
+            }
+            "hover" => {
+                let (label, secs) = rest.rsplit_once(' ').unwrap_or((rest, ""));
+                let secs = secs.parse::<f64>().ok();
+                match secs.and_then(|s| Duration::try_from_secs_f64(s).ok()) {
+                    Some(held) => Ok(Self::Hover(label.to_owned(), held)),
+                    None => Err(bad("a label and seconds")),
+                }
+            }
+            "walk" => {
+                let words: Vec<&str> = rest.splitn(5, ' ').collect();
+                let side = |n: usize| words.get(n)?.parse::<f32>().ok().filter(|v| v.is_finite());
+                let sides = side(0).zip(side(1)).zip(side(2).zip(side(3)));
+                let skip = words.get(4).copied().unwrap_or_default().split('|');
+                let skip = skip
+                    .map(|l| l.trim().to_owned())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                sides
+                    .map(|((x0, y0), (x1, y1))| {
+                        egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+                    })
+                    .map(|area| Self::Walk(area, skip))
+                    .ok_or_else(|| bad("a part of the window, x0 y0 x1 y1, then what to leave out"))
+            }
             "focus" if !rest.is_empty() && rest != "0" => Ok(Self::Focus(rest.to_owned())),
             "talk" if !rest.is_empty() => {
                 let (clip, shot) = rest
@@ -427,6 +489,8 @@ impl Capture {
 /// The window being driven, where its pictures go, and the clip being recorded, if any.
 struct Run<'a> {
     harness: Harness<'a, Gui>,
+    /// When the run began, and egui's clock then, s.
+    clock: (Instant, f64),
     out: PathBuf,
     capture: Option<Capture>,
     approve: bool,
@@ -449,6 +513,10 @@ impl Run<'_> {
     /// while the agent's tasks run on the runtime's own threads.
     fn frame(&mut self) {
         let began = Instant::now();
+        // The harness's own clock goes half a second a frame: no two clicks would be a double one,
+        // and whatever unfolds would be open at once.
+        let (start, clock) = self.clock;
+        self.harness.input_mut().time = Some(clock + start.elapsed().as_secs_f64());
         self.harness.run_steps(1);
         let ui = began.elapsed();
         let running = self.harness.state().mission_running();
@@ -467,7 +535,18 @@ impl Run<'_> {
             Some(capture) => {
                 let began = Instant::now();
                 if let Ok(image) = self.harness.render() {
-                    capture.render += began.elapsed();
+                    let render = began.elapsed();
+                    if ui + render > SLOW {
+                        let at = capture.started.elapsed().as_secs_f64();
+                        let (own, viewer) = self.harness.state().frames.parts();
+                        eprintln!(
+                            "slow frame at {at:.1} s: {} ms in the window ({own:.0} its own, \
+                             {viewer:.0} the viewer's), {} ms rendering",
+                            ui.as_millis(),
+                            render.as_millis()
+                        );
+                    }
+                    capture.render += render;
                     capture.ui += ui;
                     capture.frame(&image);
                 }
@@ -579,6 +658,7 @@ impl Run<'_> {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm for each command")]
     fn step(&mut self, step: &Step) {
         match step {
             Step::Say(text) => {
@@ -587,7 +667,7 @@ impl Run<'_> {
             }
             Step::Send(text) => self.send(text),
             Step::Wait(d) => self.wait(*d),
-            Step::Follow(on) => self.harness.state().bridge.follow(*on),
+            Step::Follow(on) => self.harness.state_mut().follow_robot(*on),
             Step::Tab(tab) => {
                 self.harness.state_mut().dock_open = true;
                 if self.moving {
@@ -602,9 +682,7 @@ impl Run<'_> {
             Step::Edit(on) => {
                 let gui = self.harness.state_mut();
                 if gui.editor.is_some() {
-                    gui.editing = *on;
-                    gui.tab = Tab::World;
-                    gui.dock_open = true;
+                    gui.open_tab(if *on { Tab::Editor } else { Tab::World });
                 } else {
                     eprintln!("no world editor in this profile");
                 }
@@ -647,22 +725,51 @@ impl Run<'_> {
             Step::Missions(speed) => self.mission_speed = Some(*speed),
             Step::Settle => self.settle(),
             Step::Limit(limit) => self.limit = *limit,
-            Step::Hold(modifiers, key, for_) => {
+            Step::Hold(modifiers, key, for_, shot) => {
                 self.hold(*modifiers, *key, true);
-                self.wait(*for_);
+                self.wait(*for_ / 2);
+                if let Some(name) = shot {
+                    self.save(name);
+                }
+                self.wait(*for_ / 2);
                 self.hold(*modifiers, *key, false);
             }
+            Step::Drag(points) => self.drag(points),
+            Step::Double(at) => {
+                let began = self.moment();
+                self.glide(*at);
+                for down in [true, false, true, false] {
+                    self.button(down);
+                    self.frame();
+                }
+                self.end_moment(began);
+            }
+            Step::Hover(label, held) => match self.rect_of(label) {
+                Some(rect) => {
+                    self.glide(rect.center());
+                    self.wait(*held);
+                }
+                None => eprintln!("nothing to point at labelled {label:?}"),
+            },
+            Step::Walk(area, skip) => self.walk(*area, skip),
             Step::Talk(clip, shot) => {
                 self.talk(clip, shot.as_deref());
                 self.settle();
             }
             Step::Focus(which) => {
-                let role = egui::accesskit::Role::TextInput;
-                let field = match which.parse::<usize>() {
-                    Ok(n) => self.harness.query_all_by_role(role).nth(n - 1),
-                    Err(_) => self.harness.query_all_by_role_and_label(role, which).next(),
+                use egui::accesskit::Role;
+                let at = {
+                    let mut fields = [Role::TextInput, Role::MultilineTextInput]
+                        .into_iter()
+                        .flat_map(|role| self.harness.query_all_by_role(role));
+                    let named = |label: Option<String>| label.as_ref() == Some(which);
+                    match which.parse::<usize>() {
+                        Ok(n) => fields.nth(n - 1),
+                        Err(_) => fields.find(|f| named(f.accesskit_node().label())),
+                    }
+                    .map(|f| f.rect())
                 };
-                match field.map(|f| f.rect()) {
+                match at {
                     // A click focuses a field, and shows the operator doing it.
                     Some(rect) => self.click_rect(rect),
                     None => eprintln!("no text field {which}"),
@@ -763,7 +870,7 @@ impl Run<'_> {
     /// A dock tab's button: the topmost widget of its name, as the viewer's own tabs below share
     /// some names.
     fn tab_button(&self, tab: Tab) -> Option<egui::Rect> {
-        let name = Tab::ALL.iter().find(|(t, _)| *t == tab)?.1;
+        let name = tab.look().0;
         self.harness
             .query_all_by_label(name)
             .map(|node| node.rect())
@@ -797,6 +904,163 @@ impl Run<'_> {
         self.wait(Duration::from_millis(350));
         self.glide(self.rest_point());
         self.end_moment(began);
+    }
+
+    fn button(&mut self, pressed: bool) {
+        self.harness.event(egui::Event::PointerButton {
+            pos: self.pointer,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        self.frame();
+    }
+
+    /// Draws a line through `points` with the button held.
+    fn drag(&mut self, points: &[egui::Pos2]) {
+        let began = self.moment();
+        for (n, to) in points.iter().enumerate() {
+            if n == 0 {
+                self.glide(*to);
+                self.wait(Duration::from_millis(150));
+                self.button(true);
+                continue;
+            }
+            let from = self.pointer;
+            let steps = (from.distance(*to) / 14.0).ceil().max(1.0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss,
+                reason = "a few steps"
+            )]
+            for i in 1..=steps as u32 {
+                self.point(from.lerp(*to, i as f32 / steps));
+                self.wait(Duration::from_millis(12));
+            }
+        }
+        self.button(false);
+        self.wait(Duration::from_millis(300));
+        self.end_moment(began);
+    }
+
+    /// Every button, switch and tab that can be pressed now, by its label.
+    fn pressable(&self) -> Vec<(String, egui::Rect)> {
+        use egui::accesskit::Role;
+        let roles = [
+            Role::Button,
+            Role::CheckBox,
+            Role::RadioButton,
+            Role::ComboBox,
+        ];
+        let window = self.harness.ctx.content_rect();
+        roles
+            .iter()
+            .flat_map(|role| self.harness.query_all_by_role(*role))
+            .filter(|node| !node.accesskit_node().is_disabled())
+            .filter_map(|node| Some((node.accesskit_node().label()?, node.rect())))
+            .filter(|(label, rect)| !label.is_empty() && window.contains(rect.center()))
+            .collect()
+    }
+
+    /// Whether the heading of that name is there and shut.
+    fn folded(&self, label: &str) -> bool {
+        self.harness.query_all_by_label(label).any(|node| {
+            let shut = Some(egui::accesskit::Toggled::False);
+            let node = node.accesskit_node();
+            node.role() == egui::accesskit::Role::Button && node.toggled() == shut
+        })
+    }
+
+    /// What there is to see: the share of pixels that differ from `before`.
+    fn differs(&mut self, before: &image::RgbaImage) -> f64 {
+        let Ok(now) = self.harness.render() else {
+            return 0.0;
+        };
+        let alike = now.dimensions() == before.dimensions();
+        let changed = now
+            .pixels()
+            .zip(before.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        #[expect(clippy::cast_precision_loss, reason = "a count of pixels")]
+        let share = changed as f64 / f64::from(now.width() * now.height());
+        if alike { share } else { 1.0 }
+    }
+
+    /// Presses each thing that can be pressed once and notes what came of it: the pixels that
+    /// changed, the tab and the notices there are then.
+    fn walk(&mut self, area: egui::Rect, skip: &[String]) {
+        /// Pages it scrolls down at most.
+        const PAGES: u32 = 14;
+        let home = self.harness.state().tab;
+        let mut pressed = std::collections::BTreeSet::new();
+        let mut lines = Vec::new();
+        let mut page = 0;
+        loop {
+            let next = self.pressable().into_iter().find(|(label, rect)| {
+                area.contains(rect.center())
+                    && !pressed.contains(label)
+                    && !skip.iter().any(|s| label.contains(s.as_str()))
+            });
+            let Some((label, rect)) = next else {
+                page += 1;
+                if page > PAGES {
+                    break;
+                }
+                let before = self.harness.render();
+                self.scroll_at(area.center(), area.height() * 0.6);
+                // The end of what there is: nothing moved.
+                if let Ok(before) = before
+                    && self.differs(&before) < 0.002
+                {
+                    break;
+                }
+                continue;
+            };
+            pressed.insert(label.clone());
+            let Ok(before) = self.harness.render() else {
+                break;
+            };
+            let said = self.harness.state().chat.items.len();
+            self.pointer = rect.center();
+            self.point(rect.center());
+            for down in [true, false] {
+                self.button(down);
+            }
+            self.wait(Duration::from_millis(350));
+            let share = self.differs(&before);
+            // A heading that folded what it holds is opened again, or that would not be pressed.
+            if self.folded(&label) {
+                for down in [true, false] {
+                    self.button(down);
+                }
+                self.wait(Duration::from_millis(350));
+            }
+            let gui = self.harness.state();
+            let more = gui.chat.items.len().saturating_sub(said);
+            let line = format!(
+                "{}\t{label}\t{:.2} %\t{}\t{more} new in the chat",
+                home.look().0,
+                100.0 * share,
+                gui.tab.look().0
+            );
+            eprintln!("pressed {line}");
+            lines.push(line);
+            // Back to where the walk began: a menu shut, the tab as it was.
+            self.harness
+                .key_press_modifiers(Modifiers::NONE, Key::Escape);
+            self.frame();
+            let gui = self.harness.state_mut();
+            (gui.tab, gui.dock_open) = (home, true);
+            self.wait(Duration::from_millis(80));
+        }
+        let file = self.out.join("walk.tsv");
+        let kept = std::fs::read_to_string(&file).unwrap_or_default();
+        let all = format!("{kept}{}\n", lines.join("\n"));
+        if let Err(e) = std::fs::write(&file, all) {
+            eprintln!("{}: {e}", file.display());
+        }
     }
 
     /// Scrolls the dock with the wheel, a few notches over a few frames, the pointer over it.
@@ -910,9 +1174,10 @@ fn script() -> Vec<Step> {
         Ok(s) if Path::new(&s).is_file() => std::fs::read_to_string(&s).expect("the script"),
         Ok(s) => s,
         Err(_) => {
-            let tabs = Tab::ALL.iter().map(|(_, name)| {
-                format!(":tab {name}\n:wait 1\n:shot tab-{}", name.to_lowercase())
-            });
+            let tabs = Tab::ALL
+                .iter()
+                .map(|tab| tab.look().0)
+                .map(|name| format!(":tab {name}\n:wait 1\n:shot tab-{}", name.to_lowercase()));
             PROMPTS
                 .iter()
                 .map(|p| (*p).to_owned())
@@ -977,7 +1242,8 @@ fn a_script_reads_prompts_commands_and_settings() {
         Ok(Step::Hold(
             Modifiers::NONE,
             Key::W,
-            Duration::from_millis(1500)
+            Duration::from_millis(1500),
+            None
         ))
     );
     assert_eq!(
@@ -985,7 +1251,8 @@ fn a_script_reads_prompts_commands_and_settings() {
         Ok(Step::Hold(
             Modifiers::COMMAND | Modifiers::CTRL,
             Key::M,
-            Duration::from_secs(3)
+            Duration::from_secs(3),
+            None
         ))
     );
     assert_eq!(
@@ -1041,6 +1308,7 @@ fn robot(profile: &nervros_core::profile::Profile) -> Arc<dyn nervros_ros::Robot
 #[test]
 #[ignore = "needs the model, NERVROS_PROFILE and the robot's stack or a scripted robot"]
 fn live_eval() {
+    crate::clock::STILL.store(false, std::sync::atomic::Ordering::Relaxed);
     let profile_path = PathBuf::from(std::env::var("NERVROS_PROFILE").expect("NERVROS_PROFILE"));
     let out = PathBuf::from(
         std::env::var("NERVROS_GUI_EVAL_OUT").unwrap_or_else(|_| "gui-eval".to_owned()),
@@ -1078,13 +1346,16 @@ fn live_eval() {
         &agent.robot,
         &agent.profile,
         &agent.zones,
+        &agent.interfaces,
         agent.session.subscribe(),
+        || {},
     );
     agent.session.send(nervros_core::session::Command::Arm);
     let handle = runtime.handle().clone();
     let harness = Harness::builder()
         .wgpu_setup(gpu())
         .with_size(egui::vec2(1600.0, 960.0))
+        .with_step_dt(1.0 / 60.0)
         .build_eframe(|cc| {
             let feed = ViewerFeed {
                 input,
@@ -1095,6 +1366,7 @@ fn live_eval() {
             Gui::start(token, cc, agent, events, feed, handle, log).expect("the window")
         });
     let mut run = Run {
+        clock: (Instant::now(), harness.ctx.input(|i| i.time)),
         harness,
         out,
         capture: None,

@@ -2,12 +2,12 @@
 //! The session checks the edit as it checks the model's plans; until it passes, the plan that was
 //! asked about stays the one that runs if approved.
 
-use crate::theme;
 use nervros_core::mission::plan::PlannedStep;
 use nervros_core::mission::sanity::Concern;
-use rerun::external::egui::{self, Align, CornerRadius, Frame, Layout, Margin, RichText};
-use rerun::external::re_ui::{UiExt as _, icons};
+use rerun::external::egui::{self, Align, Layout, RichText};
 use serde_json::{Value, json};
+
+use crate::{icons, kit, theme};
 
 /// A step being edited. The planner's own walks are left out: it adds them again where needed.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,50 +88,41 @@ pub fn editor(ui: &mut egui::Ui, salt: egui::Id, steps: &mut Vec<EditStep>) {
     let mut dropped: Option<usize> = None;
     let last = steps.len().saturating_sub(1);
     for (i, step) in steps.iter_mut().enumerate() {
-        Frame::new()
-            .fill(theme::SURFACE)
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let number = RichText::new(format!("{}", i + 1)).monospace().size(12.0);
-                    ui.label(number.color(theme::DIM));
-                    ui.label(RichText::new(&step.skill).monospace().size(12.0).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let drop = ui.small_icon_button_widget(&icons::TRASH, "Drop this step");
-                        if ui.add_enabled(last > 0, drop).clicked() {
-                            dropped = Some(i);
-                        }
-                        let down = ui.small_icon_button_widget(&icons::ARROW_DOWN, "Move down");
-                        if ui.add_enabled(i < last, down).clicked() {
-                            moved = Some((i, i + 1));
-                        }
-                        let up = ui.small_icon_button_widget(&icons::ARROW_UP, "Move up");
-                        if ui.add_enabled(i > 0, up).clicked() {
-                            moved = Some((i, i - 1));
-                        }
-                    });
-                });
-                if step.args.is_empty() {
-                    return;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    for (name, value) in &mut step.args {
-                        ui.label(RichText::new(name.as_str()).small().color(theme::DIM));
-                        // As wide as the value, so "dining_table_side" and "90" both read whole.
-                        let chars = u16::try_from(value.chars().count()).unwrap_or(u16::MAX);
-                        let width = (f32::from(chars) * 7.5 + 16.0).clamp(48.0, 180.0);
-                        ui.add(
-                            egui::TextEdit::singleline(value)
-                                .id_salt(salt.with((i, name.as_str())))
-                                .desired_width(width)
-                                .font(egui::TextStyle::Monospace),
-                        );
-                        ui.add_space(6.0);
+        kit::well(ui, |ui| {
+            ui.horizontal(|ui| {
+                let number = RichText::new((i + 1).to_string()).font(theme::bold(12.5));
+                ui.label(number.color(theme::dim()));
+                ui.label(theme::title(&step.skill, 13.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let mut button = |on: bool, icon, name: String| {
+                        ui.add_enabled_ui(on, |ui| kit::icon_button(ui, icon, &name).clicked())
+                            .inner
+                    };
+                    if button(last > 0, &icons::TRASH, format!("Drop step {}", i + 1)) {
+                        dropped = Some(i);
+                    }
+                    if button(i < last, &icons::DOWN, format!("Move step {} down", i + 1)) {
+                        moved = Some((i, i + 1));
+                    }
+                    if button(i > 0, &icons::UP, format!("Move step {} up", i + 1)) {
+                        moved = Some((i, i - 1));
                     }
                 });
             });
+            for (name, value) in &mut step.args {
+                ui.horizontal(|ui| {
+                    let label = RichText::new(name.replace('_', " ")).size(12.5);
+                    let label = egui::Label::new(label.color(theme::dim())).truncate();
+                    let label = ui.add_sized([96.0, 22.0], label);
+                    let field = egui::TextEdit::singleline(value)
+                        .id_salt(salt.with((i, name.as_str())))
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace);
+                    ui.add(field).labelled_by(label.id);
+                });
+            }
+        });
     }
     if let Some((from, to)) = moved {
         steps.swap(from, to);

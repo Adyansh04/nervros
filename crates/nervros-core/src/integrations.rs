@@ -64,6 +64,15 @@ pub trait Integration: Send + Sync + std::fmt::Debug {
         std::collections::BTreeMap::new()
     }
 
+    /// The joints an arm of its stack has at a named pose, rad or m, for a plan's preview.
+    async fn pose_joints(
+        &self,
+        _arm: &str,
+        _pose: &str,
+    ) -> Option<std::collections::BTreeMap<String, f64>> {
+        None
+    }
+
     /// How well each hand of its stack gets to a point, for the plan check.
     async fn reach(&self) -> Option<crate::mission::ReachFn> {
         None
@@ -653,6 +662,19 @@ impl crate::mission::Arms for Integrations {
     async fn arm_poses(&self) -> std::collections::BTreeMap<String, String> {
         let all = futures::future::join_all(self.all.iter().map(|i| i.arm_poses())).await;
         all.into_iter().flatten().collect()
+    }
+
+    async fn pose_joints(
+        &self,
+        arm: &str,
+        pose: &str,
+    ) -> Option<std::collections::BTreeMap<String, f64>> {
+        for stack in &self.all {
+            if let Some(joints) = stack.pose_joints(arm, pose).await {
+                return Some(joints);
+            }
+        }
+        None
     }
 
     async fn reach(&self) -> Option<crate::mission::ReachFn> {

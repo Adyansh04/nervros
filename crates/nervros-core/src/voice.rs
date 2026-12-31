@@ -5,12 +5,12 @@
 //! service switches listening on and off, and the words arrive as `hri_msgs/msg/LiveSpeech`. Any
 //! speech node with that pair works; `nervros-speech` is one.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
-use nervros_ros::{RobotPort, RosError, lock};
+use nervros_ros::{RobotPort, RosError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -64,7 +64,7 @@ pub struct Voice {
     robot: Arc<dyn RobotPort>,
     config: VoiceConfig,
     /// The words, followed from the press: a follow begun at the release could miss them.
-    words: Mutex<Option<BoxStream<'static, Result<Value, RosError>>>>,
+    words: tokio::sync::Mutex<Option<BoxStream<'static, Result<Value, RosError>>>>,
 }
 
 impl std::fmt::Debug for Voice {
@@ -82,7 +82,7 @@ impl Voice {
         Self {
             robot,
             config,
-            words: Mutex::default(),
+            words: tokio::sync::Mutex::default(),
         }
     }
 
@@ -96,8 +96,23 @@ impl Voice {
             .robot
             .messages(&self.config.transcript_topic, LIVE_SPEECH)
             .await?;
-        *lock(&self.words) = Some(words);
+        *self.words.lock().await = Some(words);
         self.switch(true).await
+    }
+
+    /// All the words so far, each time a node that tells them while it listens has more; waits
+    /// for good with one that does not. Dropped half way, it loses none.
+    pub async fn so_far(&self) -> String {
+        let mut words = self.words.lock().await;
+        if let Some(words) = words.as_mut() {
+            while let Some(Ok(message)) = words.next().await {
+                let text = message["incremental"].as_str().unwrap_or_default().trim();
+                if !text.is_empty() {
+                    return text.to_owned();
+                }
+            }
+        }
+        std::future::pending().await
     }
 
     /// Switches listening off and returns the words heard since [`Voice::listen`].
@@ -106,7 +121,7 @@ impl Voice {
     ///
     /// The node could not be reached, heard no speech, or its words never arrived.
     pub async fn hear(&self) -> Result<String, VoiceError> {
-        let words = lock(&self.words).take();
+        let words = self.words.lock().await.take();
         self.switch(false).await?;
         let lost = || VoiceError::Lost(self.config.transcript_topic.clone());
         let mut words = words.ok_or_else(lost)?;

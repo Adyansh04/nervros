@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::theme;
 use nervros_core::session::Event;
 use nervros_core::tools::ImageArtifact;
 use nervros_core::vision::SnapshotStore;
 use rerun::external::egui::{self, RichText};
-use rerun::external::re_ui::{UiExt as _, icons};
+
+use crate::{icons, kit, theme};
 
 /// The longest edge kept: more is slower to send and no clearer to a vision model.
 const EDGE_PX: u32 = 1280;
@@ -27,6 +27,8 @@ struct Attached {
     id: String,
     texture: egui::TextureHandle,
     artifact: ImageArtifact,
+    /// What the message says of it beside its id.
+    about: Option<String>,
 }
 
 /// The images waiting to go with the next message.
@@ -108,6 +110,17 @@ impl Attachments {
         }
     }
 
+    /// Attaches a picture the window made, with what the message says of it.
+    pub fn add(&mut self, ctx: &egui::Context, picture: &image::DynamicImage, about: String) {
+        match attach(ctx, &self.snapshots, picture) {
+            Ok(attached) => self.waiting.push(Attached {
+                about: Some(about),
+                ..attached
+            }),
+            Err(e) => self.problem = Some(e),
+        }
+    }
+
     /// Reads an image with `read` and attaches it, off the UI thread; refused while as many are
     /// being read as may be.
     fn start(
@@ -148,11 +161,8 @@ impl Attachments {
                         .max_height(40.0)
                         .corner_radius(4),
                 );
-                ui.label(RichText::new(&a.id).small().color(theme::DIM));
-                if ui
-                    .small_icon_button(&icons::CLOSE_SMALL, "Remove this image")
-                    .clicked()
-                {
+                ui.label(RichText::new(&a.id).small().color(theme::dim()));
+                if kit::icon_button(ui, &icons::BAD, "Remove this image").clicked() {
                     dropped = Some(i);
                 }
             }
@@ -161,7 +171,7 @@ impl Attachments {
             self.waiting.remove(i);
         }
         if let Some(problem) = &self.problem {
-            ui.label(RichText::new(problem).small().color(theme::WARN));
+            ui.label(RichText::new(problem).small().color(theme::warn()));
         }
         ui.add_space(4.0);
     }
@@ -175,7 +185,10 @@ impl Attachments {
         let names: Vec<String> = self
             .waiting
             .iter()
-            .map(|a| format!("[image {}]", a.id))
+            .map(|a| match &a.about {
+                Some(about) => format!("[image {}, {about}]", a.id),
+                None => format!("[image {}]", a.id),
+            })
             .collect();
         let events = self
             .waiting
@@ -215,6 +228,7 @@ fn attach(
         id,
         texture,
         artifact,
+        about: None,
     })
 }
 
@@ -237,6 +251,12 @@ mod tests {
         assert_eq!((kept.image.width, kept.image.height), (1280, 720));
         assert!(matches!(&events[..], [Event::Snapshot { id, .. }] if id == "s1"));
         assert_eq!(attached.send("again").0, "again", "sent once");
+        let small = image::DynamicImage::new_rgb8(64, 64);
+        attached.add(&ctx, &small, "drawn around x 1 to 9".to_owned());
+        assert_eq!(
+            attached.send("This one").0,
+            "This one [image s2, drawn around x 1 to 9]"
+        );
     }
 
     #[test]

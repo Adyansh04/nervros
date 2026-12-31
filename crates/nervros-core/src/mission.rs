@@ -374,6 +374,13 @@ pub trait Arms: Send + Sync {
     /// The named pose each arm group is at; an arm between poses is left out.
     async fn arm_poses(&self) -> std::collections::BTreeMap<String, String>;
 
+    /// The joints an arm has at one of its named poses, rad or m; none when nobody knows it.
+    async fn pose_joints(
+        &self,
+        arm: &str,
+        pose: &str,
+    ) -> Option<std::collections::BTreeMap<String, f64>>;
+
     /// How well each hand gets to a point, the robot standing as it does now; none when nothing
     /// models its arms.
     async fn reach(&self) -> Option<ReachFn>;

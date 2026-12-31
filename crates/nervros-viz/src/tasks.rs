@@ -1,11 +1,9 @@
-//! The sampling tasks: the robot and its model, the scan, the cameras and detections, and plots.
+//! The sampling tasks: the robot and its model, the cameras and detections, and plots.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt as _;
 use nervros_core::profile::TopicRef;
 use nervros_ros::image::encode_jpeg;
 use nervros_ros::{RobotPort, Transform};
@@ -13,110 +11,70 @@ use rerun::RecordingStream;
 use serde_json::{Value, json};
 use tokio::time::{MissedTickBehavior, interval};
 
-use crate::layers::Markers;
+use crate::cdr::Val;
+use crate::draw::markers::Scene;
+use crate::draw::pictures::pinhole;
+use crate::draw::robots::read_urdf;
+use crate::draw::{Canvas, Draw as _};
 use crate::objects::object_colour;
+use crate::signals::{Group, Signals};
 use crate::spawner::{Layer, to_map};
 use crate::{
     CAMERA_PERIOD, CAMERA_QUALITY, FOLLOW_PATH, LOST_MARK, MODEL_PATH, POSE_PERIOD, ROBOT_FRAME,
-    ROBOT_MARK, SCAN_PERIOD, SLOW_PERIOD, TOPIC_WAIT, f32s, layers, put, put_static,
+    ROBOT_MARK, SLOW_PERIOD, TOPIC_WAIT, f32s, put, put_static,
 };
 
-/// A laser scan as points in the map, redrawn as scans arrive.
-pub(super) async fn scan(
-    rec: RecordingStream,
-    robot: Arc<dyn RobotPort>,
-    topic: String,
-    map: String,
-    layer: Layer,
-    (r, g, b): (u8, u8, u8),
-) {
-    let mut tick = interval(SCAN_PERIOD);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let (mut last, mut drawn): (Option<Arc<Value>>, bool) = (None, false);
-    loop {
-        tick.tick().await;
-        if !layer.shown() {
-            if drawn {
-                layer.clear(&rec);
-                drawn = false;
-            }
-            continue;
-        }
-        let Ok(msg) = robot
-            .latest_shared(&topic, "sensor_msgs/msg/LaserScan", TOPIC_WAIT)
-            .await
-        else {
-            continue;
-        };
-        // The pointer, not the stamp: a driver or a paused sim clock may leave the stamp alone.
-        if drawn && last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &msg)) {
-            continue;
-        }
-        let frame = msg["header"]["frame_id"].as_str().unwrap_or_default();
-        let Ok(to_map) = robot.transform(&map, frame) else {
-            continue;
-        };
-        put_static(
-            &rec,
-            &layer.path,
-            &rerun::Points3D::new(layers::scan_points(&msg, &to_map))
-                .with_radii([0.025])
-                .with_colors([rerun::Color::from_rgb(r, g, b)]),
-        );
-        (last, drawn) = (Some(msg), true);
-    }
-}
-
-/// MoveIt's planning scene while its layer shows: the obstacles the arms plan around.
+/// MoveIt's planning scene while its layer shows: the obstacles the arms plan around, and what
+/// the robot holds.
 pub(super) async fn arm_scene(
     rec: RecordingStream,
     robot: Arc<dyn RobotPort>,
     (service, map): (String, String),
     layer: Layer,
 ) {
-    // `PlanningSceneComponents`: the world's object names and geometry.
-    const WORLD_OBJECTS: u64 = 8 | 16;
+    // `PlanningSceneComponents`: what is held, the world's objects by name and shape, and their
+    // colours.
+    const OBJECTS: u64 = 4 | 8 | 16 | 512;
     // Each call serialises every collision object through `move_group`: a slow period.
     let mut tick = interval(SLOW_PERIOD);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut drawn = BTreeSet::new();
-    let mut last: Option<Vec<Value>> = None;
+    let mut scene = Scene::new();
+    let mut last: Option<Value> = None;
     loop {
         tick.tick().await;
         if !layer.shown() {
-            last = None;
-            if !drawn.is_empty() {
+            if last.take().is_some() {
                 layer.clear(&rec);
-                drawn.clear();
+                scene.cleared();
             }
             continue;
         }
-        let Ok(scene) = robot
+        let answer = robot
             .call(
                 &service,
                 "moveit_msgs/srv/GetPlanningScene",
-                json!({"components": {"components": WORLD_OBJECTS}}),
+                json!({"components": {"components": OBJECTS}}),
                 TOPIC_WAIT,
             )
-            .await
-        else {
-            continue;
+            .await;
+        let new = match answer {
+            Ok(mut answer) => answer["scene"].take(),
+            Err(_) => continue,
         };
-        let objects = scene["scene"]["world"]["collision_objects"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice);
-        if last.as_deref() == Some(objects) {
+        if last.as_ref() == Some(&new) {
             continue;
         }
-        let placed = layers::draw_scene(
-            &rec,
-            &layer.path,
-            objects,
-            |frame| robot.transform(&map, frame).ok(),
-            &mut drawn,
-        );
-        // A scene with an object not yet placed is drawn again at the next call.
-        last = placed.then(|| objects.to_vec());
+        let place = |frame: &str| to_map(robot.as_ref(), &map, frame);
+        let on = Canvas {
+            rec: &rec,
+            path: &layer.path,
+            place: &place,
+            keeps: layer.keeps,
+            placed: std::cell::RefCell::new(None),
+        };
+        scene.update(&Val::from(&new), true);
+        // A scene with an object not placed yet is drawn again at the next call.
+        last = scene.show(&on).is_ok().then_some(new);
     }
 }
 
@@ -193,7 +151,7 @@ fn outline(mask: &[u8], (x0, y0, w, h): (u32, u32, u32, u32)) -> Vec<[f32; 2]> {
     points
 }
 
-pub(super) fn moved(a: &Transform, b: &Transform) -> bool {
+pub(crate) fn moved(a: &Transform, b: &Transform) -> bool {
     apart(a, b, 0.005, 0.002)
 }
 
@@ -209,8 +167,8 @@ fn apart(a: &Transform, b: &Transform, metres: f64, radians: f64) -> bool {
 pub(super) async fn pose(
     rec: RecordingStream,
     robot: Arc<dyn RobotPort>,
-    map: String,
-    base: String,
+    (map, base): (String, String),
+    signals: Arc<Signals>,
 ) {
     // A ring on the floor and an arrow the way it faces, in one bright colour: in a view framed
     // on the whole map the model alone is a few pixels tall.
@@ -229,8 +187,9 @@ pub(super) async fn pose(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last: Option<Transform> = None;
     let mut adrift = false;
+    let (mut pace, mut ticks) = (Pace::default(), 0u32);
     loop {
-        tick.tick().await;
+        let now = tick.tick().await;
         // The port refuses a chain with a link gone stale: the robot drawn is where it was, so
         // its mark goes grey until it is placed again.
         let Ok(t) = robot.transform(&map, &base) else {
@@ -243,6 +202,15 @@ pub(super) async fn pose(
         if adrift {
             adrift = false;
             mark(&rec, ROBOT_MARK);
+        }
+        // Each other tick is enough for a plot, and evens out how poses come.
+        ticks = ticks.wrapping_add(1);
+        let (x, y, yaw) = t.planar();
+        if ticks.is_multiple_of(2)
+            && let Some((speed, turn)) = pace.take(now, [x, y, yaw])
+        {
+            signals.push(Group::Robot, "Speed", "m/s", speed);
+            signals.push(Group::Robot, "Turning", "°/s", turn);
         }
         if last.as_ref().is_some_and(|l| !moved(l, &t)) {
             continue;
@@ -299,7 +267,7 @@ pub(super) struct ModelFrame {
 /// The URDF's text with one `<material>` per `<visual>`, the first. Exporters write one per mesh
 /// colour, which the format does not allow and its reader refuses, while `RViz` and
 /// `robot_state_publisher` take the first.
-fn first_material_per_visual(urdf: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn first_material_per_visual(urdf: &str) -> std::borrow::Cow<'_, str> {
     if !urdf.contains("<material") {
         return std::borrow::Cow::Borrowed(urdf);
     }
@@ -343,24 +311,17 @@ fn keep_first_material(visual: &str) -> String {
 }
 
 /// Sends the robot's model from its URDF, geometry and joints at rest, all static, and returns the
-/// frames TF moves.
+/// frames TF moves. `dir` is the folder its meshes are named from.
 pub(super) fn load_model(
     rec: &RecordingStream,
-    urdf: &Path,
+    (text, dir): (&str, Option<PathBuf>),
     base: &str,
 ) -> Result<Vec<ModelFrame>, String> {
     use rerun::external::re_importer::UrdfTree;
-    use rerun::external::urdf_rs::{self, JointType};
-    let text = std::fs::read_to_string(urdf).map_err(|e| e.to_string())?;
-    let description =
-        urdf_rs::read_from_string(&first_material_per_visual(&text)).map_err(|e| e.to_string())?;
-    let tree = UrdfTree::new(
-        description,
-        urdf.parent().map(Path::to_path_buf),
-        Some(MODEL_PATH.into()),
-    )
-    .map_err(|e| e.to_string())?
-    .with_static_transform_entity(format!("{MODEL_PATH}/rest"));
+    use rerun::external::urdf_rs::JointType;
+    let tree = UrdfTree::new(read_urdf(text)?, dir, Some(MODEL_PATH.into()))
+        .map_err(|e| e.to_string())?
+        .with_static_transform_entity(format!("{MODEL_PATH}/rest"));
     tree.emit(
         &mut |chunk| rec.send_chunk(chunk),
         &rerun::TimePoint::default(),
@@ -383,47 +344,86 @@ pub(super) fn load_model(
     Ok(std::iter::once(root).chain(joints).collect())
 }
 
+/// Where a robot says what it is, when the profile names no URDF.
+const DESCRIPTION: &str = "/robot_description";
+
+/// The robot's URDF and the folder its meshes are named from: the profile's file, else what the
+/// robot itself says.
+pub(super) async fn description(
+    robot: &dyn RobotPort,
+    file: Option<&PathBuf>,
+) -> Result<(String, Option<PathBuf>), String> {
+    if let Some(file) = file {
+        let text = tokio::fs::read_to_string(file).await;
+        let dir = file.parent().map(Path::to_path_buf);
+        return text
+            .map(|t| (t, dir))
+            .map_err(|e| format!("{}: {e}", file.display()));
+    }
+    let said = robot
+        .latest(DESCRIPTION, "std_msgs/msg/String", TOPIC_WAIT)
+        .await;
+    match said.as_ref().ok().and_then(|m| m["data"].as_str()) {
+        Some(text) => Ok((text.to_owned(), None)),
+        None => Err(format!("no URDF in the profile, and none on {DESCRIPTION}")),
+    }
+}
+
 /// The robot's model, posed by TF as often as the robot's pose is drawn; hidden, it is cleared,
-/// and loaded again when shown, after a failed load too.
+/// and loaded again when shown. One that did not load is tried again now and then.
 pub(super) async fn robot_model(
     rec: RecordingStream,
     robot: Arc<dyn RobotPort>,
-    urdf: PathBuf,
+    file: Option<PathBuf>,
     base: String,
     layer: Layer,
 ) {
+    const AGAIN: Duration = Duration::from_secs(10);
     let mut frames: Option<Vec<ModelFrame>> = None;
-    let mut failed = false;
+    let mut failed: Option<tokio::time::Instant> = None;
     let mut last = Vec::new();
     let mut tick = interval(POSE_PERIOD);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
         if !layer.shown() {
-            failed = false;
+            failed = None;
             if frames.take().is_some() {
                 layer.clear(&rec);
             }
             continue;
         }
-        if failed {
+        if failed.is_some_and(|at| at.elapsed() < AGAIN) {
             continue;
         }
         let model = if let Some(model) = &frames {
             model
         } else {
-            let (sender, urdf, base) = (rec.clone(), urdf.clone(), base.clone());
-            match tokio::task::spawn_blocking(move || load_model(&sender, &urdf, &base)).await {
-                Ok(Ok(model)) => {
+            let (sender, base) = (rec.clone(), base.clone());
+            let loaded = match description(robot.as_ref(), file.as_ref()).await {
+                Ok((text, dir)) => {
+                    let load = move || load_model(&sender, (&text, dir), &base);
+                    match tokio::task::spawn_blocking(load).await {
+                        Ok(loaded) => loaded,
+                        Err(_) => return,
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            match loaded {
+                Ok(model) => {
+                    layer.tell(None);
                     last = vec![None; model.len()];
                     frames.insert(model)
                 }
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "the viewer shows no robot model");
-                    failed = true;
+                Err(e) => {
+                    if failed.is_none() {
+                        tracing::warn!(error = %e, "the viewer shows no robot model");
+                    }
+                    layer.tell(Some(e));
+                    failed = Some(tokio::time::Instant::now());
                     continue;
                 }
-                Err(_) => return,
             }
         };
         pose_model(&rec, robot.as_ref(), model, &mut last);
@@ -516,7 +516,7 @@ pub(super) async fn camera(
             if !pinhole_drawn && lens_at.is_none_or(|t| t.elapsed() >= SLOW_PERIOD) {
                 lens_at = Some(tokio::time::Instant::now());
                 if let Ok(msg) = robot.latest(&info.topic, &info.msg_type, TOPIC_WAIT).await
-                    && let Some(pinhole) = pinhole(&msg)
+                    && let Some(pinhole) = pinhole(&Val::from(&msg))
                 {
                     put_static(&rec, path, &pinhole);
                     pinhole_drawn = true;
@@ -534,27 +534,6 @@ pub(super) async fn camera(
             put(&rec, path, &rerun::EncodedImage::from_file_contents(bytes));
         }
     }
-}
-
-/// The lens of a `sensor_msgs/msg/CameraInfo`: focal lengths and principal point from `k`.
-pub(super) fn pinhole(msg: &Value) -> Option<rerun::Pinhole> {
-    let k: Vec<f64> = msg["k"]
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_f64)
-        .collect();
-    let (w, h) = (msg["width"].as_u64()?, msg["height"].as_u64()?);
-    if k.len() != 9 || k[0] <= 0.0 || w == 0 || h == 0 {
-        return None;
-    }
-    #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
-    let size = [w as f32, h as f32];
-    let [fx, fy, cx, cy] = f32s([k[0], k[4], k[2], k[5]]);
-    Some(
-        rerun::Pinhole::from_focal_length_and_resolution([fx, fy], size)
-            .with_principal_point([cx, cy])
-            .with_image_plane_distance(0.4),
-    )
 }
 
 /// Draws one topic's message under the layer's entity path; objects keep state between calls.
@@ -610,8 +589,14 @@ pub(super) async fn sample(
     let mut last: Option<Arc<Value>> = None;
     let mut heard: Option<Heard> = None;
     let place = |frame: &str| robot.transform(map.as_ref()?, frame).ok();
+    let mut plain = layer.layers.without_ids();
     loop {
         tick.tick().await;
+        // The same message, but its labels with or without their ids.
+        if layer.layers.without_ids() != plain {
+            plain = !plain;
+            last = None;
+        }
         if !layer.shown() {
             if last.take().is_some() {
                 layer.clear(&rec);
@@ -665,94 +650,17 @@ pub(super) async fn sample(
     }
 }
 
-/// Follows a marker topic message by message, since markers add and delete by increments and a
-/// sampled topic loses what came between two samples; draws what it holds at most every
-/// `period` while the layer is shown, and ends each marker's lifetime.
-pub(super) async fn markers(
-    rec: RecordingStream,
-    robot: Arc<dyn RobotPort>,
-    topic: TopicRef,
-    period: Duration,
-    layer: Layer,
-    (namespaces, map): (Vec<String>, String),
-) {
-    let mut model = Markers::default();
-    let mut tick = interval(period);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut messages = None;
-    let (mut changed, mut shown) = (false, false);
-    loop {
-        if messages.is_none() {
-            messages = robot.messages(&topic.topic, &topic.msg_type).await.ok();
-        }
-        let got = tokio::select! {
-            got = async {
-                match messages.as_mut() {
-                    Some(m) => m.next().await,
-                    None => std::future::pending().await,
-                }
-            } => Some(got),
-            _ = tick.tick() => None,
-        };
-        match got {
-            Some(Some(Ok(msg))) => {
-                model.take(&layer.path, &msg, &namespaces, std::time::Instant::now());
-                changed = true;
-                continue;
-            }
-            Some(Some(Err(_))) => continue,
-            // The subscription ended: made again after the next tick, not at once.
-            Some(None) => {
-                messages = None;
-                tick.tick().await;
-            }
-            None => {}
-        }
-        changed |= model.expire(std::time::Instant::now());
-        if !layer.shown() {
-            if shown {
-                layer.clear(&rec);
-                model.cleared();
-                shown = false;
-            }
-            continue;
-        }
-        if !shown {
-            shown = true;
-            changed = true;
-        }
-        if !changed {
-            continue;
-        }
-        let (r, place_robot, place_map) = (rec.clone(), Arc::clone(&robot), map.clone());
-        let job = tokio::task::spawn_blocking(move || {
-            let mut model = model;
-            let place = |frame: &str| to_map(place_robot.as_ref(), &place_map, frame);
-            let placed = model.draw(&r, &place);
-            (model, placed)
-        })
-        .await;
-        let Ok((back, placed)) = job else {
-            return;
-        };
-        model = back;
-        // A frame TF could not place yet is tried again at the next tick.
-        changed = !placed;
-    }
-}
-
-/// Draws one number from a topic's messages over `for_s` seconds; `source` is the topic, its
-/// type and the field.
+/// Keeps one number from a topic's messages for the plots, over `for_s` seconds; `source` is the
+/// topic, its type and the field.
 pub(super) fn plot(
-    rec: &RecordingStream,
+    signals: &Arc<Signals>,
     robot: &Arc<dyn RobotPort>,
     name: &str,
     (topic, ty, field): (&str, &str, &str),
     for_s: u64,
 ) -> impl Future<Output = ()> + Send + 'static {
-    let path = format!("plots/{}", layers::slug(name));
-    put_static(rec, &path, &rerun::SeriesLines::new().with_names([name]));
-    let (rec, robot) = (rec.clone(), Arc::clone(robot));
+    signals.forget(Group::Asked, name);
+    let (signals, robot, name) = (Arc::clone(signals), Arc::clone(robot), name.to_owned());
     let (topic, ty, field) = (topic.to_owned(), ty.to_owned(), field.to_owned());
     let until = tokio::time::Instant::now() + Duration::from_secs(for_s);
     async move {
@@ -764,15 +672,81 @@ pub(super) fn plot(
             let Ok(msg) = robot.latest_shared(&topic, &ty, TOPIC_WAIT).await else {
                 continue;
             };
-            // The newest message stays until the next arrives: draw each once.
+            // The newest message stays until the next arrives: keep each once.
             if !last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &msg)) {
                 let value = nervros_core::watch::field(&msg, &field).and_then(Value::as_f64);
                 if let Some(v) = value {
-                    put(&rec, &path, &rerun::Scalars::single(v));
+                    signals.push(Group::Asked, &name, "", v);
                 }
                 last = Some(msg);
             }
         }
+    }
+}
+
+/// How often a camera sends, counted each second, for the plots.
+pub(super) async fn camera_rate(
+    robot: Arc<dyn RobotPort>,
+    (name, topic): (String, String),
+    signals: Arc<Signals>,
+) {
+    let label = format!("{name} camera");
+    let mut second = interval(Duration::from_secs(1));
+    second.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut frames = None;
+    let mut count = 0u32;
+    loop {
+        if frames.is_none() {
+            frames = robot.frames(&topic).ok();
+        }
+        tokio::select! {
+            _ = second.tick() => {
+                signals.push(Group::Robot, &label, "Hz", f64::from(std::mem::take(&mut count)));
+            }
+            came = async {
+                match frames.as_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if came {
+                    count += 1;
+                } else {
+                    // The port dropped it: subscribed again after the next second.
+                    frames = None;
+                    second.tick().await;
+                }
+            }
+        }
+    }
+}
+
+/// How fast the base moves and turns, from one pose to the next, smoothed over a few.
+#[derive(Debug, Default)]
+struct Pace {
+    last: Option<(tokio::time::Instant, [f64; 3])>,
+    speed: f64,
+    turn: f64,
+}
+
+impl Pace {
+    /// How much of a new reading counts.
+    const NEW: f64 = 0.35;
+
+    /// Takes the pose `[x, y, yaw]` now; metres and degrees a second.
+    fn take(&mut self, now: tokio::time::Instant, at: [f64; 3]) -> Option<(f64, f64)> {
+        let (before, was) = self.last.replace((now, at))?;
+        let dt = now.duration_since(before).as_secs_f64();
+        if dt <= 0.0 {
+            return None;
+        }
+        let speed = (at[0] - was[0]).hypot(at[1] - was[1]) / dt;
+        let around = std::f64::consts::TAU;
+        let turned = (at[2] - was[2] + std::f64::consts::PI).rem_euclid(around);
+        let turn = (turned - std::f64::consts::PI).to_degrees() / dt;
+        self.speed += Self::NEW * (speed - self.speed);
+        self.turn += Self::NEW * (turn - self.turn);
+        Some((self.speed, self.turn))
     }
 }
 

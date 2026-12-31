@@ -18,32 +18,47 @@ use nervros_ros::lock;
 use rerun::external::egui::{self, Color32, Frame, Key, Margin, Modifiers, RichText};
 use rerun::external::re_log_channel::LogReceiver;
 use rerun::external::re_sdk_types::blueprint::components::PanelState;
-use rerun::external::re_ui::{CommandPalette, ReButton};
+use rerun::external::re_ui::Icon;
 use rerun::external::re_viewer::SystemCommandSender as _;
 use rerun::external::re_viewer::external::re_log_types::{TimeReal, TimelineName};
 use rerun::external::re_viewer::external::re_viewer_context::TimeControlCommand;
-use rerun::external::{eframe, re_memory, re_viewer};
+use rerun::external::{eframe, re_memory, re_viewer, re_viewer_context};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use crate::call::{Call, Caller};
 use crate::chat::{Action, Chat};
+use crate::kit::{self, Tone};
 use crate::palette::{self, Cmd};
-use crate::theme;
+use crate::settings::Keeper;
 use crate::toasts::{Kind, Toasts};
+use crate::{icons, theme};
 
 mod agent_tab;
 mod bars;
 mod composer;
 mod dock;
 mod events;
+mod framing;
+mod keys;
 mod live;
+mod looks;
+mod mention;
+mod pointing;
+mod robots;
+mod screens;
+mod strip;
+mod view_menu;
+
+pub(crate) use strip::Tab as StripTab;
+pub(crate) use view_menu::Turn;
 mod world;
 
 use live::watch;
 
 const COMPOSER: &str = "nervros_composer";
-/// The top bar's height in points: its 30-point buttons and the frame's margins.
-const TOP_BAR_HEIGHT: f32 = 48.0;
+/// The top bar's height in points: its boxes and the frame's margins.
+const TOP_BAR_HEIGHT: f32 = 62.0;
 const STOP_HINT: &str = "Halts the mission and cancels every goal; the hands keep their grip. \
                          The e-stop on the robot's remote is the real emergency stop.";
 
@@ -60,21 +75,25 @@ struct Live {
     /// Topics in the graph, once read.
     pub topics: Option<usize>,
     /// The executor's last `RobotState`.
-    pub executor: Option<Value>,
+    pub executor: Option<Arc<Value>>,
     /// The last connection check.
     pub checks: Option<Vec<Check>>,
     /// The world model's last rooms message.
-    pub rooms: Option<Value>,
+    pub rooms: Option<Arc<Value>>,
     /// How many objects the world model holds.
     pub objects: Option<usize>,
     /// Each object's name, or its label, by id.
-    pub object_names: HashMap<String, String>,
+    pub object_names: Arc<HashMap<String, String>>,
+    /// The names of objects and rooms by id.
+    pub names: Arc<HashMap<String, String>>,
+    /// The world model's objects.
+    pub things: Arc<[live::Thing]>,
     /// Where the robot stands on the map.
     pub pose: Option<crate::robot::Pose>,
     /// The robot's battery, when the profile names its topic.
-    pub battery: Option<Value>,
+    pub battery: Option<Arc<Value>>,
     /// Its motor diagnostics, when the profile names their topic.
-    pub motors: Option<Value>,
+    pub motors: Option<Arc<Value>>,
     /// A self-description is being drafted.
     pub drafting: bool,
     /// The last draft and where it was saved, or why none came.
@@ -110,14 +129,27 @@ impl Picked {
     }
 }
 
+/// The view something was clicked in, by its name.
+fn view(item: &re_viewer::SelectionChangeItem) -> Option<&str> {
+    match item {
+        re_viewer::SelectionChangeItem::Entity { view_name, .. } => view_name.as_deref(),
+        re_viewer::SelectionChangeItem::View { view_name, .. } => Some(view_name),
+        re_viewer::SelectionChangeItem::Container { .. } => None,
+    }
+}
+
 /// The viewer's selection handler: a click on a verdict pin leaves its number in `pin`, so its
 /// review page opens; any other click leaves what the agent can act on in `picked`.
 fn on_select(
     picked: Rc<RefCell<Option<Picked>>>,
     pin: Rc<RefCell<Option<usize>>>,
+    (lit, camera): (Rc<std::cell::Cell<bool>>, Rc<std::cell::Cell<bool>>),
 ) -> Rc<dyn Fn(re_viewer::ViewerEvent)> {
     Rc::new(move |event: re_viewer::ViewerEvent| {
         if let re_viewer::ViewerEventKind::SelectionChange { items } = &event.kind {
+            if lit.take() {
+                return;
+            }
             let clicked = || {
                 items.iter().filter_map(|item| match item {
                     re_viewer::SelectionChangeItem::Entity {
@@ -128,6 +160,7 @@ fn on_select(
                     _ => None,
                 })
             };
+            camera.set(items.iter().filter_map(view).any(nervros_viz::is_picture));
             if let Some(k) = clicked().find_map(|(path, _)| crate::review::pin_number(&path)) {
                 *pin.borrow_mut() = Some(k);
                 return;
@@ -140,7 +173,7 @@ fn on_select(
 /// Shared between the window and the tasks that fill it.
 type SharedLive = Arc<Mutex<Live>>;
 
-/// The side panel's tabs.
+/// The right side's tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tab {
     Mission,
@@ -154,24 +187,44 @@ pub(crate) enum Tab {
     Agent,
     Doctor,
     Review,
+    Editor,
 }
 
 impl Tab {
-    /// In the order the tab bar shows them: what runs now first, the robot's world next, the
+    /// In the order the grid shows them: what runs now first, the robot's world next, the
     /// records and the agent's own state last.
-    const ALL: [(Self, &'static str); 11] = [
-        (Self::Mission, "Mission"),
-        (Self::Tree, "Tree"),
-        (Self::Approvals, "Approvals"),
-        (Self::World, "World"),
-        (Self::Robot, "Robot"),
-        (Self::Layers, "Layers"),
-        (Self::Library, "Library"),
-        (Self::Events, "Events"),
-        (Self::Agent, "Agent"),
-        (Self::Doctor, "Doctor"),
-        (Self::Review, "Review"),
+    const ALL: [Self; 12] = [
+        Self::Mission,
+        Self::Tree,
+        Self::Approvals,
+        Self::World,
+        Self::Robot,
+        Self::Layers,
+        Self::Library,
+        Self::Events,
+        Self::Agent,
+        Self::Doctor,
+        Self::Review,
+        Self::Editor,
     ];
+
+    /// Its name, icon and colour, the same wherever it shows.
+    pub(crate) const fn look(self) -> (&'static str, &'static Icon, Tone) {
+        match self {
+            Self::Mission => ("Mission", &icons::MISSION, Tone::Accent),
+            Self::Tree => ("Tree", &icons::TREE, Tone::Mind),
+            Self::Approvals => ("Approvals", &icons::APPROVALS, Tone::Warn),
+            Self::World => ("World", &icons::WORLD, Tone::Robot),
+            Self::Robot => ("Robot", &icons::ROBOT, Tone::Good),
+            Self::Layers => ("Layers", &icons::LAYERS, Tone::Info),
+            Self::Library => ("Library", &icons::LIBRARY, Tone::Kept),
+            Self::Events => ("Events", &icons::EVENTS, Tone::Plain),
+            Self::Agent => ("Agent", &icons::AGENT, Tone::Mind),
+            Self::Doctor => ("Doctor", &icons::DOCTOR, Tone::Bad),
+            Self::Review => ("Review", &icons::REVIEW, Tone::Warn),
+            Self::Editor => ("Map editor", &icons::EDITOR, Tone::Robot),
+        }
+    }
 }
 
 /// What the embedded viewer shows: the recording's data, the bridge drawing it, whose layers the
@@ -285,7 +338,7 @@ fn close_dialog(ctx: &egui::Context, failed: bool, deadman_s: Option<f64>) -> Op
                 RichText::new("The robot did not confirm the stop")
                     .strong()
                     .size(16.0)
-                    .color(theme::ERROR),
+                    .color(theme::bad()),
             );
         } else {
             ui.label(RichText::new("The robot is at work").strong().size(16.0));
@@ -299,10 +352,10 @@ fn close_dialog(ctx: &egui::Context, failed: bool, deadman_s: Option<f64>) -> Op
             if ui.add(stop).clicked() {
                 choice = Some(CloseChoice::StopAndClose);
             }
-            if ui.add(ReButton::new(close).secondary()).clicked() {
+            if ui.add(kit::quiet(close)).clicked() {
                 choice = Some(CloseChoice::JustClose);
             }
-            if ui.add(ReButton::new("Cancel").ghost()).clicked() {
+            if ui.add(kit::quiet("Cancel")).clicked() {
                 choice = Some(CloseChoice::Cancel);
             }
         });
@@ -311,6 +364,32 @@ fn close_dialog(ctx: &egui::Context, failed: bool, deadman_s: Option<f64>) -> Op
         choice = Some(CloseChoice::Cancel);
     }
     choice
+}
+
+/// A panel's frame: its own surface with rounded corners, `left` and `right` of it left free.
+fn panel_frame(left: i8, right: i8) -> Frame {
+    Frame::new()
+        .fill(theme::pan())
+        .stroke(egui::Stroke::new(1.0, theme::line()))
+        .corner_radius(theme::RADIUS)
+        .outer_margin(Margin {
+            left,
+            right,
+            top: 0,
+            bottom: 0,
+        })
+}
+
+/// Gives the viewer, which draws square, the corners and the edge of the other panels.
+fn round_off(ui: &egui::Ui, area: egui::Rect) {
+    let corners = egui::CornerRadius::same(theme::RADIUS);
+    let painter = ui.painter();
+    // Wide enough to cover the corner a square has past a round one.
+    let around = egui::Stroke::new(5.0, theme::gap());
+    let outside = egui::StrokeKind::Outside;
+    painter.rect_stroke(area, corners, around, outside);
+    let edge = egui::Stroke::new(1.0, theme::line());
+    painter.rect_stroke(area, corners, edge, egui::StrokeKind::Inside);
 }
 
 /// The app.
@@ -346,21 +425,49 @@ pub struct Gui {
     stops_unanswered: u32,
     stop_sent: Option<std::time::Instant>,
     bridge: nervros_viz::Bridge,
-    /// The world editor, when the profile names one; `editing` shows it in place of the viewer.
+    /// The world editor, when the profile names one; its tab shows it in place of the viewer.
     editor: Option<crate::editor::WorldEditor>,
-    editing: bool,
     /// The run and object whose page the 3D view shows beside it, while one is open.
     focused: Option<String>,
     /// Ctrl+K, and the commands it lists.
-    palette: CommandPalette,
+    palette: palette::Palette,
     commands: Vec<palette::Entry>,
     toasts: Toasts,
     /// Moves the viewer's time cursor.
     viewer_commands: re_viewer::CommandSender,
     /// The earlier moment the 3D view is paused at, if it is not following the newest data.
     viewing: Option<SystemTime>,
-    /// How wide the top bar's chips and controls were last frame, which the robot's name leaves.
-    bar_reserved: f32,
+    /// Which of the names offered after an `@` the arrows are at.
+    naming: usize,
+    /// The strip under the views: what it shows, and whether it is there.
+    strip: strip::Tab,
+    strip_open: bool,
+    /// Until when a plot that was asked for keeps the strip from a mission.
+    plots_until: Option<Instant>,
+    /// What the topic list is searched for.
+    topic_search: strip::TopicSearch,
+    looks: looks::Looks,
+    /// When the window opened: the time bar's left end.
+    began: SystemTime,
+    ctx: egui::Context,
+    settings: Keeper,
+    /// Presenter mode: larger, and without ids, costs and logs. Never kept: a window opened for
+    /// work must not open like this.
+    presenting: bool,
+    caller: Caller,
+    /// Set as the window itself selects something in the viewer, which is then no click.
+    lit: Rc<std::cell::Cell<bool>>,
+    /// The last click in the views was on a camera's picture.
+    camera_clicked: Rc<std::cell::Cell<bool>>,
+    /// The picture being drawn on, while something is pointed at.
+    pointing: Option<pointing::Pointing>,
+    screens: screens::Screens,
+    robots: robots::Robots,
+    /// Frames until the 3D view is framed anew, after the panes changed their sizes.
+    reframe: u8,
+    framing: framing::Framing,
+    /// How long the last frames took: all of each, and what of it was the viewer's, ms.
+    frames: bars::Meter,
     /// Driving by hand, when the profile names the executor's teleop.
     drive: Option<crate::robot::Drive>,
     /// Push-to-talk, when the profile names a speech node.
@@ -398,7 +505,8 @@ impl Gui {
             self.focused = paged;
         }
         let mut actions = Vec::new();
-        match (&mut self.editor, self.editing, &mut self.review) {
+        let editing = self.tab == Tab::Editor;
+        match (&mut self.editor, editing, &mut self.review) {
             (_, _, Some(review)) if reviewing && self.focused.is_some() => {
                 // The object on its model across the top, its page scrolling below.
                 let height = ui.available_height();
@@ -418,9 +526,31 @@ impl Gui {
             (Some(editor), true, _) => {
                 egui::CentralPanel::no_frame().show(ui, |ui| editor.canvas(ui));
             }
+            _ if self.pointing.is_some() => self.pointing_view(ui),
             _ => {
-                self.bridge.sized(ui.available_size().into());
+                if self.strip_open {
+                    egui::Panel::bottom("nervros_strip")
+                        .resizable(true)
+                        .default_size(strip::HEIGHT)
+                        .size_range(strip::HEIGHTS)
+                        .show_separator_line(false)
+                        .frame(Frame::new().fill(theme::pan()))
+                        .show(ui, |ui| {
+                            theme::apply(ui);
+                            self.strip(ui);
+                        });
+                } else {
+                    self.bridge.topics.open(false);
+                }
+                let area = ui.available_rect_before_wrap();
+                self.bridge.sized(area.size().into());
+                if !self.bridge.walled() {
+                    self.keep_framed(ui, area);
+                }
+                let began = Instant::now();
                 eframe::App::ui(&mut self.viewer, ui, frame);
+                self.frames.viewer(began.elapsed());
+                self.wall_on_double_click(ui);
             }
         }
         actions
@@ -431,6 +561,7 @@ impl Gui {
     /// # Errors
     ///
     /// The renderer could not be set up.
+    #[expect(clippy::too_many_lines, reason = "each part of the window set up once")]
     pub fn start(
         main_thread: re_viewer::MainThreadToken,
         cc: &eframe::CreationContext<'_>,
@@ -441,6 +572,7 @@ impl Gui {
         log_path: PathBuf,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         re_viewer::customize_eframe_and_setup_renderer(cc)?;
+        theme::install(&cc.egui_ctx);
         let mut startup = re_viewer::StartupOptions {
             hide_welcome_screen: true,
             expect_data_soon: Some(true),
@@ -451,14 +583,19 @@ impl Gui {
         // A click on an object or a room offers what the agent can do with it.
         let picked = Rc::new(RefCell::new(None));
         let pin = Rc::new(RefCell::new(None));
-        startup.on_event = Some(on_select(Rc::clone(&picked), Rc::clone(&pin)));
+        let (lit, camera_clicked) = (Rc::<std::cell::Cell<bool>>::default(), Rc::default());
+        startup.on_event = Some(on_select(
+            Rc::clone(&picked),
+            Rc::clone(&pin),
+            (Rc::clone(&lit), Rc::clone(&camera_clicked)),
+        ));
         // Our own top bar replaces the viewer's, and its side panels stay shut: the app is the
         // interface, and Reset layout brings back any view closed by mistake.
         let panels = &mut startup.panel_state_overrides;
         panels.top = Some(PanelState::Hidden);
         panels.blueprint = Some(PanelState::Collapsed);
         panels.selection = Some(PanelState::Collapsed);
-        panels.time = Some(PanelState::Collapsed);
+        panels.time = Some(PanelState::Hidden);
         let editor = agent.editor.clone().map(|client| {
             crate::editor::WorldEditor::new(client, Arc::clone(&agent.robot), runtime.clone())
         });
@@ -470,6 +607,7 @@ impl Gui {
         if let Some(review) = &mut review {
             review.watch_found(Arc::clone(&agent.robot), &runtime);
         }
+        let handle = runtime.clone();
         let (viewer_commands, receiver) = re_viewer::command_channel();
         let mut viewer = re_viewer::App::with_commands(
             main_thread,
@@ -488,10 +626,34 @@ impl Gui {
         );
         viewer.app_options_mut().memory_limit = feed.memory_limit;
         viewer.add_log_receiver(feed.input);
+        // A test must neither read nor change what the operator's window keeps.
+        let state = (!cfg!(test)).then(nervros_core::app::state_dir);
+        let settings = Keeper::open(state.as_ref().map(|s| s.join("window.json")));
+        let robots = robots::Robots::new(
+            state.as_ref().map(|s| s.join("robots")),
+            &cc.egui_ctx,
+            &handle,
+        );
         let live = Arc::new(Mutex::new(Live::default()));
         let recheck = watch(&agent, &live, &cc.egui_ctx);
         let chat = opening_chat(&agent);
         let agent_snapshots = Arc::clone(&agent.snapshots);
+        for (layer, on) in [
+            (nervros_viz::GHOST_LAYER, settings.now.ghost),
+            (nervros_viz::BESIDE_LAYER, settings.now.beside),
+        ] {
+            feed.bridge.layers.set(layer, on);
+        }
+        for drawn in &settings.now.topics {
+            if feed.bridge.layers.of_topic(&drawn.topic).is_none()
+                && feed.bridge.draw(&drawn.topic, &drawn.msg_type)
+                && !drawn.shown
+            {
+                feed.bridge.draw(&drawn.topic, &drawn.msg_type);
+            }
+        }
+        // The window's keys are its own: the zoom is kept with its settings.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         Ok(Self {
             viewer,
             agent,
@@ -518,14 +680,31 @@ impl Gui {
             stop_sent: None,
             bridge: feed.bridge,
             editor,
-            editing: false,
             focused: None,
-            palette: CommandPalette::default(),
+            palette: palette::Palette::default(),
             commands: palette::entries(),
             toasts: Toasts::default(),
             viewer_commands,
             viewing: None,
-            bar_reserved: 0.0,
+            naming: 0,
+            strip: strip::Tab::Plots,
+            strip_open: true,
+            plots_until: None,
+            topic_search: strip::TopicSearch::default(),
+            looks: looks::Looks::default(),
+            began: SystemTime::now(),
+            ctx: cc.egui_ctx.clone(),
+            settings,
+            presenting: false,
+            caller: Caller::new(state.clone()),
+            lit,
+            camera_clicked,
+            pointing: None,
+            screens: screens::Screens::default(),
+            robots,
+            reframe: 0,
+            framing: framing::Framing::default(),
+            frames: bars::Meter::default(),
             drive,
             talk,
             records: crate::history::History::default(),
@@ -646,7 +825,13 @@ impl Gui {
                             self.chat.end_unheard();
                         }
                     }
+                    self.strip_follows(&e);
+                    if let Event::Snapshot { id, .. } = &e {
+                        let pose = self.live().pose;
+                        self.looks.came(id, pose);
+                    }
                     self.toast(&e);
+                    self.call(&e);
                     self.settle_fix(&e);
                     // Closed only once the robot has answered every stop sent, the last answer
                     // deciding; a failed one asks again.
@@ -779,6 +964,31 @@ impl Gui {
         self.toasts.add(kind, text);
     }
 
+    /// Calls the operator when it waits for them, when something failed, and when a mission is
+    /// done.
+    fn call(&self, e: &Event) {
+        let (why, words) = match e {
+            Event::ApprovalRequested { .. } => {
+                (Call::Waits, "It waits for your approval".to_owned())
+            }
+            Event::Asked { question, .. } => (Call::Waits, question.text.clone()),
+            Event::MissionFinished {
+                outcome, reason, ..
+            } => match outcome {
+                Outcome::Success => (Call::Done, "The mission is done".to_owned()),
+                Outcome::Canceled => return,
+                _ => (Call::Failed, format!("The mission failed: {reason}")),
+            },
+            Event::Alert { alert } if alert.severity != nervros_core::alerts::Severity::Info => {
+                (Call::Failed, format!("{}: {}", alert.name, alert.text))
+            }
+            _ => return,
+        };
+        let now = &self.settings.now;
+        self.caller
+            .call(&self.ctx, why, &words, (now.sound, now.notice));
+    }
+
     /// The bubble appears when the session starts the turn, so a message it turns away shows
     /// only as its notice. A plain order to stop stops the robot without a model, and a `/name`
     /// runs that command instead.
@@ -817,7 +1027,11 @@ impl Gui {
                 return;
             }
         }
-        let (text, shown) = self.attachments.send(text);
+        let picked = self.picked.borrow().clone();
+        let meant = picked
+            .filter(|_| typed)
+            .and_then(|p| pointing::meant(text, &self.picked_name(&p).0));
+        let (text, shown) = self.attachments.send(meant.as_deref().unwrap_or(text));
         let handle = self.agent.session.handle();
         for image in shown {
             handle.emit(image);
@@ -835,27 +1049,28 @@ impl Gui {
         match cmd {
             Cmd::Say(text) => self.say(text, false),
             Cmd::Send(c) => self.send(c),
-            Cmd::Tab(tab) => {
-                self.tab = tab;
-                self.dock_open = true;
-            }
+            Cmd::Tab(tab) => self.open_tab(tab),
             Cmd::Doctor => {
-                self.tab = Tab::Doctor;
-                self.dock_open = true;
+                self.open_tab(Tab::Doctor);
                 self.live().checks = None;
                 let _ = self.recheck.send(());
             }
             Cmd::Dock => self.dock_open = !self.dock_open,
-            Cmd::ResetLayout => self.bridge.reset_layout(),
-            Cmd::Follow => self.bridge.follow(!self.bridge.following()),
+            Cmd::ResetLayout => self.views_back(),
+            Cmd::Follow => self.follow_robot(!self.bridge.following()),
             Cmd::EditWorld => {
+                let to = if self.tab == Tab::Editor {
+                    Tab::World
+                } else {
+                    Tab::Editor
+                };
                 if self.editor.is_some() {
-                    self.editing = !self.editing;
-                    self.tab = Tab::World;
-                    self.dock_open = true;
+                    self.open_tab(to);
                 }
             }
             Cmd::Live => self.follow_live(),
+            Cmd::Turn(turn) => self.turn(turn),
+            Cmd::Strip(tab) => self.open_strip(tab),
             Cmd::Pause(on) => self.pause(on, "chat"),
         }
     }
@@ -871,6 +1086,22 @@ impl Gui {
             TimeControlCommand::SetTime(TimeReal::from(ns)),
         ]);
         self.viewing = Some(at);
+        self.chat.seek(at);
+    }
+
+    /// A double click on a camera's picture shows every camera large, and another the world again.
+    fn wall_on_double_click(&self, ui: &egui::Ui) {
+        let twice = ui.input(|i| {
+            let primary = egui::PointerButton::Primary;
+            i.pointer.button_double_clicked(primary) && i.pointer.interact_pos().is_some()
+        });
+        let over = ui
+            .ctx()
+            .pointer_interact_pos()
+            .is_some_and(|p| ui.max_rect().contains(p));
+        if twice && over && (self.bridge.walled() || self.camera_clicked.get()) {
+            self.bridge.wall(!self.bridge.walled());
+        }
     }
 
     fn follow_live(&mut self) {
@@ -960,10 +1191,18 @@ impl Gui {
         if stop {
             self.send(Command::StopMission);
         }
-        if let Some(n) = tab {
-            self.tab = Tab::ALL[n].0;
-            self.dock_open = true;
+        if let Some(turn) = view_menu::pressed(ctx) {
+            self.turn(turn);
         }
+        if let Some(tab) = tab.and_then(|n| self.tabs().nth(n)) {
+            self.open_tab(tab);
+        }
+    }
+
+    /// Shows a tab, and the right side with it.
+    pub(crate) fn open_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.dock_open = true;
     }
 
     /// Sends `c` to the session, counting a stop of the robot until the robot answers it.
@@ -1004,14 +1243,27 @@ impl Gui {
         let hands = self.agent.profile.hands();
         let held = live.executor.as_ref().and_then(|state| {
             let (hand, obj) = hands.all(state).find(|(_, obj)| !obj.is_empty())?;
-            Some(format!("Stop · {} keeps {obj}", in_words(hand)))
+            Some(format!(
+                "Stop · {} keeps {}",
+                in_words(hand),
+                live.held(&obj)
+            ))
         });
         held.unwrap_or_else(|| "Stop mission".to_owned())
     }
 }
 
 impl eframe::App for Gui {
+    #[expect(clippy::too_many_lines, reason = "the panels in their order")]
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.frames.begin(frame.info().cpu_usage);
+        self.apply_settings(ui.ctx());
+        theme::set_presenting(self.presenting);
+        self.bridge.layers.plain(self.presenting);
+        if self.presenting {
+            let names = Arc::clone(&self.live().names);
+            crate::audience::know(&names);
+        }
         self.drain_events();
         // The stop key first: nothing read in the frame may hold it up.
         self.keys(ui.ctx());
@@ -1022,56 +1274,66 @@ impl eframe::App for Gui {
             self.attachments.take_dropped(ui.ctx());
         }
         self.guard_close(ui.ctx());
-        let edge = egui::Stroke::new(1.0, theme::BORDER);
-        // Exact: a panel grown by one crowded frame, as when a chip arrives before the robot's name
-        // has given way, would never shrink back.
+        ui.painter().rect_filled(ui.max_rect(), 0, theme::gap());
+        // Exact: a panel grown by one crowded frame, as when a box arrives before the others have
+        // given way, would never shrink back.
         egui::Panel::top("nervros_top")
             .exact_size(TOP_BAR_HEIGHT)
+            .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(theme::BAR)
-                    .stroke(edge)
-                    .inner_margin(Margin::symmetric(14, 8)),
+                    .fill(theme::gap())
+                    .inner_margin(Margin::symmetric(theme::GAP + 2, 0)),
             )
             .show(ui, |ui| {
                 theme::apply(ui);
                 self.top_bar(ui);
             });
-        egui::Panel::bottom("nervros_status")
-            .frame(
-                Frame::new()
-                    .fill(theme::BAR)
-                    .stroke(edge)
-                    .inner_margin(Margin::symmetric(14, 5)),
-            )
-            .show(ui, |ui| {
-                theme::apply(ui);
-                self.status_bar(ui, frame);
-            });
-        egui::Panel::left("nervros_chat")
-            .default_size(460.0)
-            .size_range(340.0..=760.0)
-            .frame(
-                Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(16, 0)),
-            )
-            .show(ui, |ui| {
-                theme::apply(ui);
-                self.chat_panel(ui);
-            });
-        if self.dock_open {
-            egui::Panel::right("nervros_dock")
-                .default_size(360.0)
-                .size_range(300.0..=640.0)
+        let others = self.robots.others();
+        self.robots.tell(self.told());
+        if !others.is_empty() {
+            egui::Panel::top("nervros_robots")
+                .exact_size(robots::HEIGHT)
+                .show_separator_line(false)
                 .frame(
                     Frame::new()
-                        .fill(theme::BG)
-                        .inner_margin(Margin::symmetric(14, 0)),
+                        .fill(theme::gap())
+                        .inner_margin(Margin::symmetric(theme::GAP + 2, 0)),
                 )
                 .show(ui, |ui| {
                     theme::apply(ui);
-                    self.dock(ui);
+                    self.robots_strip(ui, &others);
+                });
+        }
+        if self.presenting {
+            // Only the panels' lower edge: what the bar says is for who works with it.
+            egui::Panel::bottom("nervros_status_none")
+                .exact_size(f32::from(theme::GAP))
+                .show_separator_line(false)
+                .frame(Frame::new().fill(theme::gap()))
+                .show(ui, |_| {});
+        } else {
+            self.status(ui);
+        }
+        let half = theme::GAP / 2;
+        egui::Panel::left("nervros_chat")
+            .default_size(436.0)
+            .size_range(340.0..=760.0)
+            .show_separator_line(false)
+            .frame(panel_frame(theme::GAP, half))
+            .show(ui, |ui| {
+                theme::apply(ui);
+                kit::within(ui, |ui| self.chat_panel(ui));
+            });
+        if self.dock_open {
+            egui::Panel::right("nervros_dock")
+                .default_size(440.0)
+                .size_range(340.0..=720.0)
+                .show_separator_line(false)
+                .frame(panel_frame(half, theme::GAP))
+                .show(ui, |ui| {
+                    theme::apply(ui);
+                    kit::within(ui, |ui| self.dock(ui));
                 });
         }
         // An object's review page takes the 3D view's place, as the world editor does.
@@ -1079,7 +1341,22 @@ impl eframe::App for Gui {
             .review
             .as_ref()
             .is_some_and(crate::review::ReviewView::is_open);
-        let actions = self.centre(ui, frame, reviewing);
+        let around = Margin {
+            left: half,
+            right: if self.dock_open { half } else { theme::GAP },
+            top: 0,
+            bottom: 0,
+        };
+        let backing = Frame::new().fill(theme::gap()).inner_margin(around);
+        let actions = egui::CentralPanel::default()
+            .frame(backing)
+            .show(ui, |ui| {
+                let area = ui.max_rect();
+                let actions = self.centre(ui, frame, reviewing);
+                round_off(ui, area);
+                actions
+            })
+            .inner;
         self.act(ui.ctx(), actions);
         let (editor, viewing) = (self.editor.is_some(), self.viewing.is_some());
         let (running, paused) = (self.mission_running(), self.mission_paused());
@@ -1090,14 +1367,15 @@ impl eframe::App for Gui {
             Cmd::Pause(on) => can_pause && running && *on != paused,
             _ => true,
         };
-        let mut provider = palette::Provider {
-            entries: &self.commands,
-            available: &available,
-        };
-        if let Some(cmd) = self.palette.show(ui.ctx(), &mut provider) {
+        let commands = &self.commands;
+        if let Some(cmd) = self.palette.show(ui.ctx(), commands, &available) {
             self.run(cmd);
         }
         self.toasts.show(ui.ctx());
+        self.words_beside();
+        self.screens(ui.ctx());
+        keys::sheet(ui.ctx());
+        self.frames.end();
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -1116,9 +1394,9 @@ mod live_eval;
 #[cfg(test)]
 mod tests {
     use super::composer::{walk_to_point, walk_to_target};
-    use super::world::{layers_view, places_view, world_view};
+    use super::live::Thing;
+    use super::world::{layers_view, places_group, rooms_group, zones_group};
     use super::*;
-    use egui_kittest::kittest::Queryable as _;
     use egui_kittest::{Harness, SnapshotOptions};
     use nervros_ros::fake::FakeRobot;
 
@@ -1282,20 +1560,31 @@ mod tests {
                  "near": ["tray_1"]},
             ]))
             .unwrap();
-        let mut harness = Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(360.0, 420.0))
-            .build_ui(move |ui| {
-                theme::apply(ui);
-                Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        let _ = world_view(ui, &rooms, Some(13), (&zones, &zones[..3]));
-                        let _ = places_view(ui, &places);
-                    });
-            });
-        crate::testkit::style_for_tests(&harness.ctx);
+        let things = [
+            ("O1", "sink", "R1"),
+            ("O2", "red mug", "R1"),
+            ("O3", "sofa", "R2"),
+        ];
+        let things = things.map(|(id, name, room)| Thing {
+            at: None,
+            id: id.to_owned(),
+            name: name.to_owned(),
+            room: room.to_owned(),
+            seen_s: None,
+            sightings: Some(4),
+        });
+        let mut harness = crate::testkit::harness(egui::vec2(420.0, 420.0), move |ui| {
+            theme::apply(ui);
+            Frame::new()
+                .fill(theme::pan())
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    let mut actions = Vec::new();
+                    rooms_group(ui, &rooms, &things, &mut actions);
+                    zones_group(ui, &zones, &zones[..3], &mut actions);
+                    places_group(ui, &places, &mut actions);
+                });
+        });
         harness.run();
         harness.fit_contents();
         crate::testkit::compare(&mut harness, "world", &SnapshotOptions::new());
@@ -1327,17 +1616,15 @@ mod tests {
                  "type": "nav_msgs/msg/OccupancyGrid", "style": "costmap"},
             ]))
             .unwrap();
-        let mut harness = Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(340.0, 520.0))
-            .build_ui(move |ui| {
-                theme::apply(ui);
-                Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| layers_view(ui, &layers, &config));
-            });
-        crate::testkit::style_for_tests(&harness.ctx);
+        let mut harness = crate::testkit::harness(egui::vec2(340.0, 520.0), move |ui| {
+            theme::apply(ui);
+            Frame::new()
+                .fill(theme::pan())
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    layers_view(ui, &layers, &config);
+                });
+        });
         harness.run();
         harness.fit_contents();
         crate::testkit::compare(&mut harness, "layers", &SnapshotOptions::new());
@@ -1400,12 +1687,14 @@ mod tests {
             &agent.robot,
             &agent.profile,
             &agent.zones,
+            &agent.interfaces,
             agent.session.subscribe(),
+            || {},
         );
         let handle = runtime.handle().clone();
         let mut harness = Harness::builder()
             .wgpu()
-            .with_size(egui::vec2(1280.0, 800.0))
+            .with_size(egui::vec2(1600.0, 960.0))
             .build_eframe(|cc| {
                 let feed = ViewerFeed {
                     input,
@@ -1426,15 +1715,18 @@ mod tests {
         // The status bar's memory and frame-time figures differ on every run.
         let options = SnapshotOptions::new().max_failed_pixels(1500);
         crate::testkit::compare(&mut harness, "window", &options);
-        // Reset layout lays the panes out the same way again.
-        harness.get_by_label("Reset layout").click();
-        harness.run_steps(2);
-        harness.input_mut().events.push(egui::Event::PointerGone);
+        // Put back, the views lie the same way again.
+        harness.state_mut().run(Cmd::ResetLayout);
         harness.run_steps(8);
         crate::testkit::compare(&mut harness, "window", &options);
         // The Agent tab: sessions to resume, what it remembers, the models.
         harness.state_mut().tab = Tab::Agent;
         harness.run_steps(4);
         crate::testkit::compare(&mut harness, "window_agent", &options);
+        // A small screen keeps every control.
+        harness.set_size(egui::vec2(1280.0, 800.0));
+        harness.state_mut().tab = Tab::Mission;
+        harness.run_steps(8);
+        crate::testkit::compare(&mut harness, "window_small", &options);
     }
 }

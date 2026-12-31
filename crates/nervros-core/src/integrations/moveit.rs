@@ -737,6 +737,20 @@ impl Integration for MoveIt {
             .collect()
     }
 
+    async fn pose_joints(&self, arm: &str, pose: &str) -> Option<BTreeMap<String, f64>> {
+        let asked = json!({"group": arm, "pose": pose});
+        let (srdf, group, planning, _) = self.arms.parts(&asked).await.ok()?;
+        match self
+            .arms
+            .goal(&asked, &srdf, &group, &planning)
+            .await
+            .ok()?
+        {
+            Goal::Pose(_, joints) => Some(joints),
+            Goal::Point(..) => None,
+        }
+    }
+
     async fn reach(&self) -> Option<crate::mission::ReachFn> {
         let srdf = self.arms.srdf().await.ok()?;
         let spaces = Arc::clone(self.arms.spaces().await.ok()?);

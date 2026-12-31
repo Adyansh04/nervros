@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rosidl_schema::{FieldOverride, Interface, Overrides, Part, Registry, SearchPath, TypeName};
 use serde_json::Value;
@@ -12,7 +13,7 @@ use crate::tools::{SchemaPart, SchemaSource};
 /// Interface definitions loaded from the profile's `ros.interfaces` paths.
 #[derive(Debug)]
 pub struct RosidlSchemas {
-    registry: Registry,
+    registry: Arc<Registry>,
 }
 
 impl RosidlSchemas {
@@ -46,7 +47,15 @@ impl RosidlSchemas {
         for issue in registry.issues() {
             tracing::warn!(?issue, "skipped an interface file");
         }
-        Ok(Self { registry })
+        Ok(Self {
+            registry: Arc::new(registry),
+        })
+    }
+
+    /// The definitions themselves, for what reads messages from their bytes.
+    #[must_use]
+    pub fn registry(&self) -> Arc<Registry> {
+        Arc::clone(&self.registry)
     }
 
     /// Number of interfaces loaded.

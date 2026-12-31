@@ -1712,6 +1712,14 @@ impl Arms for TwoArms {
         std::collections::BTreeMap::new()
     }
 
+    async fn pose_joints(
+        &self,
+        _arm: &str,
+        pose: &str,
+    ) -> Option<std::collections::BTreeMap<String, f64>> {
+        (pose == "home").then(|| [("shoulder".to_owned(), 0.5)].into())
+    }
+
     async fn reach(&self) -> Option<ReachFn> {
         let left = self.0;
         Some(Arc::new(move |hand, [x, y, _]| {
@@ -1722,6 +1730,44 @@ impl Arms for TwoArms {
                 Reached::Not
             })
         }))
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_leaves_an_arm_at_a_pose_shows_its_joints() {
+    let mut catalog: Value = serde_json::from_str(CATALOG).unwrap();
+    let arg = |name: &str| json!({"name": name, "type": "string"});
+    catalog["skills"].as_array_mut().unwrap().push(
+        json!({"name": "ArmTo", "description": "Moves an arm.", "resources": ["left_arm"],
+            "risk": "motion", "max_duration_s": 30, "template": "ArmTo", "requires": [],
+            "effects": ["arm_at(arm, pose)"], "idempotent": true,
+            "args": [arg("arm"), arg("pose")]}),
+    );
+    let robot = robot(ScriptedRun::default())
+        .with_service("/x/catalog", move |_| {
+            Ok(json!({"catalog_json": catalog.to_string()}))
+        })
+        .with_topic("/x/state", json!({"holding_left": "", "holding_right": ""}));
+    let places = Places::new(&profile(), None);
+    let missions = Missions::new(&profile(), places, Arc::new(robot)).unwrap();
+    missions.set_arms(Arc::new(TwoArms(0.7)));
+    for (pose, joints) in [
+        ("home", vec![("shoulder".to_owned(), 0.5)]),
+        ("aside", vec![]),
+    ] {
+        let plan = one_step("ArmTo", &[("arm", "left"), ("pose", pose)]);
+        let planned = missions.plan(plan, By::Model).await;
+        let hash = planned.data["hash"].as_str().unwrap();
+        let compiled = missions.find(hash).unwrap();
+        let mut steps = vec![preview::PreviewStep {
+            id: compiled.steps[0].id.clone(),
+            goal: None,
+            path: Vec::new(),
+            joints: std::collections::BTreeMap::new(),
+            note: String::new(),
+        }];
+        missions.pose_arms(&compiled, &mut steps).await;
+        assert_eq!(steps[0].joints, joints.into_iter().collect(), "{pose}");
     }
 }
 

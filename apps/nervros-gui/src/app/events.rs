@@ -1,13 +1,14 @@
 //! The Events tab: the session's events as a timeline to read, each a line in words with its kind,
 //! the raw event in its hover.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use nervros_core::session::Event;
-use rerun::external::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use rerun::external::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use serde_json::Value;
 
-use crate::theme;
+use crate::kit::{self, Head, Lead};
+use crate::{clock, theme};
 
 /// What a line is about, for the filter and its colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -30,8 +31,24 @@ impl Group {
     ];
 }
 
+/// The events the time bar marks, by kind, besides every problem.
+const MARKED: [&str; 7] = [
+    "user",
+    "mission planned",
+    "mission started",
+    "mission finished",
+    "approval requested",
+    "job started",
+    "job finished",
+];
 /// How many events the tab keeps.
 const KEPT: usize = 500;
+/// How many of the latest minutes show open.
+const OPEN: usize = 3;
+/// How many of a minute's events show as dots in its header.
+const DOTS: usize = 8;
+/// The width the kinds of events take.
+const KINDS: f32 = 118.0;
 
 /// The tab's state: the lines, newest first, which of them show, and each checked plan's name
 /// by its hash, for the line its mission starts.
@@ -65,6 +82,53 @@ impl Events {
         self.lines.push_front(line);
     }
 
+    /// What the time bar marks: missions, problems and what the operator said, as their time and
+    /// colour.
+    pub fn marks(&self) -> impl Iterator<Item = (f64, Color32)> + '_ {
+        let marked = |l: &&Logged| l.problem || MARKED.contains(&l.kind.as_str());
+        self.lines.iter().filter(marked).map(|l| {
+            (
+                l.at_s,
+                if l.kind == "user" {
+                    theme::accent()
+                } else {
+                    l.colour()
+                },
+            )
+        })
+    }
+
+    /// What happened nearest to `at_s`, no more than `within` seconds away.
+    pub fn near(&self, at_s: f64, within: f64) -> Option<String> {
+        let away = |l: &&Logged| (l.at_s - at_s).abs();
+        let nearest = self
+            .lines
+            .iter()
+            .filter(|l| away(l) <= within && (l.problem || MARKED.contains(&l.kind.as_str())))
+            .min_by(|a, b| away(a).total_cmp(&away(b)))?;
+        Some(format!("{}: {}", nearest.kind, short(&nearest.summary, 90)))
+    }
+
+    /// Every event in one line, for the strip: only those on screen are laid out.
+    pub fn slim(&self, ui: &mut egui::Ui) {
+        if self.lines.is_empty() {
+            kit::empty(
+                ui,
+                "What the agent calls and what comes of it shows here, newest first.",
+            );
+            return;
+        }
+        let height = 24.0;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, height, self.lines.len(), |ui, rows| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for line in self.lines.range(rows) {
+                    slim_line(ui, height, line);
+                }
+            });
+    }
+
     /// The tab: the filter, then the events.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         tab(ui, self.lines.iter(), &mut self.filter);
@@ -74,7 +138,9 @@ impl Events {
 /// One event as the timeline shows it.
 #[derive(Debug, Clone)]
 pub struct Logged {
-    /// When it arrived, `HH:MM:SS` in UTC as the session log keeps time.
+    /// When it arrived, seconds since 1970.
+    at_s: f64,
+    /// When it arrived, `HH:MM:SS` on the operator's clock.
     at: String,
     kind: String,
     summary: String,
@@ -105,22 +171,20 @@ impl Logged {
             return None;
         }
         let (summary, group, problem) = summarise(&kind, &value);
-        let since = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
         Some(Self {
-            at: format!(
-                "{:02}:{:02}:{:02}",
-                since / 3600 % 24,
-                since / 60 % 60,
-                since % 60
-            ),
+            at_s: nervros_core::now_s(),
+            at: clock::second(SystemTime::now()),
             kind: kind.replace('_', " "),
             summary,
             group,
             problem,
             raw: serde_json::to_string_pretty(&value).unwrap_or_default(),
         })
+    }
+
+    /// The minute it came in, `HH:MM`.
+    fn minute(&self) -> &str {
+        self.at.get(..5).unwrap_or(&self.at)
     }
 
     fn shown_in(&self, filter: Group) -> bool {
@@ -133,13 +197,13 @@ impl Logged {
 
     fn colour(&self) -> Color32 {
         if self.problem {
-            return theme::ERROR;
+            return theme::bad();
         }
         match self.group {
-            Group::Missions => theme::INFO,
-            Group::Tools => theme::ROBOT,
-            Group::Model => theme::DIM,
-            Group::All | Group::Problems => theme::FAINT,
+            Group::Missions => theme::info(),
+            Group::Tools => theme::robot(),
+            Group::Model => theme::dim(),
+            Group::All | Group::Problems => theme::faint(),
         }
     }
 }
@@ -357,87 +421,123 @@ fn short(text: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
-/// The tab: the filter, then the events, newest first.
+/// The tab: the filter, then the events, newest first and a box for each minute.
 pub fn tab<'a>(ui: &mut egui::Ui, log: impl Iterator<Item = &'a Logged>, filter: &mut Group) {
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
-        ui.spacing_mut().button_padding = egui::vec2(10.0, 3.0);
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        ui.spacing_mut().button_padding = egui::vec2(11.0, 3.0);
         for (group, name) in Group::SHOWN {
             let on = *filter == group;
-            let label =
-                RichText::new(name)
-                    .size(12.0)
-                    .color(if on { theme::TEXT } else { theme::DIM });
+            let ink = if on { theme::text() } else { theme::dim() };
             let (fill, edge) = if on {
-                (theme::ACCENT.gamma_multiply(0.35), theme::ACCENT)
+                let fill = theme::mix(theme::accent(), theme::card(), 0.3);
+                (fill, theme::accent())
             } else {
-                (theme::SURFACE, theme::BORDER)
+                (theme::card(), theme::line())
             };
-            let chip = egui::Button::new(label)
+            let chip = egui::Button::new(RichText::new(name).size(12.5).color(ink))
                 .fill(fill)
                 .stroke(Stroke::new(1.0, edge))
-                .corner_radius(CornerRadius::same(255))
-                .min_size(egui::vec2(0.0, 24.0));
+                .corner_radius(CornerRadius::same(13))
+                .min_size(egui::vec2(0.0, 26.0));
             if ui.add(chip).clicked() {
                 *filter = group;
             }
         }
     });
-    ui.add_space(10.0);
-    let mut any = false;
-    for line in log.filter(|l| l.shown_in(*filter)) {
-        any = true;
-        row(ui, line);
-    }
-    if !any {
-        ui.label(
-            RichText::new(
-                "Nothing here yet: the session's events show as they happen, newest first.",
-            )
-            .color(theme::DIM),
+    let shown: Vec<&Logged> = log.filter(|l| l.shown_in(*filter)).collect();
+    if shown.is_empty() {
+        kit::empty(
+            ui,
+            "Nothing here yet: the session's events show as they happen, newest first.",
         );
+    }
+    for (n, minute) in shown.chunk_by(|a, b| a.minute() == b.minute()).enumerate() {
+        minute_box(ui, minute, n);
     }
 }
 
-fn row(ui: &mut egui::Ui, line: &Logged) {
-    let colour = line.colour();
-    let response = Frame::new()
-        .inner_margin(Margin::symmetric(8, 6))
-        .corner_radius(CornerRadius::same(7))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(&line.at)
-                        .monospace()
-                        .size(11.0)
-                        .color(theme::FAINT),
-                );
-                Frame::new()
-                    .fill(colour.gamma_multiply(0.14))
-                    .corner_radius(CornerRadius::same(255))
-                    .inner_margin(Margin::symmetric(7, 1))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(&line.kind).size(11.0).color(colour));
-                    });
-            });
-            if !line.summary.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(short(&line.summary, 280))
-                            .size(12.5)
-                            .color(theme::TEXT),
-                    )
-                    .wrap(),
-                );
+/// The events of one minute: how many, their kinds as dots, and under it each in a line.
+fn minute_box(ui: &mut egui::Ui, events: &[&Logged], n: usize) {
+    let Some(first) = events.first() else {
+        return;
+    };
+    let head = Head::new(Lead::None, first.minute())
+        .size(13.5)
+        .count(events.len())
+        .dots(events.iter().map(|e| e.colour()).take(DOTS).collect());
+    // The latest few open, the rest a click away.
+    kit::list_box(
+        ui,
+        ("minute", first.minute(), events.len() == 1),
+        head,
+        n < OPEN,
+        |ui| {
+            for event in events {
+                kit::divider(ui, theme::line());
+                line(ui, event);
             }
-        })
-        .response;
-    let raw = line.raw.clone();
-    response.on_hover_ui(move |ui| {
-        ui.label(RichText::new(raw.as_str()).monospace().size(11.0));
+        },
+    );
+}
+
+/// One event in one row: when, what kind, what it says, the rest on hover.
+fn slim_line(ui: &mut egui::Ui, height: f32, event: &Logged) {
+    let size = egui::vec2(ui.available_width(), height);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, 4, theme::card());
+    }
+    let y = rect.center().y;
+    let left = egui::Align2::LEFT_CENTER;
+    let at = |x: f32| egui::pos2(rect.left() + x, y);
+    painter.text(at(4.0), left, &event.at, theme::mono(12.0), theme::faint());
+    let colour = event.colour();
+    painter.circle_filled(at(78.0), 3.5, colour);
+    painter.text(at(88.0), left, &event.kind, theme::bold(12.5), colour);
+    let ink = theme::text();
+    let said = event.summary.replace('\n', " ");
+    let said = kit::job(&[(&said, theme::body(12.5), ink)]);
+    let said = kit::cut(ui, said, rect.width() - 216.0, 1);
+    painter.galley(at(212.0) - egui::vec2(0.0, said.size().y / 2.0), said, ink);
+    response.on_hover_ui(|ui| {
+        ui.label(RichText::new(event.raw.as_str()).monospace().size(11.0));
     });
-    ui.add_space(2.0);
+}
+
+/// One event: its kind in its colour, then what it says, and the raw event on hover.
+fn line(ui: &mut egui::Ui, event: &Logged) {
+    let width = ui.available_width();
+    let colour = event.colour();
+    let kinds = KINDS.min(width * 0.36);
+    let kind = ui
+        .painter()
+        .layout(event.kind.clone(), theme::bold(12.5), colour, kinds - 22.0);
+    let said = short(&event.summary, 280);
+    let ink = theme::text();
+    let said = ui
+        .painter()
+        .layout(said, theme::body(12.5), ink, width - kinds - 22.0);
+    let height = kind.size().y.max(said.size().y) + 12.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let label = format!("{} {} {}", event.at, event.kind, event.summary);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, 0, theme::mix(theme::text(), theme::card(), 0.04));
+    }
+    let top = rect.min + egui::vec2(11.0, 6.0);
+    painter.circle_filled(top + egui::vec2(3.0, 8.0), 3.5, colour);
+    painter.galley(top + egui::vec2(13.0, 0.0), kind, colour);
+    painter.galley(top + egui::vec2(kinds, 0.0), said, ink);
+    response.on_hover_ui(|ui| {
+        ui.label(RichText::new(&event.at).size(12.0).color(theme::dim()));
+        ui.label(RichText::new(event.raw.as_str()).monospace().size(11.0));
+    });
 }
 
 #[cfg(test)]
@@ -445,6 +545,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use rerun::external::egui::{Frame, Margin};
 
     #[test]
     fn events_read_as_words_and_filter_by_group() {
@@ -525,16 +626,12 @@ mod tests {
         for line in &mut events.lines {
             line.at = "09:41:07".to_owned();
         }
-        let mut harness = egui_kittest::Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(340.0, 520.0))
-            .build_ui(move |ui| {
-                Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| events.show(ui));
-            });
-        crate::testkit::style_for_tests(&harness.ctx);
+        let mut harness = crate::testkit::harness(egui::vec2(340.0, 520.0), move |ui| {
+            Frame::new()
+                .fill(theme::pan())
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| events.show(ui));
+        });
         harness.run_steps(2);
         harness.fit_contents();
         crate::testkit::compare(

@@ -8,9 +8,8 @@ use nervros_core::providers::Role;
 use nervros_core::providers::router::Need;
 use nervros_core::session::Command;
 use rerun::external::egui;
-use rerun::external::egui::{Align, Layout, RichText};
-use rerun::external::re_ui::{ReButton, UiExt as _};
 
+use nervros_core::memory::worth::Kind as Kept;
 use nervros_core::mission::goals::State as GoalState;
 use nervros_core::mission::inbox::{Proposal, State};
 use nervros_core::mission::ledger::Track;
@@ -20,8 +19,10 @@ use nervros_core::tools::Status;
 
 use super::Gui;
 use super::bars::quota;
-use crate::theme;
+use crate::chat::in_words;
+use crate::kit::{self, Boxed, Group, Head, Lead, Row, Tile, Tone};
 use crate::toasts::Kind;
+use crate::{icons, theme};
 
 /// How often the accepted fixes' records are read again.
 const FIX_RECORDS_FRESH: Duration = Duration::from_secs(5);
@@ -138,23 +139,16 @@ impl Gui {
     /// Earlier sessions to carry on or keep as tests, then what the agent keeps (memory, rules,
     /// goals, proposed fixes), then the models and quotas.
     pub(super) fn agent_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            theme::section(ui, "Sessions");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(ReButton::new("Save this one as a test").small().secondary())
-                    .on_hover_text(
-                        "Keep this conversation as an eval case. It expects what happened, or, \
-                         when you turned a plan down, what followed instead. Run it with \
-                         nervros-cli eval",
-                    )
-                    .clicked()
-                {
-                    let log = self.log_path.clone();
-                    self.save_as_case(&log);
-                }
-            });
-        });
+        // What waits for the operator, then what they told it, then how it works.
+        self.inbox_list(ui);
+        self.rules_list(ui);
+        self.memory_list(ui);
+        self.goals_list(ui);
+        self.sessions_list(ui);
+        self.models_list(ui);
+    }
+
+    fn sessions_list(&mut self, ui: &mut egui::Ui) {
         let fresh = self
             .sessions
             .as_ref()
@@ -167,108 +161,111 @@ impl Gui {
                 .unwrap_or_default();
             self.sessions = Some((Instant::now(), self.listing.list(&logs, &self.log_path)));
         }
-        let (mut resume, mut keep) = (None, None);
         let listed = self
             .sessions
             .as_ref()
             .map_or(&[][..], |(_, l)| l.as_slice());
-        if listed.is_empty() {
-            ui.label(
-                RichText::new("No earlier session saved its conversation yet.")
-                    .small()
-                    .color(theme::DIM),
-            );
-        }
-        for s in listed {
-            theme::row(
-                ui,
-                |ui| {
-                    if ui
-                        .add_enabled(s.resumable, ReButton::new("Resume").small().secondary())
-                        .on_hover_text("Carry on this conversation")
-                        .on_disabled_hover_text(OLD_VERSION)
-                        .clicked()
-                    {
-                        resume = Some(s.path.clone());
-                    }
-                    if ui
-                        .add(ReButton::new("Save as test").small().secondary())
-                        .on_hover_text("Keep it as an eval case, expecting what happened")
-                        .clicked()
-                    {
-                        keep = Some(crate::sessions::log_of(&s.path));
-                    }
-                },
-                |ui| {
-                    ui.label(RichText::new(&s.when).monospace().small());
-                    let about = if s.resumable {
-                        format!("{} ({} messages)", s.first, s.messages)
-                    } else {
-                        OLD_VERSION.to_owned()
-                    };
-                    ui.label(RichText::new(&s.first).size(13.0))
-                        .on_hover_text(about);
-                },
-            );
-        }
-        if let Some(log) = keep {
+        let mut pressed = None;
+        let about = "Keep this conversation as an eval case. It expects what happened, or, when \
+                     you turned a plan down, what followed instead. Run it with nervros-cli eval";
+        let keep = Group::new(&icons::EVENTS, Tone::Accent, "Sessions")
+            .count(listed.len())
+            .action("Save this one as a test", about, false)
+            .show(ui, |ui| {
+                if listed.is_empty() {
+                    kit::empty(ui, "No earlier session saved its conversation yet.");
+                    return;
+                }
+                let tiles: Vec<Tile<'_>> = listed
+                    .iter()
+                    .map(|s| Tile {
+                        name: &s.first,
+                        colour: Some(
+                            if s.resumable {
+                                Tone::Accent
+                            } else {
+                                Tone::Plain
+                            }
+                            .colour(),
+                        ),
+                        about: if s.resumable {
+                            format!("{}, {} messages", s.when, s.messages)
+                        } else {
+                            s.when.clone()
+                        },
+                        facts: vec![
+                            ("First said", s.first.clone()),
+                            if s.resumable {
+                                ("Messages", s.messages.to_string())
+                            } else {
+                                ("Note", OLD_VERSION.to_owned())
+                            },
+                        ],
+                        actions: if s.resumable {
+                            vec![
+                                ("Resume", "Carry on this conversation"),
+                                (
+                                    "Save as test",
+                                    "Keep it as an eval case, expecting what happened",
+                                ),
+                            ]
+                        } else {
+                            vec![("Save as test", OLD_VERSION)]
+                        },
+                        ..Tile::default()
+                    })
+                    .collect();
+                pressed = kit::tiles(ui, "sessions", &tiles).map(|(n, button)| {
+                    (listed[n].path.clone(), listed[n].resumable && button == 0)
+                });
+            });
+        if keep {
+            let log = self.log_path.clone();
             self.save_as_case(&log);
         }
-        if let Some(path) = resume {
-            match nervros_core::llm::History::load(&path) {
+        match pressed {
+            Some((path, true)) => match nervros_core::llm::History::load(&path) {
                 Ok(history) => self.agent.session.send(Command::Restore(history)),
                 Err(e) => self
                     .chat
                     .items
                     .push(crate::chat::Item::error(format!("{}: {e}", path.display()))),
-            }
+            },
+            Some((path, false)) => self.save_as_case(&crate::sessions::log_of(&path)),
+            None => {}
         }
-        ui.add_space(12.0);
-        self.memory_list(ui);
-        self.rules_list(ui);
-        self.goals_list(ui);
-        self.inbox_list(ui);
-        ui.add_space(12.0);
-        self.models_list(ui);
     }
 
     /// The goals and where each stands, each with a way to drop it.
-    fn goals_list(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn goals_list(&mut self, ui: &mut egui::Ui) {
         let Some(goals) = self.agent.missions.as_ref().and_then(|m| m.goals()) else {
             return;
         };
-        let all = goals.all();
+        let mut all = goals.all();
         if all.is_empty() {
             return;
         }
-        ui.add_space(16.0);
-        theme::section(ui, "Goals");
+        all.reverse();
         let mut drop = None;
-        for g in all.iter().rev() {
-            theme::row(
-                ui,
-                |ui| {
-                    if ui.add(ReButton::new("Drop").small().secondary()).clicked() {
-                        drop = Some(g.id);
+        let group = Group::new(&icons::STAR, Tone::Good, "Goals").count(all.len());
+        group.show(ui, |ui| {
+            let tiles: Vec<Tile<'_>> = all
+                .iter()
+                .map(|g| {
+                    let met = g.state == GoalState::Met;
+                    Tile {
+                        name: &g.text,
+                        colour: Some(if met { Tone::Good } else { Tone::Info }.colour()),
+                        kind: if met { "met" } else { "open" },
+                        about: g.status(),
+                        facts: vec![("Goal", g.text.clone()), ("Stands", g.status())],
+                        actions: vec![("Drop", "Stop keeping to it")],
+                        ..Tile::default()
                     }
-                },
-                |ui| {
-                    ui.label(
-                        RichText::new(g.id.to_string())
-                            .monospace()
-                            .color(theme::FAINT),
-                    );
-                    ui.label(RichText::new(&g.text).size(13.0))
-                        .on_hover_text(&g.text);
-                },
-            );
-            let colour = if g.state == GoalState::Met {
-                theme::SUCCESS
-            } else {
-                theme::DIM
-            };
-            ui.label(RichText::new(g.status()).small().color(colour));
-        }
+                })
+                .collect();
+            drop = kit::tiles(ui, "goals", &tiles).map(|(n, _)| all[n].id);
+        });
         // As the operator's call, so the guard and the log see it as any other.
         if let Some(id) = drop {
             self.send(Command::Run {
@@ -294,8 +291,6 @@ impl Gui {
         if shown.is_empty() {
             return;
         }
-        ui.add_space(16.0);
-        theme::section(ui, "Proposed fixes");
         let ledger = self
             .agent
             .missions
@@ -305,65 +300,59 @@ impl Gui {
         self.refresh_fix_records(&proposals, ledger.as_deref());
         let waiting = self.fixes.accepting.as_ref().map(|a| a.id);
         let (mut accept, mut dismiss) = (None, None);
-        for (n, p) in shown.into_iter().enumerate() {
-            if n > 0 {
-                ui.add_space(8.0);
-            }
-            // The fix in full, then why, then the buttons: read before Accept runs it.
-            ui.horizontal_top(|ui| {
-                ui.label(
-                    RichText::new(p.id.to_string())
-                        .monospace()
-                        .color(theme::FAINT),
-                );
-                ui.add(egui::Label::new(RichText::new(p.summary()).size(13.0)).wrap())
-                    .on_hover_text(format!("{} {}", p.tool, p.args));
-            });
-            ui.label(
-                RichText::new(format!(
-                    "{} on {} failed: {}. {}",
-                    p.skill, p.target, p.failure, p.why
-                ))
-                .small()
-                .color(theme::DIM),
-            );
-            match p.state {
-                State::Open if waiting == Some(p.id) => {
-                    ui.label(RichText::new("Running…").small().color(theme::DIM));
-                }
-                State::Open if waiting.is_none() => {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(ReButton::new("Accept").small().blue())
-                            .on_hover_text(format!("Runs {} {} as your own call", p.tool, p.args))
-                            .clicked()
-                        {
-                            accept = Some(p.id);
+        let group = Group::new(&icons::EDITOR, Tone::Info, "Proposed fixes").count(shown.len());
+        group.show(ui, |ui| {
+            for p in shown {
+                let title = p.summary();
+                let (tone, word) = match p.state {
+                    State::Accepted => (Tone::Good, "accepted"),
+                    _ if waiting == Some(p.id) => (Tone::Info, "running"),
+                    _ => (Tone::Warn, "open"),
+                };
+                // The fix in full, then why, then the buttons: read before Accept runs it.
+                Boxed::new(("fix", p.id), tone, &icons::EDITOR, &title)
+                    .head(|h| h.chip(word, tone))
+                    .show(ui, |b| {
+                        b.body(|ui| {
+                            let mut facts = vec![
+                                (
+                                    "Failed",
+                                    format!("{} on {}: {}", p.skill, p.target, p.failure),
+                                ),
+                                ("Why this", p.why.clone()),
+                                ("Runs", format!("{}, {}", p.tool, in_words(&p.args))),
+                            ];
+                            if p.state == State::Accepted {
+                                let since = self.fixes.since.get(&p.id).and_then(Option::as_ref);
+                                facts.push(("Before", Track::said(p.before.as_ref())));
+                                facts.push(("Since", Track::said(since)));
+                            }
+                            kit::facts(ui, &facts);
+                        });
+                        if p.state != State::Open || waiting.is_some() {
+                            return;
                         }
-                        if ui
-                            .add(ReButton::new("Dismiss").small().secondary())
-                            .on_hover_text("No fix like it is proposed for this step again")
-                            .clicked()
-                        {
-                            dismiss = Some(p.id);
-                        }
+                        b.foot(|ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(kit::primary("Accept"))
+                                    .on_hover_text("Runs it as your own call")
+                                    .clicked()
+                                {
+                                    accept = Some(p.id);
+                                }
+                                if ui
+                                    .add(kit::quiet("Dismiss"))
+                                    .on_hover_text("No fix like it is proposed for this step again")
+                                    .clicked()
+                                {
+                                    dismiss = Some(p.id);
+                                }
+                            });
+                        });
                     });
-                }
-                State::Accepted => {
-                    let since = self.fixes.since.get(&p.id).and_then(Option::as_ref);
-                    ui.label(
-                        RichText::new(format!(
-                            "accepted; before {}, since {}",
-                            Track::said(p.before.as_ref()),
-                            Track::said(since)
-                        ))
-                        .small()
-                        .color(theme::DIM),
-                    );
-                }
-                State::Open | State::Dismissed => {}
             }
-        }
+        });
         if let Some(id) = accept {
             self.accept_fix(&inbox, id, ledger.as_deref());
         }
@@ -432,44 +421,41 @@ impl Gui {
 
     /// What the operator asked the agent to remember, each with a way to forget it.
     fn memory_list(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(16.0);
-        theme::section(ui, "Memory");
         let notes = self.agent.memory.kept.notebook.current();
-        if notes.is_empty() {
-            ui.label(
-                RichText::new("Nothing yet: say \"remember that…\" in the chat.")
-                    .small()
-                    .color(theme::DIM),
-            );
-        }
+        let trials = &self.agent.memory.kept.trials;
         let now_s = nervros_core::now_s();
         let mut forget = None;
-        for n in &notes {
-            theme::row(
-                ui,
-                |ui| {
-                    if ui
-                        .add(ReButton::new("Forget").small().secondary())
-                        .clicked()
-                    {
-                        forget = Some(n.id);
+        let group = Group::new(&icons::LIBRARY, Tone::Kept, "Memory").count(notes.len());
+        group.show(ui, |ui| {
+            if notes.is_empty() {
+                kit::empty(
+                    ui,
+                    "Nothing yet: say \"remember that\" and the rest in the chat.",
+                );
+                return;
+            }
+            let said: Vec<String> = notes.iter().map(|n| n.said(now_s)).collect();
+            let tiles: Vec<Tile<'_>> = notes
+                .iter()
+                .zip(&said)
+                .map(|(n, said)| {
+                    let tried = crate::worth::of(trials, Kept::Note, &n.id.to_string(), n.at);
+                    let mut facts = vec![("Note", said.clone())];
+                    let tone = tried.as_ref().map_or(Tone::Kept, |w| w.tone);
+                    let kind = tried.as_ref().map_or("", |w| w.word);
+                    facts.extend(tried.map(|w| ("Tried", w.said)));
+                    Tile {
+                        name: said,
+                        colour: Some(tone.colour()),
+                        kind,
+                        facts,
+                        actions: vec![("Forget", "The agent no longer reads it")],
+                        ..Tile::default()
                     }
-                },
-                |ui| {
-                    ui.label(
-                        RichText::new(n.id.to_string())
-                            .monospace()
-                            .color(theme::FAINT),
-                    );
-                    let said = n.said(now_s);
-                    ui.label(RichText::new(&said).size(13.0))
-                        .on_hover_text(said);
-                },
-            );
-            let trials = &self.agent.memory.kept.trials;
-            let kind = nervros_core::memory::worth::Kind::Note;
-            crate::worth::line(ui, trials, kind, &n.id.to_string(), n.at);
-        }
+                })
+                .collect();
+            forget = kit::tiles(ui, "memory", &tiles).map(|(n, _)| notes[n].id);
+        });
         if let Some(id) = forget {
             self.send(Command::Run {
                 tool: "memory".to_owned(),
@@ -492,71 +478,52 @@ impl Gui {
         }
     }
 
-    /// Each job's model, one row a job: the one it uses first and its quota, the ones it falls
-    /// back on in the hover.
+    /// Each job's model, one row a job: the one it uses first and its quota; under it the ones it
+    /// falls back on.
     fn models_list(&self, ui: &mut egui::Ui) {
-        ui.add_space(16.0);
-        theme::section(ui, "Models");
         let router = self.agent.llm.router();
         let now = SystemTime::now();
-        for role in Role::ALL {
-            let name = role_title(role);
-            let (take, skipped) = router.candidates(role, Need::default(), now);
-            let chain: Vec<String> = take
-                .iter()
-                .map(|m| format!("{}  {}", m.id, quota(router, m, now)))
-                .chain(
-                    skipped
+        let group = Group::new(&icons::AGENT, Tone::Mind, "Models").count(Role::ALL.len());
+        group.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            for role in Role::ALL {
+                let name = role_title(role);
+                let (take, skipped) = router.candidates(role, Need::default(), now);
+                let first = take.first();
+                let (tone, id) = match (first, skipped.first()) {
+                    (Some(m), _) => (Tone::Good, m.id.as_str()),
+                    (None, Some((id, _))) => (Tone::Warn, id.as_str()),
+                    (None, None) => (Tone::Plain, "off"),
+                };
+                let about = kit::job(&[(id, theme::mono(12.0), theme::dim())]);
+                let head = Head::new(Lead::Swatch(tone.colour()), name)
+                    .size(13.0)
+                    .one_row()
+                    .about_job(about, 1)
+                    .right(first.map_or_else(String::new, |m| quota(router, m, now)));
+                kit::fold(ui, ("role", name), head, Row::Own(None), false, |ui| {
+                    let mut facts: Vec<(String, String)> = take
                         .iter()
-                        .map(|(id, why)| format!("{id}  skipped: {why:?}")),
-                )
-                .collect();
-            let first = take.first();
-            theme::row(
-                ui,
-                |ui| {
-                    if let Some(m) = first {
-                        ui.label(
-                            RichText::new(quota(router, m, now))
-                                .small()
-                                .color(theme::DIM),
-                        );
-                    }
-                    if chain.len() > 1 {
-                        ui.label(
-                            RichText::new(format!("+{}", chain.len() - 1))
-                                .small()
-                                .color(theme::FAINT),
-                        );
-                    }
-                },
-                |ui| {
-                    // A column of its own, so the models line up.
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(88.0, 18.0), egui::Sense::hover());
-                    ui.painter().text(
-                        rect.left_center(),
-                        egui::Align2::LEFT_CENTER,
-                        name,
-                        egui::FontId::proportional(12.5),
-                        theme::DIM,
+                        .enumerate()
+                        .map(|(n, m)| {
+                            let order = if n == 0 { "Uses" } else { "Then" };
+                            (
+                                order.to_owned(),
+                                format!("{}, {}", m.id, quota(router, m, now)),
+                            )
+                        })
+                        .collect();
+                    let skips = skipped.iter();
+                    facts.extend(
+                        skips.map(|(id, why)| ("Skipped".to_owned(), format!("{id}: {why:?}"))),
                     );
-                    let (dot, id) = match (first, skipped.first()) {
-                        (Some(m), _) => (theme::SUCCESS, m.id.as_str()),
-                        (None, Some((id, _))) => (theme::WARN, id.as_str()),
-                        (None, None) => (theme::FAINT, "off"),
-                    };
-                    ui.bullet(dot);
-                    let hover = if chain.is_empty() {
-                        "Off: models.toml lists no model for it".to_owned()
-                    } else {
-                        format!("In order:\n{}", chain.join("\n"))
-                    };
-                    ui.label(RichText::new(id).monospace().size(12.0))
-                        .on_hover_text(hover);
-                },
-            );
-        }
+                    if facts.is_empty() {
+                        kit::empty(ui, "Off: models.toml lists no model for it.");
+                    }
+                    kit::facts(ui, &facts);
+                });
+            }
+        });
     }
 }
 
@@ -581,44 +548,27 @@ fn role_title(role: Role) -> &'static str {
 /// The operator's rules in their words, each over what is checked of it; the number of the one
 /// whose Remove was clicked.
 fn rules_view(ui: &mut egui::Ui, rules: &[Rule]) -> Option<u32> {
-    ui.add_space(16.0);
-    theme::section(ui, "Rules");
-    if rules.is_empty() {
-        ui.label(
-            RichText::new("None yet: say \"always…\" or \"never…\" in the chat.")
-                .small()
-                .color(theme::DIM),
-        );
-    }
     let mut remove = None;
-    for rule in rules {
-        theme::row(
-            ui,
-            |ui| {
-                if ui
-                    .add(ReButton::new("Remove").small().secondary())
-                    .clicked()
-                {
-                    remove = Some(rule.id);
-                }
-            },
-            |ui| {
-                ui.label(
-                    RichText::new(rule.id.to_string())
-                        .monospace()
-                        .color(theme::FAINT),
-                );
-                ui.label(RichText::new(&rule.said).size(13.0))
-                    .on_hover_text(&rule.said);
-            },
-        );
-        ui.label(
-            RichText::new(format!("Checked: {}", rule.checked()))
-                .small()
-                .color(theme::DIM),
-        );
-        ui.add_space(4.0);
-    }
+    let group = Group::new(&icons::APPROVALS, Tone::Warn, "Rules").count(rules.len());
+    group.show(ui, |ui| {
+        if rules.is_empty() {
+            let text = "None yet: say \"always\" or \"never\" and what, in the chat.";
+            kit::empty(ui, text);
+            return;
+        }
+        let tiles: Vec<Tile<'_>> = rules
+            .iter()
+            .map(|rule| Tile {
+                name: &rule.said,
+                colour: Some(Tone::Warn.colour()),
+                about: format!("checked: {}", rule.checked()),
+                facts: vec![("You said", rule.said.clone()), ("Checked", rule.checked())],
+                actions: vec![("Remove", "Plans need not keep to it any more")],
+                ..Tile::default()
+            })
+            .collect();
+        remove = kit::tiles(ui, "rules", &tiles).map(|(n, _)| rules[n].id);
+    });
     remove
 }
 
@@ -651,19 +601,15 @@ mod tests {
             at: 0.0,
         })
         .collect();
-        let mut harness = egui_kittest::Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(360.0, 200.0))
-            .build_ui(move |ui| {
-                theme::apply(ui);
-                egui::Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        let _ = rules_view(ui, &rules);
-                    });
-            });
-        crate::testkit::style_for_tests(&harness.ctx);
+        let mut harness = crate::testkit::harness(egui::vec2(360.0, 200.0), move |ui| {
+            theme::apply(ui);
+            egui::Frame::new()
+                .fill(theme::pan())
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    let _ = rules_view(ui, &rules);
+                });
+        });
         harness.run();
         harness.fit_contents();
         let options = egui_kittest::SnapshotOptions::new();

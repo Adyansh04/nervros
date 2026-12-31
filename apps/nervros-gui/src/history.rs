@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 
 use nervros_core::mission::ledger::{Gap, Ledger, MissionRecord, Template};
 use nervros_core::session::Command;
-use rerun::external::egui::{self, RichText};
-use rerun::external::re_ui::{ReButton, UiExt as _};
+use rerun::external::egui;
+use rerun::external::re_ui::UiExt as _;
 use serde_json::{Value, json};
 
 use crate::chat::Action;
-use crate::theme;
+use crate::icons;
+use crate::kit::{self, Group, Tile, Tone};
 
 /// How many of each list the tab shows.
 const SHOWN: usize = 8;
@@ -46,6 +47,16 @@ impl History {
             }
             (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => self.error = Some(e.to_string()),
         }
+    }
+}
+
+/// The saved plans, for their buttons elsewhere.
+impl History {
+    pub fn saved(&mut self, ledger: Option<&Arc<Ledger>>) -> &[Template] {
+        if let Some(ledger) = ledger {
+            self.refresh(ledger);
+        }
+        &self.templates
     }
 }
 
@@ -86,170 +97,169 @@ pub fn show(
     gaps(ui, &history.gaps);
 }
 
-fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(16.0);
-    theme::section(ui, text);
-}
-
-fn run(args: Value) -> Action {
+/// Runs `args` as the operator's own mission.
+pub fn run(args: Value) -> Action {
     Action::Send(Command::Run {
         tool: "run_mission".to_owned(),
         args,
     })
 }
 
-fn missions(ui: &mut egui::Ui, list: &[MissionRecord], actions: &mut Vec<Action>) {
-    heading(ui, "Recent missions");
-    if list.is_empty() {
-        ui.label(
-            RichText::new("None yet: a mission is kept here from its start.")
-                .small()
-                .color(theme::DIM),
-        );
-        return;
-    }
-    for m in list {
-        let running = m.outcome == "running";
-        // A run the robot or NervROS cut short is no failure of its plan: not red.
-        let colour = match m.outcome.as_str() {
-            "success" | "running" => ui.visuals().text_color(),
-            _ if !m.fault.is_empty() => theme::DIM,
-            "canceled" => theme::DIM,
-            _ => theme::ERROR,
-        };
-        let how = if m.fault.is_empty() {
-            m.outcome.clone()
-        } else {
-            format!("{} ({})", m.outcome, m.fault.replace('_', " "))
-        };
-        let header = if running {
-            format!("{} · running · {}", m.intent, ago(m.started))
-        } else if m.ended > m.started {
-            format!(
-                "{} · {how} · {} · {:.0} s",
-                m.intent,
-                ago(m.started),
-                m.ended - m.started
-            )
-        } else {
-            // Cut short when an earlier NervROS stopped: its end was never kept.
-            format!("{} · {how} · {}", m.intent, ago(m.started))
-        };
-        let id = ui.make_persistent_id(("mission", &m.id));
-        let label = RichText::new(header).size(13.0).color(colour);
-        theme::disclosure(ui, id, label, |ui| {
-            if !m.request.is_empty() {
-                ui.label(
-                    RichText::new(format!("Asked: {}", m.request))
-                        .small()
-                        .color(theme::DIM),
-                );
-            }
-            for s in &m.steps {
-                let time = s
-                    .seconds
-                    .map_or_else(String::new, |x| format!(" · {x:.0} s"));
-                let why = if s.reason.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", s.reason)
-                };
-                let line = format!("{} {} {}{time}{why}", s.id, s.skill, s.outcome);
-                ui.label(RichText::new(line).monospace());
-            }
-            if !running
-                && ui
-                    .add(ReButton::new("Run again").small().secondary())
-                    .on_hover_text("Plan the same steps; you approve them before the robot moves")
-                    .clicked()
-            {
-                actions.push(run(again(m)));
-            }
-        })
-        .on_hover_text(format!("mission {}", m.id));
+/// How a mission came out, in a tone and words. A run the robot or NervROS cut short is no
+/// failure of its plan.
+fn outcome(m: &MissionRecord) -> (Tone, String) {
+    let tone = match m.outcome.as_str() {
+        "success" => Tone::Good,
+        "running" => Tone::Info,
+        _ if !m.fault.is_empty() => Tone::Plain,
+        "canceled" => Tone::Warn,
+        _ => Tone::Bad,
+    };
+    let word = match m.outcome.as_str() {
+        "success" => "done".to_owned(),
+        "canceled" => "stopped".to_owned(),
+        "failure" => "failed".to_owned(),
+        other => other.replace('_', " "),
+    };
+    if m.fault.is_empty() {
+        (tone, word)
+    } else {
+        (tone, format!("{word} ({})", m.fault.replace('_', " ")))
     }
 }
 
-/// The saved plans; the name of one to forget, when asked.
+fn missions(ui: &mut egui::Ui, list: &[MissionRecord], actions: &mut Vec<Action>) {
+    let group = Group::new(&icons::EVENTS, Tone::Accent, "Recent missions").count(list.len());
+    group.show(ui, |ui| {
+        if list.is_empty() {
+            kit::empty(ui, "None yet: a mission is kept here from its start.");
+            return;
+        }
+        let words: Vec<(Tone, String)> = list.iter().map(outcome).collect();
+        let tiles: Vec<Tile<'_>> = list
+            .iter()
+            .zip(&words)
+            .map(|(m, (tone, word))| {
+                let mut facts = Vec::with_capacity(m.steps.len() + 1);
+                if !m.request.is_empty() {
+                    facts.push(("Asked", m.request.clone()));
+                }
+                facts.extend(m.steps.iter().map(|s| {
+                    let time = s
+                        .seconds
+                        .map_or_else(String::new, |x| format!(", {x:.0} s"));
+                    let why = if s.reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", s.reason)
+                    };
+                    (
+                        s.id.as_str(),
+                        format!("{} {}{time}{why}", s.skill, s.outcome),
+                    )
+                }));
+                // Cut short when an earlier NervROS stopped, its end was never kept.
+                let took = if m.ended > m.started {
+                    format!(", {:.0} s", m.ended - m.started)
+                } else {
+                    String::new()
+                };
+                Tile {
+                    name: &m.intent,
+                    colour: Some(tone.colour()),
+                    kind: word,
+                    about: format!("{}{took}", ago(m.started)),
+                    facts,
+                    actions: if m.outcome == "running" {
+                        Vec::new()
+                    } else {
+                        vec![(
+                            "Run again",
+                            "Plan the same steps; you approve them before the robot moves",
+                        )]
+                    },
+                    note: "at work",
+                    ..Tile::default()
+                }
+            })
+            .collect();
+        if let Some((n, _)) = kit::tiles(ui, "missions", &tiles) {
+            actions.push(run(again(&list[n])));
+        }
+    });
+}
+
+/// The saved plans, each to run or to forget.
 fn templates(ui: &mut egui::Ui, list: &[Template], actions: &mut Vec<Action>) {
-    heading(ui, "Saved plans");
-    if list.is_empty() {
-        ui.label(
-            RichText::new("None yet: ask the agent to save a plan that worked, by name.")
-                .small()
-                .color(theme::DIM),
-        );
-        return;
-    }
-    for plan in list {
-        let runs = match plan.runs {
-            0 => "never run".to_owned(),
-            1 => "ran once".to_owned(),
-            n => format!("ran {n} times"),
-        };
-        theme::row(
-            ui,
-            |ui| {
-                // As the operator's call, so the guard and the log see it as any other.
-                if ui
-                    .add(ReButton::new("Forget").small().secondary())
-                    .clicked()
-                {
-                    actions.push(Action::Send(Command::Run {
-                        tool: "plans".to_owned(),
-                        args: json!({"action": "forget", "name": plan.name}),
-                    }));
-                }
-                if ui
-                    .add(ReButton::new("Run").small().secondary())
-                    .on_hover_text("You approve it before the robot moves")
-                    .clicked()
-                {
-                    actions.push(run(json!({"template": plan.name})));
-                }
-            },
-            |ui| {
-                ui.label(RichText::new(&plan.name).strong());
-                ui.label(
-                    RichText::new(format!("{} · {runs}", plan.intent))
-                        .small()
-                        .color(theme::DIM),
-                )
-                .on_hover_text(&plan.intent);
-            },
-        );
-    }
+    let group = Group::new(&icons::STAR, Tone::Kept, "Saved plans").count(list.len());
+    group.show(ui, |ui| {
+        if list.is_empty() {
+            kit::empty(
+                ui,
+                "None yet: keep a mission that worked as a button, or ask the agent to save it by \
+                 name.",
+            );
+            return;
+        }
+        let tiles: Vec<Tile<'_>> = list
+            .iter()
+            .map(|plan| Tile {
+                name: &plan.name,
+                colour: Some(Tone::Kept.colour()),
+                about: format!("{}, {}", plan.intent, crate::programs::times(plan.runs)),
+                actions: vec![
+                    ("Run", "You approve it before the robot moves"),
+                    ("Forget", "Ask to forget it"),
+                ],
+                ..Tile::default()
+            })
+            .collect();
+        if let Some((n, button)) = kit::tiles(ui, "templates", &tiles) {
+            let name = &list[n].name;
+            // As the operator's call, so the guard and the log see it as any other.
+            actions.push(if button == 0 {
+                run(json!({"template": name}))
+            } else {
+                Action::Send(Command::Run {
+                    tool: "plans".to_owned(),
+                    args: json!({"action": "forget", "name": name}),
+                })
+            });
+        }
+    });
 }
 
 fn gaps(ui: &mut egui::Ui, list: &[Gap]) {
-    heading(ui, "Skill gaps");
-    if list.is_empty() {
-        ui.label(
-            RichText::new("None: every request so far had a skill for it.")
-                .small()
-                .color(theme::DIM),
-        );
-        return;
-    }
-    for g in list {
-        let nearest = if g.nearest.is_empty() {
-            String::new()
-        } else {
-            format!("; nearest: {}", g.nearest)
-        };
-        ui.label(RichText::new(format!("\"{}\"", g.request)).size(13.0));
-        ui.label(
-            RichText::new(format!("{}: {}{nearest}", ago(g.at), g.reason))
-                .small()
-                .color(theme::DIM),
-        );
-        ui.add_space(4.0);
-    }
+    let group = Group::new(&icons::QUESTION, Tone::Warn, "Skill gaps").count(list.len());
+    group.show(ui, |ui| {
+        if list.is_empty() {
+            kit::empty(ui, "None: every request so far had a skill for it.");
+            return;
+        }
+        let tiles: Vec<Tile<'_>> = list
+            .iter()
+            .map(|g| {
+                let mut facts = vec![("Asked", ago(g.at)), ("Why not", g.reason.clone())];
+                if !g.nearest.is_empty() {
+                    facts.push(("Nearest", g.nearest.clone()));
+                }
+                Tile {
+                    name: &g.request,
+                    colour: Some(Tone::Warn.colour()),
+                    about: g.reason.clone(),
+                    facts,
+                    ..Tile::default()
+                }
+            })
+            .collect();
+        kit::tiles(ui, "gaps", &tiles);
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme;
     use nervros_core::mission::ledger::StepRecord;
 
     #[test]
@@ -333,18 +343,14 @@ mod tests {
             .note_gap("open the fridge", "no skill opens doors", "PickObject")
             .unwrap();
         let mut history = History::default();
-        let mut harness = egui_kittest::Harness::builder()
-            .wgpu()
-            .with_size(egui::vec2(380.0, 600.0))
-            .build_ui(move |ui| {
-                egui::Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        show(ui, &mut history, Some(&ledger), &mut Vec::new());
-                    });
-            });
-        crate::testkit::style_for_tests(&harness.ctx);
+        let mut harness = crate::testkit::harness(egui::vec2(380.0, 600.0), move |ui| {
+            egui::Frame::new()
+                .fill(theme::pan())
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    show(ui, &mut history, Some(&ledger), &mut Vec::new());
+                });
+        });
         harness.run_steps(2);
         harness.fit_contents();
         crate::testkit::compare(

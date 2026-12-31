@@ -1,21 +1,18 @@
-//! Job cards: a robot program, a search or a patrol the operator approved once, with what it may
+//! Jobs: a robot program, a search or a patrol the operator approved once, with what it may
 //! do, its latest lines and how it ended.
 
 use std::collections::VecDeque;
 
 use nervros_core::job::{JobInfo, JobKind, JobState};
-use rerun::external::egui;
-use rerun::external::egui::RichText;
-use rerun::external::re_ui::ReButton;
+use rerun::external::egui::{self, RichText};
 use serde_json::Value;
 
 use super::Action;
-use crate::theme;
+use crate::kit::{self, Boxed, Tone};
+use crate::{icons, theme};
 
 /// Lines of its log a card keeps; the rest are in the session log.
 const LINES: usize = 8;
-/// What a card's Stop button takes of its first line.
-const STOP_ROOM: f32 = 56.0;
 
 /// A job, updated as it runs.
 #[derive(Debug, Clone)]
@@ -51,68 +48,59 @@ impl JobCard {
     }
 }
 
-/// The card: what kind of job, what for, what it may do, its latest lines, and Stop while it runs.
+/// The box: what kind of job, what for, what it may do, its latest lines, and Stop while it runs.
 pub(super) fn job_card(ui: &mut egui::Ui, card: &JobCard, actions: &mut Vec<Action>) {
     let job = &card.job;
-    let (colour, state) = match job.state {
-        JobState::Running => (theme::ACCENT, "running"),
-        JobState::Done => (theme::SUCCESS, "done"),
-        JobState::Failed => (theme::ERROR, "failed"),
-        JobState::Stopped => (theme::FAINT, "stopped"),
-        JobState::TimedOut => (theme::WARN, "out of time"),
+    let (tone, state) = match job.state {
+        JobState::Running => (Tone::Info, "running"),
+        JobState::Done => (Tone::Good, "done"),
+        JobState::Failed => (Tone::Bad, "failed"),
+        JobState::Stopped => (Tone::Plain, "stopped"),
+        JobState::TimedOut => (Tone::Warn, "out of time"),
     };
-    theme::status_card(ui, colour, |ui| {
-        ui.set_width(ui.available_width());
-        let kind = match job.kind {
-            JobKind::Program => "Program",
-            JobKind::Search => "Search",
-            JobKind::Patrol => "Patrol",
-        };
-        let header = |ui: &mut egui::Ui| {
-            ui.label(RichText::new(kind).strong().size(14.0));
-            ui.label(RichText::new(&job.name).size(14.0));
-            ui.label(RichText::new(format!("{} · {state}", job.id)).color(colour));
-        };
-        let running = job.state == JobState::Running;
-        ui.horizontal_top(|ui| {
-            // The name wraps in the room Stop leaves it, so a long one never squeezes the button.
-            let room = ui.available_width() - if running { STOP_ROOM } else { 0.0 };
-            ui.allocate_ui_with_layout(
-                egui::vec2(room.max(0.0), 0.0),
-                egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
-                header,
-            );
-            if running {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if ui.add(ReButton::new("Stop").small()).clicked() {
+    let (kind, icon) = match job.kind {
+        JobKind::Program => ("Program", &icons::PROGRAM),
+        JobKind::Search => ("Search", &icons::SEARCH),
+        JobKind::Patrol => ("Patrol", &icons::WALK),
+    };
+    let title = format!("{kind}: {}", job.name);
+    let allows = if job.allows.is_empty() {
+        String::new()
+    } else {
+        format!("It {}", job.allows)
+    };
+    Boxed::new(("job", &job.id), tone, icon, &title)
+        .head(|h| h.about(allows).right(&job.id).chip(state, tone))
+        .show(ui, |b| {
+            if !card.lines.is_empty() || !job.summary.is_empty() {
+                b.body(|ui| {
+                    if !card.lines.is_empty() {
+                        kit::well(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for line in &card.lines {
+                                let line = crate::audience::words(line);
+                                let text = RichText::new(line).monospace().color(theme::dim());
+                                ui.add(egui::Label::new(text).wrap());
+                            }
+                        });
+                    }
+                    if !job.summary.is_empty() {
+                        // The result is what the box is for.
+                        let result = readable(&job.summary);
+                        let result = theme::title(crate::audience::words(&result), 13.5);
+                        ui.add(egui::Label::new(result).wrap());
+                    }
+                });
+            }
+            if job.state == JobState::Running {
+                b.foot(|ui| {
+                    let stop = kit::quiet("Stop");
+                    if ui.add(stop).on_hover_text("End this job").clicked() {
                         actions.push(Action::StopJob(job.id.clone()));
                     }
                 });
             }
         });
-        if !job.allows.is_empty() {
-            ui.label(
-                RichText::new(format!("It {}", job.allows))
-                    .size(12.5)
-                    .color(theme::DIM),
-            );
-        }
-        if !card.lines.is_empty() {
-            ui.add_space(4.0);
-            for line in &card.lines {
-                let text = RichText::new(line).monospace().size(12.5).color(theme::DIM);
-                ui.add(egui::Label::new(text).wrap());
-            }
-        }
-        if !job.summary.is_empty() {
-            ui.add_space(4.0);
-            // The result is what the card is for: it reads first.
-            let result = RichText::new(readable(&job.summary))
-                .size(13.5)
-                .color(theme::TEXT);
-            ui.add(egui::Label::new(result).wrap());
-        }
-    });
 }
 
 /// A job's result as the operator reads it: a program's counts by room read "bedroom 2 ·

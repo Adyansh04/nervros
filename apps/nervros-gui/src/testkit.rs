@@ -2,9 +2,34 @@
 
 use rerun::external::egui;
 
+/// A window of `size` that draws `draw` in the app's style, run once.
+pub fn harness<'a>(
+    size: egui::Vec2,
+    mut draw: impl FnMut(&mut egui::Ui) + 'a,
+) -> egui_kittest::Harness<'a> {
+    let mut styled = false;
+    let mut harness = egui_kittest::Harness::builder()
+        .wgpu()
+        .with_size(size)
+        .build_ui(move |ui| {
+            // The letters are there from the frame after they are installed.
+            if styled {
+                crate::theme::apply(ui);
+                draw(ui);
+            } else {
+                style_for_tests(ui.ctx());
+                styled = true;
+            }
+        });
+    // Not until it rests: what runs keeps asking for the next frame.
+    harness.run_steps(3);
+    harness
+}
+
 /// Applies `re_ui`'s style for tests that draw widgets without the viewer.
-pub fn style_for_tests(ctx: &egui::Context) {
+fn style_for_tests(ctx: &egui::Context) {
     rerun::external::re_ui::apply_style_and_install_loaders(ctx);
+    crate::theme::install(ctx);
 }
 
 /// How far CI's software rasterizer may differ from the GPU the snapshots come from: its
