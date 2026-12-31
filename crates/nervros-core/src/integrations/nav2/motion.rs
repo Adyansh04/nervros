@@ -181,9 +181,9 @@ impl Motions {
 
     /// Walks through `places`, separated by commas, without stopping at them, and stops at the last.
     async fn walk_route(&self, places: &str, ctl: &Control) -> Result<(), Failed> {
-        let route = self.route(places).await?;
+        let (route, names) = self.route(places).await?;
         let through: Vec<(f64, f64)> = route.iter().map(|&(x, y, _)| (x, y)).collect();
-        let _shown = self.show(&format!("through {places}"), &through);
+        let _shown = self.show(&format!("through {names}"), &through);
         // Nav2 ends a route at once when the robot already stands at its end, as a round
         // does: such a route walks the rest first, then back to its end.
         let (way, end) = match route.split_last() {
@@ -353,11 +353,12 @@ impl Motions {
         ))
     }
 
-    /// The poses a route passes through: each a place or a room, in order, facing on along it.
-    async fn route(&self, names: &str) -> Result<Vec<(f64, f64, f64)>, String> {
+    /// The poses a route passes through, each a place or a room, in order, facing on along it; and
+    /// what the operator calls them.
+    async fn route(&self, names: &str) -> Result<(Vec<(f64, f64, f64)>, String), String> {
         let ctx = (&self.profile, self.places.as_ref(), self.robot.as_ref());
         let mut from = self.here().map(|(x, y, _)| (x, y));
-        let mut out = Vec::new();
+        let (mut out, mut called) = (Vec::new(), Vec::new());
         for name in names
             .split([',', ';'])
             .map(str::trim)
@@ -382,11 +383,12 @@ impl Motions {
                 .unwrap_or_else(|| from.map_or(0.0, |(fx, fy)| (spot.y - fy).atan2(spot.x - fx)));
             out.push((spot.x, spot.y, yaw));
             from = Some((spot.x, spot.y));
+            called.push(spot.what);
         }
         if out.is_empty() {
             return Err("the route names no places".to_owned());
         }
-        Ok(out)
+        Ok((out, called.join(", ")))
     }
 }
 
@@ -745,11 +747,9 @@ impl NativeSkill for Native {
                 (Some(at), Vec::new(), note)
             }
             Kind::WalkRoute => {
-                let route = m.route(arg("places")).await.ok()?;
-                let note = format!(
-                    "goes through {} without stopping; Nav2 plans the way between",
-                    arg("places")
-                );
+                let (route, names) = m.route(arg("places")).await.ok()?;
+                let note =
+                    format!("goes through {names} without stopping; Nav2 plans the way between");
                 (route.last().copied(), route, note)
             }
             Kind::Wait => (None, Vec::new(), format!("waits {} s", arg("seconds"))),
