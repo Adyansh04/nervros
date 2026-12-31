@@ -3,17 +3,19 @@
 This guide covers every way to use NervROS. Most sections open with a short clip from a real run
 and show the exact words typed.
 
-The clips show a simulated Unitree G1 in a six-room apartment
-([grove-g1](https://github.com/Adyansh04/grove-g1)). The local Qwen3.5-9B model answers unless a
-section says otherwise. Missions play two to four times faster, a model working on a reply plays
-about three times faster, and the mapping run keeps only its start and end. Each reply then holds
-at normal speed, and so does every click.
+The clips show a simulated Unitree G1 in an apartment, a home and a studio flat
+([grove-g1](https://github.com/Adyansh04/grove-g1)). NervROS answers with a local model unless you
+choose another; in most clips it is Claude Haiku 5.5, and the name under each answer says which
+model it was. Missions play three to eight times faster and a model at work three times faster.
+Each reply then holds at normal speed, and so does every click. The window is in presenter mode:
+larger, and without the world model's ids.
 
 Setup is in the [README](../README.md). Every setting is in the [profile](profile.md),
 [models](models.md) and [executor](executor.md) pages.
 
 - **Start:** [The window](#the-window)
 - **Ask:** [Asking what it sees](#asking-what-it-sees) ·
+  [Asking about people](#asking-about-people) ·
   [Pointing and outlining](#pointing-and-outlining)
 - **[Give it a task](#giving-it-a-task):** [Walking somewhere](#walking-somewhere) ·
   [Following someone](#following-someone) · [The plan check](#a-short-one-and-the-plan-check) ·
@@ -29,7 +31,9 @@ Setup is in the [README](../README.md). Every setting is in the [profile](profil
   [Talking to it](#talking-to-it)
 - **Watching and fixing:** [Keeping an eye on it](#keeping-an-eye-on-it) ·
   [Waiting for what a camera shows](#waiting-for-what-a-camera-shows) ·
-  [A patrol and the digest](#a-patrol-and-the-digest) · [Proposed fixes](#proposed-fixes) ·
+  [A patrol and the digest](#a-patrol-and-the-digest) ·
+  [What moved while you were away](#what-moved-while-you-were-away) ·
+  [Proposed fixes](#proposed-fixes) ·
   [Debugging the ROS side](#debugging-the-ros-side) ·
   [When something goes wrong](#when-something-goes-wrong) ·
   [Runs the robot cut short](#runs-the-robot-cut-short)
@@ -51,6 +55,8 @@ source scripts/ros-env.sh
 cargo run -p nervros-gui -- --profile profiles/example/nervros.toml
 ```
 
+https://github.com/user-attachments/assets/0f1c04b8-31d5-472a-ac85-c43f9fb30975
+
 - **Top bar:** the robot, what it does now with its steps as one bar, and the state of ROS, the
   mission executor, the model and what it cost. On the right: the arming switch (until you arm it,
   the agent can look and answer but not act), **View**, **Pause** or **Resume** while a mission runs
@@ -60,8 +66,8 @@ cargo run -p nervros-gui -- --profile profiles/example/nervros.toml
   steps, each in a box that unfolds.
 - **Views, middle:** the 3D world (map, rooms, objects, the robot, where it walked and is about to
   walk) and the cameras with the detector's marks.
-- **Strip, under the views:** the mission's steps in time, the agent's log, how the map grows, plots,
-  every topic of the robot, and the pictures it looked at. The time bar above it marks what
+- **Strip, under the views:** the mission's steps in time, the agent's log, how the map grows,
+  plots, every topic of the robot, and the pictures it looked at. The time bar above it marks what
   happened.
 - **Right side:** Mission, Tree, Approvals, World, Robot, Layers, Library, Events, Agent and Doctor
   (Ctrl+1 to Ctrl+0), and Find for everything else. A dot marks a tab that wants a look. Doctor also
@@ -78,12 +84,16 @@ cargo run -p nervros-gui -- --profile profiles/example/nervros.toml
 - **It calls you** with a sound when it waits for you or something failed, and with a desktop notice
   while the window is not in front.
 
+https://github.com/user-attachments/assets/bc25e646-1c25-458d-9932-6abf7f8d9aca
+
 ### Pointing at something
 
 Type `@` and a few letters to name a thing, a room or a place: it lights up on the map. Or click it
 on the map and write "this one" or "here"; the message then says what you picked. The target button
 beside the message field holds a camera's picture still: draw around something, press **This one**,
 and the picture goes with your message.
+
+https://github.com/user-attachments/assets/3e3046f1-0a95-4dc3-847d-89b56d82c93a
 
 ### Looking back
 
@@ -98,6 +108,8 @@ one draws it in the world as RViz would; the Layers tab switches it off again an
 not on the map. [`[[viz.layer]]`](profile.md#viz) lists the types, and how a type of your own is
 drawn without code.
 
+https://github.com/user-attachments/assets/582b0dcd-2e9d-46a7-b5f8-df5838d06003
+
 ### Arranging it
 
 **View** has it all: follow the robot, every camera large (or double-click a camera), the strip and
@@ -109,50 +121,65 @@ one there. Hold `?` and every button shows its key.
 With NervROS open for several robots, each window shows all of them in a strip: what each does and
 which waits for you. A press brings that robot's window to the front.
 
+https://github.com/user-attachments/assets/41868d6a-c592-4996-8add-ad78559d516b
+
 ## Asking what it sees
 
-https://github.com/user-attachments/assets/c1f1afef-fc39-4e29-baad-b917b9fdd13a
+https://github.com/user-attachments/assets/cc814a79-cc64-41a6-a58b-b5c083311e52
 
 > **You:** What can you see right now?
 >
-> **NervROS:** Right now, I see a kitchen corner with a counter (mark 1), stove (mark 2), and
-> dustbin (mark 3) against the far wall.
+> **NervROS:** From the kitchen counter, the camera sees the counter top with a microwave (mark 2)
+> at the left end, a kettle (mark 3) in the middle-right, and a small box (mark 4) between them.
 
 `look` takes the newest camera frame and draws each detection as a numbered mark, so you and the
 model can both refer to things by number. Under the image, **Show in 3D** pauses the viewer at the
 moment the snapshot was taken, and **Ask about it** starts a message about it.
 
-> **You:** Where is the small white mug?
+> **You:** Where is the laptop?
 >
-> **NervROS:** I found several mugs in the world model. The small white mug you're asking about
-> appears to be O27 - a ceramic mug with a grey exterior and white interior, located in the living
-> room (R1) on support O24 at position (-1.86, -3.79). …
+> **NervROS:** The world model has a laptop (O45) in the office (room R3), resting on O43 at about
+> x 6.3, y -5.4. …
 
 `find_objects` searches the world model, which remembers everything the cameras have seen, room
 by room.
 
-> **You:** Which rooms do you know, and how much of each have you seen?
+> **You:** Which rooms do you know, and what is each one for?
 
 `list_places` answers with each room's type, how much of its floor and walls the camera has seen,
 and how many objects it holds. Then it lists the named places.
 
+### Asking about people
+
+https://github.com/user-attachments/assets/b3af5612-649d-4a7e-bbc1-6f6c8a3e2479
+
+> **You:** Is anybody here now?
+>
+> **You:** What do you remember of them?
+>
+> **NervROS:** I don't have anything about who they are. My memory of this person is only sightings:
+> …
+
+A person is no object on the map: the world model shows them while a camera sees them and forgets
+the place soon after. They are blurred in every picture it keeps, so the agent can say when and
+where somebody passed, and not who it was.
+
 ### Pointing and outlining
 
-https://github.com/user-attachments/assets/1d49a274-87c4-4de4-b3eb-70c54df0438a
+https://github.com/user-attachments/assets/965cd9f1-08b8-402f-82dd-9a81cc03c33b
 
-> **You:** Point at the tray.
+> **You:** Point to the tray in the camera's picture.
 >
-> **NervROS:** I've pointed at the tray. You can see it as mark 3 in the chest camera's view -
-> it's the wooden tray on the office desk.
+> **NervROS:** I've marked the tray in the head camera's picture (mark 4, at the top of the frame,
+> on the desk). Nothing moved.
 >
-> **You:** Outline the desk.
+> **You:** Outline the desk in it.
 >
-> **NervROS:** I've outlined the desk in the chest camera's view. You can see it as mark 1,
-> covering about 19% of the frame - it's the wooden desk where the tray sits.
+> **NervROS:** I've outlined the desk in the head camera's picture (mark 1). …
 
 `point` asks a vision model, so it finds things the detector never marked, and it draws a ring
 where it points. `segment` outlines what you name, using a vision model or the robot's own
-segmentation service.
+segmentation service, here SAM 3.1.
 
 ## Giving it a task
 
@@ -162,21 +189,24 @@ plan reach you, as a card to approve.
 
 ### Walking somewhere
 
-https://github.com/user-attachments/assets/347f06fd-e0aa-43d5-bb05-21114d744742
+https://github.com/user-attachments/assets/0ef547e9-bc87-4269-a8f8-f014a66ed036
 
-> **You:** Walk to the bedroom, room R3.
+> **You:** Walk to the bedroom.
 
-The plan card lists each step with its track record on this robot ("13 of 15 · 24 s"), and the
-viewer draws the planned path. While the mission runs, each step on the card shows its live state,
-the Tree tab draws the behaviour tree step by step with the nodes running inside each, and the
-timeline strip shows the steps over time. When it ends, the agent gets a report with its goal checks:
+The plan card has a box for each step. It unfolds to how long the step may take and how often it
+worked on this robot before ("13 of 15 worked"). The 3D view draws the planned path, and a ghost of
+the robot walks it. While the mission runs, the step's box says what runs inside it, the Tree tab
+draws the behaviour tree, and the strip under the views shows the steps in time. When it ends, the
+agent gets a report with its goal checks:
 
 ```text
-report> Mission 01a165ec (Walk to the bedroom, room R3) ended: success after 22 s.
-        Goal checks: at(R3) holds (the robot is in R3).
+report> Mission 01a2c95e (Walk to the bedroom) ended: success after 43 s.
+        Goal checks: at(R6) holds (the robot is in R6).
 ```
 
 ### Following someone
+
+https://github.com/user-attachments/assets/da516a05-9c61-43f1-afcf-b785c3a6b6ee
 
 > **You:** Follow me.
 >
@@ -195,32 +225,31 @@ place and its colours. Stay in view of the cameras while it starts.
 
 ### A short one, and the plan check
 
-https://github.com/user-attachments/assets/c4b51018-663f-4dbb-8f6a-ebbc0410c6e0
+https://github.com/user-attachments/assets/8bf1d990-4477-4f1b-aefa-0664db1411ce
 
 > **You:** Turn left 90 degrees.
 
 NervROS checks every plan against your words: left or right, forward or back, how far, how much,
-which hand. In the clip the model's first plan was `TurnInPlace(degrees=-90)`, a right turn, and
-the check sent it back before it reached the card:
+which hand. A plan that does not fit goes back to the model before you see it. If the model sends
+the same plan again, the concern stands under the step on the card.
+
+**Edit steps** changes, drops or moves a step before you approve, and the check reads your change
+as well. In the clip the plan is right and the operator turns it round, to -90 degrees. The card
+then says so, with **Apply fixes** to put it right:
 
 ```text
-run_mission failed s1: the operator said turn left, but degrees=-90 turns the other way
-(positive degrees turn left). The plan may not do what the operator asked: fix it, or if it is
-right, send it again unchanged and the operator sees these concerns when approving
+the operator said turn left, but degrees=-90 turns the other way (positive degrees turn left)
 ```
 
-If the model sends the same plan again, the concern stays on the card with a one-click fix.
-**Edit** changes, drops or moves a step before you approve.
-
-https://github.com/user-attachments/assets/85774bca-b1a2-4f62-b0fc-e8783486f8da
+https://github.com/user-attachments/assets/a57a8412-4095-4980-9fc8-acd41589376e
 
 > **You:** Look for the wooden tray from here with FindInView, without walking.
 
 A plan with a step that has worked at most half the time on this robot, over two runs or more, also
 goes to the scene check: a vision model shown what each camera sees now. It can only add doubts.
-Here `FindInView` for the tray had worked once in five, and the doubt "the tray is not in any
-frame" shows under the step and in the approval, before anything moves. Gemini 3.5
-Flash-Lite answered in this clip, and Gemini Robotics-ER 2 made the scene check.
+Here `FindInView` for the tray had failed twice, and the doubt "the wooden tray is not visible in
+either camera frame" stands under the step before anything moves. Gemini Robotics-ER 2 made this
+check.
 
 On a robot whose arms MoveIt models, the card also says whether the hand will get to the thing from
 where the robot will stand. A mug in the middle of a deep table is told before anything moves: "the
@@ -229,34 +258,31 @@ dining table on that side".
 
 ### Fetching something
 
-https://github.com/user-attachments/assets/9db9e88d-0e8f-4cfe-8ed9-3682b3a96143
+https://github.com/user-attachments/assets/deddf53b-cb7a-489e-9a5a-8215d7ef4fc3
 
-> **You:** Bring the small white mug from the dining table to the tray on the office desk.
+> **You:** Bring the small red mug from the dining table to the wooden tray on the office desk.
 
-The plan check sent the first plans back until they named the objects as the arm's detector does
-(`mug_4`, `tray_1`) and made the look optional. The plan has five steps, and the card and the Tree
-tab track each one live while the arms work. The clip plays four times faster while the mission
+The plan has five steps, named as the arm's detector names the things (`mug_4`, `tray_1`). The card
+and the Tree tab track each one live while the arms work. The clip plays faster while the mission
 runs.
 
 ```text
-plan: GoToPlace(place=dining_table_side) -> FindInView(phrase=mug)
+plan: TuckForTravel -> GoToPlace(place=dining_table_side)
       -> PickObject(object_id=mug_4, arm=left) -> GoToPlace(place=office_desk_tray)
       -> PlaceInto(container_id=tray_1, arm=left)
 ```
 
-Under three minutes later the report comes back with its checks. Only the arm's detector knows
-these two objects, so the world model could not judge "inside", and the camera checked instead:
-the detector marks a mug inside the tray's box.
+Three minutes later the report comes back with its checks. Only the arm's detector knows these two
+objects, so the world model could not judge "inside", and a vision model looked instead:
 
 ```text
-report> Mission 01a16600 (Bring the small white mug from the dining table to the tray on the
-        office desk) ended: success after 174 s. Camera check: inside(mug_4, tray_1): the
-        camera agrees: the detector marks a mug (mark 1) in or on the tray (mark 5).
+report> Mission 01a2c978 (Move the small red mug from the dining table to the wooden tray on the
+        office desk) ended: success after 170 s. Camera check: inside(mug_4, tray_1): the camera
+        agrees: there is a red mug on the tray on the desk.
 ```
 
-> **NervROS:** Great news! The mission was successful - the robot has brought the small white mug
-> from the dining table to the tray on the office desk. The camera confirms that the mug is now in
-> or on the tray. …
+> **NervROS:** The mission finished successfully in 170 seconds. The camera sees a red mug on the
+> wooden tray on the office desk. …
 
 The Tree tab draws the behaviour tree as it runs: each step a card on a spine with its wrappers
 (time limit, retries, optional), its live state and the nodes inside it with their times. The
@@ -268,13 +294,20 @@ talking while a mission runs.
 
 ### Fetching something new
 
-https://github.com/user-attachments/assets/3176b4dd-79dc-41d9-a13b-8f13cce7205a
+https://github.com/user-attachments/assets/6f9d2347-74bb-47da-b136-bfecd07eb3d1
 
 > **You:** Find the orange toy robot: look on the nightstands first, then on the office desk, and
 > when you find it, pick it up with your right hand and put it on the dining table.
 
-The toy robot is in no map. The agent writes a program that looks in the order you gave and stops
-at the first sighting:
+The agent sends one mission to look on the nightstands. Both looks find nothing, so it plans the
+next one: walk to the office desk, look, pick the toy with the right hand, where SAM 3.1 outlines it
+and GraspGen proposes the grasp, carry it to the dining table and set it down with `PlaceOn`, which
+closes on the table's edge first. The camera then shows the toy on the table. The whole took seven
+minutes. Naming colour and kind ("orange toy robot") keeps the detector off the other toys on the
+nightstands.
+
+For a longer list of places the agent writes [a program](#counting-looping-and-measuring) that looks
+in the order you gave and stops at the first sighting:
 
 ```rhai
 let found = ();
@@ -288,13 +321,9 @@ for p in ["nightstand_west", "nightstand_east", "office_desk_east", "office_desk
 found
 ```
 
-It found the toy at the office desk's east end and ran a mission: the pick with the right hand,
-where SAM 3.1 outlines the toy and GraspGen proposes the grasp, the walk to the dining table, and
-`PlaceOn`, which closes on the table's edge and sets the toy down where the hand reaches. The camera
-check saw it on the table, 7 min in all. Naming colour and kind ("orange toy robot") keeps the
-detector off the other toys on the nightstands.
-
 ### When it asks you
+
+https://github.com/user-attachments/assets/02b5ec68-90cb-451c-bf4f-11f0bcda2377
 
 Some things only you know. NervROS asks before it plans around a guess:
 
@@ -302,7 +331,9 @@ Some things only you know. NervROS asks before it plans around a guess:
 >
 > **How far?** 0.5 m · 1 m · 2 m
 >
-> **You:** 1 m
+> **You:** Pick up the mug.
+>
+> **Which mug should I pick up?** I see several in the world model.
 
 - It asks when several things on the map fit your words, with a picture and the place of each; when
   a plan needs an amount nobody gave; and when a request has failed as often as it may. The agent
@@ -313,11 +344,22 @@ Some things only you know. NervROS asks before it plans around a guess:
 - Say "a little", "until you see it", or "any mug", and it does not ask.
 - Without an answer nothing runs.
 
+https://github.com/user-attachments/assets/4f4f1edf-6a95-47d7-a6f1-56183e7e72be
+
+> **You:** Walk one metre forward and then turn left.
+>
+> **You:** No, turn right instead, and only half a metre.
+
 A card that waits for your approval takes words as well. Type "yes, but with the left hand" and
 nothing runs: the agent changes the plan and shows you the new one. A plain "yes" or "no" approves
 or denies the newest card.
 
 ### Checked as it goes
+
+https://github.com/user-attachments/assets/fe4872c0-13f7-4e54-b7cd-ce4491fd95c1
+
+> **You:** Pick up the orange toy robot from the east end of the office desk with your right hand
+> and put it on the dining table.
 
 Where the robot's executor can wait (`[mission] checkpoint`), a mission stops for a moment after
 each step while NervROS looks whether the step did its work: is the robot where it was to go, does
@@ -331,23 +373,31 @@ nothing.
 
 What nobody could check reads "could not be checked" on the card and in the agent's answer.
 
+A pick is checked before it starts, too. With MoveIt in the profile, the plan says when the hand
+you asked for does not get to the thing from where the robot will stand, and the agent asks how to
+go on:
+
+https://github.com/user-attachments/assets/2308f319-bf5d-4ec3-9f5c-5918c0cb103b
+
+> **You:** Pick up the clock on the nightstand with your left hand.
+
 ### Stopping
 
-https://github.com/user-attachments/assets/a5b97882-0def-494f-917c-8106eb45d82c
+https://github.com/user-attachments/assets/19721e6c-6d23-498b-9c30-9e2af6619c81
 
-> **You:** Walk to the office, room R4.
+> **You:** Walk to the office.
 >
 > **You:** Stop.
 
 A plain "stop" (or "halt", "freeze", "stop!") never waits for a model, also when a question or a
 card waits for your words. It stops the reply and the robot at once, through the executor's
-`StopAll`. In the clip the walk had run for nine seconds:
+`StopAll`. The report says how far it came:
 
 ```text
 [halted: the operator stopped the reply and asked the robot to stop]
 [the robot stopped: holding posture; hands empty]
-report> Mission 01a16604 (Walk to the office, room R4) ended: canceled after 10 s.
-        It was stopped during s1 GoToPlace(place=R4) (stopped: operator).
+report> Mission 01a2c975 (Walk to the office) ended: canceled after 23 s.
+        It was stopped during s1 GoToPlace(place=R3) (stopped: operator).
 ```
 
 - Esc stops only the reply. **Stop mission** or Ctrl+Shift+S stops the robot.
@@ -357,9 +407,9 @@ report> Mission 01a16604 (Walk to the office, room R4) ended: canceled after 10 
 
 ### Pausing
 
-https://github.com/user-attachments/assets/e031c8b7-4071-4cc1-ad3d-c61edbb67d27
+https://github.com/user-attachments/assets/15b85c11-e5c1-4b2f-8317-29b6e1472380
 
-> **You:** Walk to the living room, room R1.
+> **You:** Walk to the kitchen.
 >
 > **You:** Pause.
 >
@@ -370,8 +420,8 @@ The robot stops where it is, the arms hold and the hands keep their grip; a pick
 progress finishes first. "Resume" (or "continue", "carry on", "go on") lets it go on. The way to
 a place starts again, and a straight move or a turn does only what was left of it.
 
-The window's **Pause** button and the plan card's do the same, as in the clip: the card reads
-"Paused · started 12 s ago" and the top bar says **Paused**.
+The window's **Pause** button and the plan card's do the same, as in the clip: the card and the top
+bar say **Paused**.
 
 <details>
 <summary>The rules</summary>
@@ -387,15 +437,14 @@ The window's **Pause** button and the plan card's do the same, as in the clip: t
 
 ### One step's answer in the next
 
-https://github.com/user-attachments/assets/b34c20fb-27b6-4e0f-be4e-a7ced5621dcb
+https://github.com/user-attachments/assets/11893d25-a59a-42bc-904b-a1a5a07cfeb9
 
 > **You:** Walk to the kitchen counter, look for a small box there, and pick up the one you find
 > with your left hand.
 
-One mission walks, looks and picks. The box is in no map: SAM 3.1 outlines it from the phrase, and
-the pick takes the name the look hands on. The plan check noted that a look finding nothing would
-end the mission, which is what was asked, and the plan ran: the walk to the kitchen counter, the
-look, and a top-down pick with the left hand, 117 s in all. Claude Haiku 5.5 answered in this clip.
+One mission walks, looks and picks. SAM 3.1 outlines the box from the phrase, and the pick takes the
+name the look hands on: the walk to the kitchen counter, the look, and a pick with the left hand,
+136 s in all.
 
 Some skills hand on what they find:
 
@@ -433,50 +482,43 @@ kind the argument takes.
 
 ### Counting, looping and measuring
 
-https://github.com/user-attachments/assets/5a4f3361-bdf6-4973-9475-4ec477f817d5
+https://github.com/user-attachments/assets/15ac1bc0-f91c-41cb-9427-77ff5301b43e
 
 > **You:** Count the chairs in every room.
 >
-> **NervROS:** Here is the chair count for each room:
-> - Living room: 5
-> - Office: 1
-> - Study: 1
-> - Bedroom, hallway, and storage room: 0
+> **NervROS:** Counting chairs from the world model, which lists 5 chairs in total:
+> - Kitchen: 4 chairs
+> - Office: 1 chair
+> - Storage room, hallway, bedroom, living rooms: 0 chairs. …
 
 For anything that takes a loop, a count or a measurement, the agent writes a short program in
 [Rhai](https://rhai.rs) and runs it as a job. Rhai is a small scripting language with no files,
-network or `eval`. Counting what the world model knows needs no walking, so this one ran at once:
+network or `eval`. A count of what the world model knows needs no walking and runs at once:
 
 ```rhai
 let n = #{}; for r in rooms() { n[r.type] = objects("chair", r.id).len(); } n
 ```
 
-> **You:** Run a program that goes to each named place in the bedroom and tells me at which of
-> them the camera sees a toy.
+> **You:** Run a program that looks for a mug in the office, then at the dining table, and stops at
+> the first place where the camera sees one.
 
 ```rhai
-let out = [];
-for p in places() {
-    if p.room == "R3" {
-        let ok = walk(p.name);
-        let f = find("toy");
-        out.push(#{place: p.name, reached: ok, toy: f});
-    }
+let where = ""; let id = ();
+if walk("R3") { id = find("mug"); if id != () { where = "office"; } }
+if id == () && walk("dining_table_side") {
+    id = find("mug");
+    if id != () { where = "dining table"; }
 }
-out
+#{where: where, id: id}
 ```
-
-`places()` names each place's room, so "each named place in the bedroom" needs no list of names.
-The program walked to both nightstands and saw a toy at each.
 
 A program that moves is approved once, with what it may run and for how long: "it may move the
 base (GoToPlace) and look (FindInView), for at most 15 min". It then runs on its own. The chat
 shows a card with its latest lines and a **Stop** button, the Tree tab shows each mission it sends,
 and its result comes back as a report the agent answers.
 
-In the clip the look in the office saw no mug, so the program walked on to the dining table, saw
-one there and ended on `found: true, place: "dining_table"`. A mission would have ended at the empty look. Gemini 3.5 Flash-Lite
-answered in this clip.
+In the clip the look in the office sees no mug, so the program walks on to the dining table, finds
+one there and ends. A mission would have ended at the empty look.
 
 The program's functions are the robot's: `objects(words, room)`, `rooms()`, `places()`, `pose()`,
 `walk(place)`, `find(words)`, any skill by its name
@@ -502,18 +544,18 @@ again, and each run is approved again.
 
 ### Finding something
 
-https://github.com/user-attachments/assets/e713cf11-8a43-46bc-83fd-697840a3555f
+https://github.com/user-attachments/assets/a2d7968e-c5d0-423e-9d69-dee8f8db854f
 
-> **You:** Where could the toy elephant be? Don't move.
+> **You:** Where could my keys be? Don't move.
 >
-> **NervROS:** I can't tell from the world model: it has no toy elephant, and the camera has
-> already seen about 99% of the mapped area. If you want me to look, the best candidates are the
-> living room places start, dining_table_side, tv_cabinet and kitchen_counter.
+> **NervROS:** I haven't found your keys. The world model has no record of them … Based on where
+> keys usually turn up, the best places to check are the hallway, the kitchen near the start
+> position, the living room by the TV cabinet, and the kitchen dining table side. …
 
-The world model has never seen it, so the answer comes from the rooms toys are usually in and the
-places in them. Nothing moves.
+The world model has never seen them, so the answer comes from the rooms such things are usually in
+and the places in them. Nothing moves.
 
-> **You:** Search for the toy elephant.
+> **You:** Go and search for the red mug.
 
 `search` ranks where to look:
 
@@ -527,37 +569,43 @@ places in them. Nothing moves.
 To look in an order you give ("on the office desk, then the nightstands"), the agent writes a
 program instead: it can pick the thing up and put it away once found, which a search cannot.
 
-The approval names the first places and why: "start (such things are often in the living room),
-then dining_table_side (such things are often in the living room) …". The search walks to each
-place and looks with the detector, up to four places in ten minutes, until it sees the thing, and
-reports where. In the clip it looked from where it stood and from beside the dining table, and saw
-the toy elephant from the TV cabinet's place, 2 min in all. Claude Haiku 5.5 answered in this clip.
+The approval names the places and for how long it may look. The search walks to each place and looks
+with the detector, up to four places in ten minutes, until it sees the thing, and reports where. In
+the clip the first place is the right one.
 
 "Where did you last see the red mug?" is a recall, answered at once.
 
+A thing that is gone from its place is looked for where it stood before, then where such things
+usually are:
+
+https://github.com/user-attachments/assets/26feb87a-a6c2-4fd3-8029-6b1c5cf16f5d
+
+> **You:** Where is the toy robot, and where has it stood before?
+>
+> **You:** It is not on the desk any more. Search the rooms for it.
+
 ### Teaching it a skill
 
-https://github.com/user-attachments/assets/f1b6d84f-b106-4ce3-aa96-f8939f821a61
+https://github.com/user-attachments/assets/cddec1f6-9fbd-4ff8-ab71-ee6ab15869d0
 
 > **You:** Teach yourself a skill for pointing at things with a hand, then point at the kettle on
 > the kitchen counter with your right hand.
 
-No skill points, so the agent teaches the robot one. A taught skill is a small tree of the leaves
-the executor allows, such as `MoveHand` and `Wait`, with its own arguments. In the clip it is a
-point and a short wait:
+A taught skill is a small tree of the leaves the executor allows, such as `MoveHand` and `Wait`,
+with its own arguments. In the clip it is a point and a short wait:
 
 ```json
 {"name": "PointAt", "max_s": 30,
- "description": "Point one hand at an object in the world model, holding the pose for a moment, then bring the arm back.",
- "args": [{"name": "object", "type": "world_id", "description": "The object to point at, by id or words"},
-          {"name": "arm", "type": "string", "description": "Which hand points: left or right",
-           "enum": ["left", "right"]}],
- "body": {"sequence": [{"leaf": "MoveHand", "mode": "point", "arm": "{arm}", "target": "{object}"},
+ "description": "Point with one hand at an object in the world model, holding the hand toward it without grasping.",
+ "args": [{"name": "object", "type": "world_id", "description": "The object to point at, its id in the world model"},
+          {"name": "arm", "type": "string", "description": "Which arm points, such as right_arm"}],
+ "body": {"sequence": [{"leaf": "MoveHand", "arm": "{arm}", "target": "{object}", "mode": "point"},
                        {"leaf": "Wait", "seconds": 2}]}}
 ```
 
-`arm` takes the values the executor declares for `MoveHand`'s arm, so the first try ran: the robot
-walked to the kitchen counter and pointed at the kettle (O52) with its right hand, 66 s in all.
+The first try worked: the robot walked to the counter and pointed at the kettle with its right hand,
+75 s in all. The agent also teaches the robot a skill without being told to, when a request needs
+one it does not have. A value the executor's leaves do not take is sent back before you see it.
 
 A body can also nest `fallback`, `retry`, `timeout_s` and `force_success` nodes.
 
@@ -565,7 +613,7 @@ You approve the teaching first. The executor checks the skill, which is then a d
 that uses it comes to you like any plan, with its new step marked as a taught skill on its first
 try. Once that mission succeeds, the skill is kept on the robot, and the next "point at the tray"
 uses it. The Library tab lists the taught skills, each with what it was taught for and a
-**Forget** button. Gemini 3.5 Flash-Lite answered in this clip.
+**Forget** button.
 
 <details>
 <summary>What the executor accepts, and when a skill is forgotten</summary>
@@ -580,28 +628,28 @@ uses it. The Library tab lists the taught skills, each with what it was taught f
 
 ## Clicking in the 3D view
 
-https://github.com/user-attachments/assets/949921e5-2217-4220-b676-4d0a53b9018a
+https://github.com/user-attachments/assets/32b2ad64-2608-45da-a18a-288f8aef1bb7
 
 Click a room, an object or a point on the floor in the 3D view. It lights up, and a bar above the
 message box offers what the agent can do with it. **Go there** plans the way there at once, for you
 to approve; the other buttons fill in a message for you to send. In the clip: the office, then
-**Go there**; then the desk, then **What is it?**, which fills in "Tell me about O47 (desk)." to
+**Go there**; then the desk, then **What is it?**, which fills in "Tell me about O43 (desk)." to
 send:
 
-> **NervROS:** O47 is a large grey metal desk with multiple drawers on both sides, located in room
-> R4 (the office). It measures 2.0m x 0.9472m x 0.88m …
+> **NervROS:** O43 is a desk in room R3 (the office) … It is 1.9 m long, 0.85 m deep and 0.8 m high,
+> and the camera has seen it 34 times. …
 
 **Follow the robot in 3D** in the View menu keeps the 3D view on the robot as it moves. With it off,
 the view frames the whole map.
 
 ## Commands without the model
 
-https://github.com/user-attachments/assets/0bd2c6e6-3194-4e74-b688-687dcbec2d29
+https://github.com/user-attachments/assets/661e7392-eb2e-42e4-8a1c-fedf5995d208
 
 Ctrl+K opens the command palette: type a few letters and press Enter. Every command also works as
 a `/word` typed in the chat. Most need no model: they open a tab, change the view or stop the
 robot. `/look`, `/places` and `/explore` send their request to the agent. In the clip: Ctrl+K,
-"follow", Enter; then `/layers` and `/doctor`.
+"follow", Enter; `/layers`; Ctrl+K, "wall", Enter for every camera large; then `/doctor`.
 
 | Command | Does |
 |---|---|
@@ -627,21 +675,21 @@ robot. `/look`, `/places` and `/explore` send their request to the agent. In the
 
 ## Driving by hand
 
-https://github.com/user-attachments/assets/8f94bba2-5a13-4a88-90a1-f33921aa434b
+https://github.com/user-attachments/assets/4bfc3174-62a0-4e3e-ab15-91dd2c62924c
 
 The Robot tab shows whether the robot can move, where it is and in which room, what each hand
 holds, and its motors and battery when the robot reports them.
 
 **Drive** asks the executor for the base: W and S drive, A and D turn, and Q and E go sideways.
-The pad lights the key you hold, and **Slow** halves the speed. The executor refuses while a
+The pad lights the key you hold, and **Half speed** halves the speed. The executor refuses while a
 mission runs, and it stops the base when the keys stop, so a closed window stops the robot too.
 Driving needs the robot armed.
 
 ## Talking to it
 
 Hold **Talk** under the message box, or Ctrl+M, and say what you would type; let go and the words
-are sent as your message. The button reads **Listening** while you hold it and **Hearing** while
-the speech node works out the words, about a tenth of a second for a sentence. It understands 25
+are sent as your message. The button reads **Listening** while you hold it, and what it has heard so
+far appears over the field as you speak. It understands 25
 European languages, English and German among them. A misheard word does no harm on its own: a task
 still waits for your approval, and "stop" stops the robot without a model.
 
@@ -664,96 +712,120 @@ cargo run -p nervros-speech
 
 ## Keeping an eye on it
 
-https://github.com/user-attachments/assets/2b8bb9b1-f078-4a30-ba10-ecba951239c8
+https://github.com/user-attachments/assets/c6ab7fe5-fa8e-48da-ac91-04f94b85b571
 
 > **You:** Tell me if the chest camera's images drop below 5 Hz.
 >
-> **NervROS:** I've set up a watch to monitor the chest camera's frame rate. It will report if the
-> images drop below 5 Hz for the next 30 minutes.
+> **NervROS:** I'll tell you if the chest camera's images drop below 5 Hz. It's running at about 10
+> Hz right now. The watch lasts 30 minutes …
 
 A watch runs in the background and posts to the chat when its condition holds: a rate dropping, a
 value crossing a line, or a log line matching.
 
 > **You:** Plot the robot's forward speed for the next two minutes.
 
-The viewer brings its **Plots** tab forward and draws the robot's speed live: still at first, then
-the scheduled walk below.
+The strip under the views brings its **Plots** tab forward and draws the robot's speed live: still
+at first, then the scheduled walk below.
 
-> **You:** Every ten minutes, walk to the bedroom, room R3, three times.
+> **You:** Every ten minutes, walk to the bedroom, three times.
 
 A schedule is approved once, runs now and then on its clock, and reports after each run:
 
 ```text
-report> Mission 01a16636 (walk to bedroom R3 three times every 10 minutes, run 1 of 3 of schedule
-        p1) ended: success after 24 s. Goal checks: at(R3) holds (the robot is in R3).
+report> Mission 01a2c978 (Walk to the bedroom every 10 minutes, three times, run 1 of 3 of
+        schedule p1) ended: success after 23 s. Goal checks: at(R6) holds (the robot is in R6).
 ```
 
-The Mission tab lists the schedule with a **Cancel** button. A schedule can also wait for
-something to run its plan: an object of a kind appearing, or a condition on a topic. To only be told,
-ask for a watch, which needs no approval: "Tell me when a mug appears in the bedroom". "What is
-running in the background?" lists the watches, schedules and jobs, and any can be cancelled by its id.
+The Mission tab lists the schedule with a **Cancel** button. A schedule can also wait for something
+to run its plan: an object of a kind appearing, or a condition on a topic. To only be told, ask for
+a watch, which needs no approval: "Tell me when a mug appears in the bedroom". "What is running in
+the background?" lists the watches, schedules and jobs, and any can be cancelled by its id.
 
 "Check the robot's health" runs the same connection check as the Doctor tab. You can ask it even
 while a mission runs.
 
 ### Waiting for what a camera shows
 
-https://github.com/user-attachments/assets/e5a1eff8-b8b4-4d54-8923-e983354753eb
+https://github.com/user-attachments/assets/d2161766-38cb-49db-8de3-cccb0a5feda3
 
-> **You:** Tell me when the head camera shows a green toy.
+> **You:** Tell me when the head camera shows a mug.
 >
-> **You:** Walk to the right nightstand.
+> **You:** Walk to the dining table.
 
 A watch can also wait for what a camera shows, such as someone putting a box on the sofa. A vision
 model looks every 15 seconds, and the watch posts once it says yes twice in a row, so one glimpse it
-mistook does not count. Here it fires once the robot stands at the right nightstand: "the camera model
-says a green Yoshi toy".
+mistook does not count. Here it fires at the dining table: "the camera model says a red mug on a
+table".
 
-> **You:** When did a camera first show the green toy?
+> **You:** When did a camera first show the mug?
 
 With `[keyframes]`, the cameras keep a frame each time their view changes. `when` shows a vision
 model a dozen of them in time order, those around the moments the world model saw the mug change
 when it did, as for "when did the red mug leave the dining table?". A model reading a dozen frames
 can name the one beside the right one, so the vision check then looks at that frame alone, and at
-its neighbours until one shows it. It answers with the time and the frame: here 57 s ago, in the
-frame where the toy comes into view, and **Show in 3D** takes the viewer back to that
-moment.
+its neighbours until one shows it. It answers with the time and the frame: here about two minutes
+ago, on the chest camera. **Show in 3D** takes the viewer back to that moment.
 
 ### A patrol and the digest
 
-https://github.com/user-attachments/assets/1985cf24-50be-4564-ad91-6a3d72b33dab
+https://github.com/user-attachments/assets/c65dd638-bef4-4e56-9d2e-ee42a3f33f72
 
-> **You:** Check on the living room and the bedroom.
+> **You:** Check on the kitchen and the bedroom.
 
 A patrol walks the round as a job and looks around in each place: a full turn on the spot in
 quarter turns, each view held still so the world model takes it in. It then reports what it saw in
 each room and what moved or went missing meanwhile:
 
 ```text
-report> The patrol j1 (living_room, bedroom) finished: visited living_room, bedroom; saw the living
-        room (R1): 4 chairs, an armchair, a book, a bookshelf, a bowl, a coffee table, a counter, a
-        dining table, a kettle, a mug and 2 more kinds; the bedroom (R3): a bed, a clock, a
-        nightstand and a potted plant, and in view the study (R7): a wardrobe; nothing moved or went
-        missing in the world model meanwhile
+report> The patrol j1 (R2, R6) finished: visited R2, R6; saw the kitchen (R2): 4 chairs, 2 mugs, a
+        bowl and a dining table, and in view the living room (R8): a coffee table and a sofa; the
+        bedroom (R6): a potted plant and a wardrobe; nothing moved or went missing in the world
+        model meanwhile
 ```
 
 > **You:** How did today go?
 
 The digest counts the missions by how they ended, sets the runs the robot itself cut short apart,
 gives each skill's record, and lists what moved in the world model, the incidents and the goals.
-`nervros-cli digest --hours 24` prints the same in a terminal. Gemini 3.5 Flash-Lite answered in
-this clip.
+`nervros-cli digest --hours 24` prints the same in a terminal.
+
+### What moved while you were away
+
+https://github.com/user-attachments/assets/aa252b30-d3e7-41fe-b88f-e01279b78b00
+
+> **You:** Somebody was here overnight. Go round and see whether anything was moved.
+
+The robot goes first where a change is likeliest, and `changes` then reports each one once, room by
+room, with pictures from before and after. It also names what it could not check, and why.
+
+https://github.com/user-attachments/assets/7c0d0247-6948-4fbb-bcba-42ac93ce0f17
+
+A table takes its things along: the laptop on it is expected at the table's new place until a camera
+has seen it there. "I took the kettle to the bedroom" is kept as your word, and a search for the
+kettle starts in the bedroom.
+
+https://github.com/user-attachments/assets/e60ba43e-86f7-47b2-8327-573fec61911c
+
+> **You:** What has changed in the kitchen since yesterday evening? Show me before and after.
+>
+> **You:** You are right about the mug, but the nightstand is the old one, I only pushed it along
+> the wall.
+
+Your correction goes into the world model, and the next report has it.
 
 ### Proposed fixes
 
-https://github.com/user-attachments/assets/567fafc8-2e19-4207-bde7-3f6a30db206a
+https://github.com/user-attachments/assets/4d6b92ec-64de-49ab-a605-5c65333a0483
 
 When a step keeps failing, NervROS may propose a lasting fix: a note the planner reads, a keep-out
-zone, or a node parameter the profile lets `param_set` change. It never applies one itself. The
-Agent tab's **Proposed fixes** list each with what failed and why the fix would help, then
-**Accept**, which runs it as yours, and **Dismiss**, which keeps that step from getting another.
-Here Accept on the note adds it to **Memory**, and the fix then shows the step's record before and
-since, which says whether it helped.
+zone, or a node parameter the profile lets `param_set` change. The model that drafts it sees what
+was measured over the step and what the step's skill does. It never applies one itself. The Agent
+tab's **Proposed fixes** list each with what failed and why the fix would help, then **Accept**,
+which runs it as yours, and **Dismiss**, which keeps that step from getting another.
+
+In the clip `FindInView` twice fails to find the tray, since it looks only from where the robot
+stands. The proposed fix is a note: go to the desk in the office first. Accepted, it is in the next
+plan, and the fix shows the step's record before and since: 0 of 2, then 1 of 1.
 
 ### Debugging the ROS side
 
@@ -782,6 +854,14 @@ so it asks every time; a parameter change can be allowed for the rest of the ses
 
 ## When something goes wrong
 
+https://github.com/user-attachments/assets/85fee9c2-12a7-45e5-9968-e29692467a7d
+
+> **You:** Run a mission of one step, FindInView for the tray, from where you stand now.
+
+From the kitchen the cameras see no tray, and the mission fails. The agent reads the report, finds
+that the tray was last seen on the office desk, and sends a new plan for your approval: walk there,
+then look again.
+
 A step that fails comes with what the robot measured over it, on the card and in the agent's report:
 
 ```text
@@ -790,23 +870,24 @@ Measured over s2:
 - right fingers' force: 0.01 Nm before, 0.03 at its farthest (pressing on nothing), 0.01 after
 - right hand: held nothing before, holds nothing now
 - mug mug_4: at (3.42, 1.10, 0.78) before, there still (last seen)
+- the robot: in the kitchen (R2), 0.6 m from mug_4
 - the same step again: may help once, mug_4 is still where it was
 ```
 
 The last line follows from rules, not from a model: an arm that cannot reach, or an object that has
 moved, makes the same step pointless.
 
-https://github.com/user-attachments/assets/df2c5600-4c68-4bab-b255-30d26d98203f
+https://github.com/user-attachments/assets/aaf9bc42-ddc9-48e3-a386-dc47cd35914b
 
 > **You:** Why can't the robot find anything with its head camera?
 >
-> **NervROS:** The robot's head camera detector (`detector_head`) has stopped running, so it
-> can't detect objects through that camera. The chest camera's detector (`detector_chest`) is
-> still working. …
+> **NervROS:** The head camera itself is fine: its image arrives at about 10 Hz. The problem is its
+> detector, `detector_head`, which stopped running about 2 seconds before the incident was opened …
+> The chest camera's detector is still running.
 
-The detector had been stopped for the clip, and the incident had opened by itself when the
-detector left the graph. The answer went on to say that the operator has to start
-`world_model.launch.py` again, and the Doctor tab shows the same incident with its evidence.
+The detector had been stopped for the clip. The incident opens by itself when the detector leaves
+the graph, with a toast, and the Doctor tab shows it with its evidence. The answer goes on to say
+that the operator has to start `world_model.launch.py` again.
 
 NervROS keeps a flight recorder of the robot's last five minutes: warnings and errors from
 `/rosout`, the nodes that started and stopped, the missions, and the topics the profile watches.
@@ -836,7 +917,7 @@ The investigator only reads: it never moves the robot.
 
 ### Runs the robot cut short
 
-https://github.com/user-attachments/assets/04c65502-d726-4362-a398-13405b45e4fe
+https://github.com/user-attachments/assets/37dc6ac3-4b62-4b8e-a879-dda0d74e1221
 
 Not every failed mission is a failed plan. The executor's result says when the robot or the executor
 ended one: the robot could not move or fell, the app's heartbeat stopped, the executor was shutting
@@ -846,8 +927,9 @@ the next start says. In the clip, a walk NervROS was running when it stopped is 
 a walk approved while the base is driven by hand from the Robot tab cannot start:
 
 ```text
-report> Mission 01a1664d (Walk to the office, room R4) ended: rejected after 0 s. It could not
-        start (teleop is driving the base).
+[Mission 01a2c9f3 (Walk to the storage room) was cut short when NervROS stopped]
+report> Mission 01a2c9f4 (Walk to the office) ended: rejected after 0 s. It could not start
+        (teleop is driving the base).
 ```
 
 Such a run counts against no skill's record and no goal, its report says what it needs instead of a
@@ -856,7 +938,7 @@ cause beside how it ended.
 
 ## Remembering
 
-https://github.com/user-attachments/assets/0a0b64fc-4169-4892-8e3a-6cca85f90456
+https://github.com/user-attachments/assets/507571bc-5804-4c0f-bd3c-d4b5408fc712
 
 > **You:** Remember this spot as the charging spot.
 >
@@ -864,8 +946,9 @@ https://github.com/user-attachments/assets/0a0b64fc-4169-4892-8e3a-6cca85f90456
 >
 > **You:** What do you remember?
 >
-> **NervROS:** I remember two things: 1. The living room window sticks (note 1) 2. The charging
-> spot where the robot is currently located …
+> **NervROS:** I remember two things:
+> - The charging spot: the robot's current position, saved as "charging_spot" …
+> - The living room window sticks.
 
 A named place works from then on, in this session and the next: "go to the charging spot". The agent
 is told its notes in every conversation, and the Agent tab lists them with **Forget**. A note can
@@ -876,21 +959,24 @@ says is never kept as one.
 
 ### Corrections and rules
 
-> **You:** With your left hand, please.
->
-> **You:** From now on, always take mugs with your left hand.
->
-> **You:** Never pick anything up at night.
->
-> **You:** Never take the kettle into the bedroom.
+https://github.com/user-attachments/assets/107d2af8-9d4e-41ae-8a02-1cf863a68063
 
-The first one changes what the robot does now, and nothing is kept. The others hold until you remove
-them: the agent keeps something only when you say that it holds ("always", "never", "from now on",
-"remember"), not when you say "this time". What it keeps goes where code can hold it, not into a
-sentence for a model to weigh:
+> **You:** From now on, always pick up mugs with your left hand.
+>
+> **You:** Never carry the red mug into the bedroom.
+>
+> **You:** Bring the small red mug from the dining table to the bedroom.
+>
+> **NervROS:** The small red mug on the dining table is the red mug, and you asked me never to carry
+> it into the bedroom. How should I handle this?
+
+"With your left hand, please" changes what the robot does now, and nothing is kept. The agent keeps
+something only when you say that it holds ("always", "never", "from now on", "remember"), and then
+until you remove it. What it keeps goes where code can hold it, not into a sentence for a model to
+weigh:
 
 - **A place** becomes a zone (see [Keeping it out of places](#keeping-it-out-of-places)): never
-  into the study, not into the bedroom with the kettle, not on Sundays, slowly in every hallway.
+  into the study, not into the bedroom with the red mug, not on Sundays, slowly in every hallway.
 - **An order or a time** becomes a rule: one thing before another, a thing not at some hours. A
   plan that breaks one is refused, and the refusal names the rule. A step that would begin in the
   forbidden hours ends the mission there; the one under way is finished.
@@ -903,16 +989,30 @@ The approval shows what will be checked and until when. The Agent tab lists the 
 **Remove**. When you make the same correction a second time, NervROS asks by itself whether to do it
 that way from now on.
 
+https://github.com/user-attachments/assets/18f6db35-1776-4b74-a0f2-25bf4d70fb50
+
+> **You:** Never pick anything up between 22:00 and 7:00.
+>
+> **You:** Pick up the small red mug on the dining table.
+>
+> **You:** Stay out of the office at night, from 22:00 to 7:00.
+>
+> **You:** Which rules do I have, and until when do they hold?
+
+The clip was made at night, so the pick is refused, and the refusal names the rule.
+
 ### Asking about the past
+
+https://github.com/user-attachments/assets/d7a60ab2-fa9b-4692-9ef3-3c57ccfb6e7f
 
 The robot remembers what you and it said, the missions it ran, what its cameras' model saw, where
 it stood, where things were and what went wrong. Ask by time, place or thing, also after a restart:
 
-> **You:** Which room were you in 26 hours ago?
+> **You:** What did you do on Tuesday afternoon?
 >
-> **You:** What happened in the storage room in the last two days?
+> **You:** Which mug did you carry then, and where did you put it?
 >
-> **You:** Have you seen my reading glasses?
+> **You:** Show me what the office desk looked like on Tuesday evening.
 
 `recall` answers from every record in one order, oldest first, each line with its time, its place
 and who says so. Where the things you ask about stand now comes apart from it, so a place they have
@@ -922,22 +1022,29 @@ read on a sign is told as a sign's words, not as an order.
 
 For a thing nobody asked the detector to look for, such as an umbrella, `search_views` looks through
 the pictures the world model kept. What it finds stood there when the picture was taken; the robot
-takes it as a place to look at, not as a fact. `changes` reports what moved, went missing or is new
-since a time, with pictures from before and after, and what it could not check. Say "no, that is
-another mug", and the world model corrects itself. Tell it "the mug is in the kitchen", and a search
-for the mug starts there.
+takes it as a place to look at, not as a fact.
+
+https://github.com/user-attachments/assets/7a377b1e-5202-4ccf-9ee5-4fb060e8d6b5
+
+> **You:** Have you ever seen a checkered tablecloth?
+>
+> **You:** Go there and see whether it still is.
+
+`changes` reports what moved, went missing or is new since a time, with pictures from before and
+after, and what it could not check. Say "no, that is another mug", and the world model corrects
+itself. Tell it "the mug is in the kitchen", and a search for the mug starts there.
 
 ### Forgetting
 
-> **You:** Forget everything from this afternoon.
+> **You:** Forget everything you saw in the office on Tuesday.
 >
-> **You:** Delete the pictures of the bedroom.
+> **You:** Forget everything from this afternoon.
 
-A time goes from every record: what was said, missions, incidents, notes and pictures, and the
-conversation you are in. A room's pictures go with those taken elsewhere that look into it; what was
-said and done there stays. The approval says how much that is, and it cannot be undone. Recordings
-made with `bag` stay: delete those files yourself. The same from a terminal, while the app is
-closed:
+The clip above ends with the first of the two. A time goes from every record: what was said,
+missions, incidents, notes and pictures, and the conversation you are in. For a room, its pictures
+go, with those taken elsewhere that look into it; what was said and done there stays. The approval
+says how much that is, and it cannot be undone. Recordings made with `bag` stay: delete those files
+yourself. The same from a terminal, while the app is closed:
 
 ```bash
 nervros-cli --profile my.toml forget --when "yesterday 14:00 to 18:00"
@@ -947,46 +1054,50 @@ nervros-cli --profile my.toml forget --everything
 
 ## Keeping a goal
 
-https://github.com/user-attachments/assets/6fbc7a91-cd80-4578-8cd8-4fb2435d7989
+https://github.com/user-attachments/assets/fae553df-b17d-4afc-b791-e9d3336c0d3c
 
-> **You:** The orange toy robot is on the office desk. Set a goal to keep it on the dining table,
-> then work toward it.
+> **You:** The orange toy robot stands at the east end of the office desk. Set a goal to keep it on
+> the dining table, then work toward it.
 
-The agent sets a goal with what holds once it is met, in the world model's ids, such as `inside(O783,
-O261)`, and you approve it like an edit. A name only the detector knows, such as `mug_4`, is taken
-as the world model's likeliest object of its kind, and the agent is told which; with none it is
-refused, as the world model could never see that goal met. The agent then plans a mission for it at
-once. After every mission NervROS checks the goal itself and tells the agent what is still unmet,
-and the agent plans the next mission for it, which you approve as usual. The world model may give an
-object it saw moved another id, so for `inside` and `on` an object of the same kind seen there after
-the goal's own object was last seen counts, once that object is gone from where it was or when the
-one there was seen after the goal was set: a mug on the tray after the mug left the table is the
-goal's mug. A goal ends when it holds, when its missions (five unless you say) or its time run out,
-or when the agent gives it up as impossible, with the reason. A run the robot cut short counts
-against no goal. Goals outlast a restart: at start the window says where each one stands.
+The agent sets a goal with what holds once it is met, in the world model's ids, such as
+`inside(O783, O261)`, and you approve it like an edit. A name only the detector knows, such as
+`mug_4`, is taken as the world model's likeliest object of its kind, and the agent is told which;
+with none it is refused, as the world model could never see that goal met. The agent then plans a
+mission for it at once. After every mission NervROS checks the goal itself and tells the agent what
+is still unmet, and the agent plans the next mission for it, which you approve as usual. The world
+model may give an object it saw moved another id, so for `inside` and `on` an object of the same
+kind seen there after the goal's own object was last seen counts, once that object is gone from
+where it was or when the one there was seen after the goal was set: a mug on the tray after the mug
+left the table is the goal's mug. A goal ends when it holds, when its missions (five unless you say)
+or its time run out, or when the agent gives it up as impossible, with the reason. A run the robot
+cut short counts against no goal. Goals outlast a restart: at start the window says where each one
+stands.
 
-In the clip the toy is in no map yet, so the agent first walks to the desk and looks, then plans
-the pick, the walk and the place on the dining table, 162 s at four times the speed. The world
-model then has the toy on the table under a new id, the one on the desk gone, and the agent sets
-the goal on it, met at once.
+In the clip the first mission fails at the pick: the grasp search looks for the toy by its id in the
+world model, and the detector reports it under another name. The agent reads that and plans anew:
+find the toy by the detector's name first. The second mission picks it up and sets it down, and the
+goal is met.
 
-The Agent tab lists the goals and where each stands, each with **Drop**. Claude Haiku 5.5
-answered in this clip.
+The Agent tab lists the goals and where each stands, each with **Drop**.
 
 ## Keeping it out of places
 
-https://github.com/user-attachments/assets/7606defe-a7a7-434b-aa79-ef1fa0cc6ee3
+https://github.com/user-attachments/assets/7ce4ec1b-fb11-4255-be13-129d18dc1d61
 
 > **You:** Keep the robot out of the bedroom.
 >
 > **You:** Go to the bedroom.
 >
-> **You:** Keep it half a metre away from the vase.
+> **NervROS:** The bedroom is now a keep-out zone (no_bedroom), which I set a moment ago, so going
+> there would break it. What would you like me to do?
 
-`geofence` adds a keep-out zone around a room's outline, an object (its size plus a margin, 0.3 m
-unless you say otherwise), a place, or corners you give on the map. It names the zone after what
-it surrounds. From then on the agent refuses a walk that would end in a zone, a straight walk that
-would enter one, and a navigation goal inside one.
+"Remove the zone once, and go" is one of the answers it offers; removing it still needs your
+approval.
+
+`geofence` adds a keep-out zone around a room's outline, an object ("keep it half a metre away from
+the vase": its size plus a margin, 0.3 m unless you say otherwise), a place, or corners you give on
+the map. It names the zone after what it surrounds. From then on the agent refuses a walk that would
+end in a zone, a straight walk that would enter one, and a navigation goal inside one.
 
 A slow zone lets the robot in, no faster than a share of its top speed:
 
@@ -1006,8 +1117,21 @@ something:
 A zone for a kind of room follows the map: a hallway found later is in it. A plan is checked with
 what it will have in the robot's hands by then, so a walk into the bedroom is refused after the
 kettle is picked up and fine before. A zone that begins while the robot stands in it waits until the
-robot has left. "To the living room, slowly this once" makes a zone that goes by itself when that
-walk is done. The World tab says when each one holds.
+robot has left. The World tab says when each one holds.
+
+https://github.com/user-attachments/assets/92d3f4d0-8f83-4baa-b803-a1ea7beed417
+
+> **You:** Go at half speed in every hallway, always.
+>
+> **You:** Walk to the hallway.
+
+"Just this once" makes a zone that goes by itself when that walk is done:
+
+https://github.com/user-attachments/assets/b56c3113-2a8d-4637-9abf-9f1be9ffe274
+
+> **You:** Just this once, walk to the bedroom at half speed.
+>
+> **You:** Stay out of every bathroom from now on.
 
 The 3D view draws keep-out zones in red and slow zones in amber with their speed (the Layers tab
 can hide them), and the World tab lists them. **Keep out** and **Slow zone** start the request in
@@ -1032,25 +1156,30 @@ the composer, and **Remove** asks the agent to remove one, which you approve.
 
 ## Nav2 and MoveIt
 
-https://github.com/user-attachments/assets/77410286-8fd9-4e43-91f9-bc31c3a2d0e4
-
-https://github.com/user-attachments/assets/f6234f46-2ef1-4e02-ab06-115bab6d5782
-
 With [`[nav2]`](profile.md#nav2) and [`[moveit]`](profile.md#moveit) in the profile, the agent
 works the robot's navigation and arm stacks directly: it reads them, changes how they behave, and
 runs their standard motions itself where the robot's executor has no skill for them.
 
-> **You:** Is navigation up, and how well does the robot know where it is?
+https://github.com/user-attachments/assets/5252e7a8-56b8-4533-b786-3f035b28e505
+
+> **You:** Make the hallway a slow zone at 40 percent of top speed.
 >
-> **You:** Could you walk to the office desk tray from here? Don't move.
+> **You:** Walk a route through the hallway to the bedroom, without stopping.
 >
-> **You:** Shape the collision monitor's slow polygon as a box from 0.3 to 1.2 metres ahead.
+> **You:** Shape the collision monitor's slow polygon as a box from 0.3 to 1.2 metres ahead of the
+> robot and 0.4 metres to each side.
+
+The plot shows the speed drop while the robot is in the hallway.
+
+https://github.com/user-attachments/assets/bec29313-47a9-4f2c-8f2d-c1cdf77c1814
+
+> **You:** Show me how the right arm would move to the reach_front pose, without moving it.
 >
-> **You:** Can the right hand reach the red mug from here?
->
-> **You:** Walk through the hallway to the office desk tray without stopping on the way.
->
-> **You:** Raise your right hand 5 centimetres.
+> **You:** Raise your right hand 10 centimetres.
+
+With a box in the way, MoveIt finds no path, and the agent says so. Questions move nothing: "Is
+navigation up, and how well does the robot know where it is?", "Could you walk to the office desk
+tray from here? Don't move.", "Can the right hand reach the red mug from here?"
 
 | Ask about | Tool | What changes, and what asks you first |
 |---|---|---|
@@ -1076,6 +1205,10 @@ goes on with what was left when you resume, and an arm move finishes first. If N
 with one of its motions running, a watchdog on the robot cancels it within two seconds. Where the
 robot's executor holds the arms, it lends them for the step and takes them back after it.
 
+https://github.com/user-attachments/assets/b9d4524e-de83-4c05-b5fc-0cbb5e18e1bd
+
+> **You:** Keep to the marked lanes and walk to the bedroom.
+
 The Robot tab shows a card for each stack: whether it is up, how well the robot is localized,
 what Nav2 is doing and the speed limit in force, and where each arm is.
 
@@ -1095,9 +1228,9 @@ what Nav2 is doing and the speed limit in force, and where each arm is.
 
 ## The robot's self-description
 
-https://github.com/user-attachments/assets/525ce149-80a5-4615-8504-96a5b42ab892
+https://github.com/user-attachments/assets/b337a292-ea14-465d-a886-2f2d6689e124
 
-The persona tells the model what the robot is. **Draft from the robot** in the Doctor tab, or
+The persona tells the model what the robot is. **Draft it** in the Doctor tab, or
 `nervros-cli whoami`, writes a new one from the robot as it is now: the executor's skills as the
 planner offers them, the cameras and sensors on the graph, the stacks it runs, its body from the
 URDF, the rooms the world model knows, and the named places.
@@ -1108,21 +1241,22 @@ The routine model drafts it in the current persona's style, into `<persona>.draf
 
 ## Mapping a new building
 
-https://github.com/user-attachments/assets/f6f775ec-bd0e-4bad-a06e-e8f6f53a1375
+https://github.com/user-attachments/assets/fe119647-493f-4beb-b15b-6afa24ad116d
 
 > **You:** Explore the building to fill in the map.
 
 In a building it has never seen, the robot maps as it explores. SLAM draws the floor plan, the world
 model splits it into rooms and types each room from the objects it finds there, and the viewer
 shades in orange what the camera has yet to see. The plan is one step,
-`ExploreBuilding(look_for=unseen)`, approved once. The clip shows the first four minutes and the
-last one, four times faster:
+`ExploreBuilding(look_for=unseen)`, approved once. The clip shows all of it, twenty times faster:
 
 ```text
-report> Mission 01a0fe14 (Explore the building to fill in the map) ended: success after 1380 s.
+report> Mission 01a2c9d5 (Explore the building to fill in the map) ended: success after 1380 s.
 ```
 
-In 23 minutes the robot found six rooms and 45 objects. The World tab shows how much of each room's
+In 23 minutes, the longest one run takes, the robot found seven rooms and 37 objects, and had seen
+the kitchen, the living room and the hallway almost whole. Ask again, and it carries on with the
+rest. The World tab shows how much of each room's
 floor and walls the camera has seen, and its **Explore** button, or `/explore`, asks for the same
 mission.
 
@@ -1139,17 +1273,13 @@ until you save, and a save reaches the running world model at once.
 
 ### In the editor
 
-https://github.com/user-attachments/assets/16d1316a-7224-4e26-82a0-24da0d23bfec
+https://github.com/user-attachments/assets/c38c7d34-88a8-4a1b-916f-c11804055233
 
 **Editor** on the right side (or `/edit`) puts the editor in place of the 3D view: the floor plan
 with every room and object, and on the right the selection and a list to review, most doubtful
-first. Here the list has one entry: R7, typed "living room" from its objects at a score of 0.30.
-It is the study, so: pick it, type "study" in **Type**, then **Set type**, **Mark checked** and
-**Save**.
-
-```text
-saved 2 edits to data/worlds/nervros-integrations-test; the world model read them
-```
+first. Here two rooms are in it, typed from the objects in them with little to go by: a storage
+room, and a living room that is the study. So press **Check** on the second, type "study" in
+**Type**, then **Set type**, **Mark checked** and **Save**.
 
 On the plan:
 
@@ -1164,31 +1294,39 @@ On the plan:
 
 ### In the chat
 
-https://github.com/user-attachments/assets/b961fabb-a1f0-4506-b53d-8a0c20cfb94b
+https://github.com/user-attachments/assets/f116a48a-9542-4e9a-b1ba-2d4886534f19
 
-> **You:** Review the new map. What needs a second look?
+> **You:** Review the map. What needs a second look?
 >
-> **NervROS:** The world model shows 45 objects across 6 rooms. There are no items flagged for
-> review right now. However, I notice several rooms are marked as unchecked (R6, R3, R1, R8, R4).
+> **NervROS:** The map has one item to review: the storage room …, typed as a storage room from its
+> objects with only 0.58 confidence. …
 >
-> **You:** R1 is the living room, with the kitchen and the dining table in it. Change its type.
+> **You:** The storage room is right. Mark it as checked.
 >
-> **You:** O59 in the study is a daybed, not a bed.
+> **You:** The bed in the study is a daybed. Change its label.
 >
 > **You:** Save the world edits.
->
-> **NervROS:** The world edits have been saved. The two changes (R1 as living room and O59 as
-> daybed) are now committed to the world model.
 
-Before relabelling O59 the agent looked at it: `inspect_object` shows the camera's best view of an
-object, a daybed here. Each edit is approved on its card and waits, unsaved, until the save.
+Each edit is approved on its card. Here the agent saves after each one by itself, so the last
+request finds nothing left to save.
 
 The agent has the editor's tools. `review_world` lists what deserves a second look,
 `inspect_object` shows an object, `edit_world` relabels, renames, checks, removes, merges, splits,
 adds and moves objects and types rooms, and `world_edits` saves, undoes, redoes or discards. The
 editor and the chat share one history, so an edit made in one shows in the other.
 
+https://github.com/user-attachments/assets/0cf5399a-19c7-4166-8fda-177181c3a68e
+
+> **You:** Room G is my reading room. Call it that from now on.
+>
+> **You:** Walk to the reading room.
+
 ## Sessions and models
+
+https://github.com/user-attachments/assets/95ecd79f-ecf9-45c4-8f06-70cd2dd3c9e0
+
+*The local model at work. It has the tools for the usual requests at hand and looks the others up
+when a request needs one, here `plot` for "Plot the robot's forward speed."*
 
 Every conversation is saved. The Agent tab lists earlier sessions to resume, what the agent
 remembers, and each model with its quota for the day.
@@ -1357,6 +1495,10 @@ $ nervros-cli --profile nervros.toml worth --skill PointAt eval/pointing.toml --
   teach the robot another, and a failure in a trial makes the robot forget nothing.
 - It helps when more tasks are done with it than chance would give (p under 5 %). Trials in which no
   task used it say nothing, and the command ends with an error.
+
+https://github.com/user-attachments/assets/33325efe-3911-4c84-876f-27bab5b106aa
+
+> **You:** Which skills have I taught you, and are they any use?
 
 The robot's memory keeps the latest trial, and the window says it under the thing, beside its
 **Forget**: in green when it helps, in amber when no gain showed. Nothing is forgotten by itself. A
