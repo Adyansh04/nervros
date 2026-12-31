@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -12,13 +13,18 @@ use super::rank::{Lookout, Seen, bare, label_word, rank};
 use crate::job::envelope::{DEFAULT_MINUTES, MAX_MINUTES};
 use crate::job::{Approval, Context, Envelope, JobKind, Jobs};
 use crate::mission::catalog::{Catalog, FIND_IN_VIEW, GO_TO_PLACE};
-use crate::mission::{Missions, NotRun, Outcome};
+use crate::mission::{Missions, NotRun, Outcome, check};
 use crate::tools::{Assessment, Risk, Status, Tool, ToolOutcome, ToolSpec};
 
 const DEFAULT_PLACES: u64 = 4;
 const MAX_PLACES: u64 = 8;
 /// Lookouts the approval names before "and N more".
 const NAMED: usize = 3;
+/// How long a find may take to reach the world model: it wants to see a thing more than once, by a
+/// robot that stands still.
+const PLACED_WITHIN_S: u64 = 8;
+/// How long ago the world model may have seen a thing to have seen it in this look, s.
+const IN_THIS_LOOK_S: f64 = 10.0;
 
 /// Says where to look, and searches.
 pub struct SearchTool {
@@ -252,10 +258,13 @@ async fn search(missions: &Arc<Missions>, ctx: &Context, plan: Plan) -> Result<S
                     .outputs
                     .iter()
                     .find(|(k, _)| k.ends_with("_object_id"))
-                    .and_then(|(_, v)| v.as_str())
-                    .map(|id| format!("; the detector calls it {id}"))
-                    .unwrap_or_default();
-                return Ok(format!("found {} at {at}{id}", plan.what));
+                    .and_then(|(_, v)| v.as_str());
+                let what = id.map_or_else(|| plan.what.clone(), |id| id.replace('_', " "));
+                let id = id.map_or_else(String::new, |id| format!("; the detector calls it {id}"));
+                let placed = placed(missions, &what)
+                    .await
+                    .map_or_else(String::new, |line| format!("; {line}"));
+                return Ok(format!("found {} at {at}{id}{placed}", plan.what));
             }
             (Outcome::Failure | Outcome::Timeout, "s1") => {
                 ctx.log(format!("could not get to {at}: {}", end.reason));
@@ -282,6 +291,21 @@ async fn search(missions: &Arc<Missions>, ctx: &Context, plan: Plan) -> Result<S
     );
     let _ = write!(text, " ({} places)", looked.len());
     Err(text)
+}
+
+/// Where the world model has `what`, once it has seen it in this look too; none when it does not in
+/// time, or sees several and nothing tells which is meant.
+async fn placed(missions: &Missions, what: &str) -> Option<String> {
+    let mut waits = 0..PLACED_WITHIN_S;
+    loop {
+        let seen = missions.observe().await;
+        match check::just_seen(&seen, what, IN_THIS_LOOK_S).as_slice() {
+            [found] => return Some(check::describe_seen(found, &seen)),
+            [] => waits.next()?,
+            _ => return None,
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Lookouts as the model reads them: what is there and why look are in the world model's words,

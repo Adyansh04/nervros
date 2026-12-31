@@ -700,6 +700,13 @@ pub fn find_object<'a>(
         })
 }
 
+/// The objects `phrase` names that were seen in the last `within_s` seconds.
+pub(crate) fn just_seen<'a>(seen: &'a Observed, phrase: &str, within_s: f64) -> Vec<&'a Value> {
+    let objects = seen.objects["objects"].as_array();
+    let fresh = |o: &&Value| named(o, phrase) && seen.now_s - seen_at(o) <= within_s;
+    objects.into_iter().flatten().filter(fresh).collect()
+}
+
 /// Where and when the world model last saw `found`: "small white mug O244: last seen 3 min ago
 /// in the office, on wooden tray O31".
 #[must_use]
@@ -1338,6 +1345,18 @@ mod tests {
         ] {
             assert_eq!(singular(many), one);
         }
+    }
+
+    #[test]
+    fn what_was_just_seen_is_told_by_its_name_and_when() {
+        let mug = |id: &str, sec: u64| json!({"id": id, "label": "mug", "last_seen": {"sec": sec}});
+        let mut seen = seen();
+        seen.objects = json!({"objects": [mug("O1", 998), mug("O2", 900)]});
+        let fresh = just_seen(&seen, "mug", 10.0);
+        assert_eq!((fresh.len(), &fresh[0]["id"]), (1, &json!("O1")));
+        assert!(just_seen(&seen, "cup", 10.0).is_empty());
+        seen.objects = Value::Null;
+        assert!(just_seen(&seen, "mug", 10.0).is_empty());
     }
 
     #[test]
