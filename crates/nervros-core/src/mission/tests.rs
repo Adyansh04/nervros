@@ -754,6 +754,7 @@ async fn a_failed_step_is_reported_with_what_was_measured_over_it() {
             "left hand: held nothing before, holds nothing now",
             "right hand: held O17 before, holds O17 now",
             "blue cup O18: at (1.10, 2.00, 0.00) before, there still (last seen)",
+            "the robot: 0.0 m from O18",
             "the same step again: may help once, O18 is still where it was",
         ]
     );

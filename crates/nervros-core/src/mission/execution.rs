@@ -478,7 +478,7 @@ impl Missions {
         if let Some(s) = self.session.get() {
             s.send(Command::Report(report));
         }
-        self.propose_fix(id, compiled, ended, &seen);
+        self.propose_fix(id, compiled, ended, &seen, &measured);
         let failed =
             ended.fault.is_none() && matches!(ended.outcome, Outcome::Failure | Outcome::Timeout);
         if asked && failed && lock(&self.run_failures).len() > self.config.max_replans as usize {
@@ -494,6 +494,7 @@ impl Missions {
         compiled: &Compiled,
         ended: &Ended,
         seen: &Observed,
+        measured: &[String],
     ) {
         let (Some(inbox), Some(ledger)) = (self.inbox.get().cloned(), self.ledger.get().cloned())
         else {
@@ -522,7 +523,15 @@ impl Missions {
                 typical_s: None,
                 last_failure: None,
             },
-            world: check::last_seen(step, seen),
+            does: lock(&self.catalog)
+                .as_deref()
+                .and_then(|c| c.skill(&step.skill))
+                .map_or_else(String::new, |s| s.description.clone()),
+            facts: if measured.is_empty() {
+                check::last_seen(step, seen).into_iter().collect()
+            } else {
+                measured.to_vec()
+            },
         };
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -550,8 +559,8 @@ impl Missions {
             }
             me.emit(Event::Notice {
                 text: format!(
-                    "a proposed fix waits for you in the Agent tab: {}",
-                    proposal.line()
+                    "a proposed fix waits for you in the Agent tab. {}",
+                    proposal.summary()
                 ),
             });
         });

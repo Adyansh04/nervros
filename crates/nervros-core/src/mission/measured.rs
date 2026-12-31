@@ -300,6 +300,7 @@ impl Measured {
             }
         }
         lines.extend(self.object_line(now));
+        lines.extend(self.robot_line(now));
         let (helps, why) = self.another_try(step, ended, now, before);
         lines.push(format!("the same step again: {helps}, {why}"));
         lines
@@ -338,6 +339,22 @@ impl Measured {
             }
         }
         Some(line)
+    }
+
+    /// Where the robot stands and how far it is from the middle of the step's object: a step that
+    /// works from where the robot stands may fail for no other reason.
+    fn robot_line(&self, now: &Observed) -> Option<String> {
+        let object = self.object_now(now)?;
+        let (x, y) = now.pose?;
+        let p = &object["pose"]["position"];
+        let away = (p["x"].as_f64()? - x).hypot(p["y"].as_f64()? - y);
+        let room = check::room_of_robot(now).map_or_else(String::new, |r| {
+            format!("in {}, ", check::room_said(now, r))
+        });
+        Some(format!(
+            "the robot: {room}{away:.1} m from {}",
+            text(object, "id")
+        ))
     }
 
     /// How far the step's object is from where it was as the step began, m; none when it is gone.
