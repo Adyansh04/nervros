@@ -651,6 +651,13 @@ fn part_of(date: Option<Date>, rest: &[&str], now: &Zoned, edge: bool) -> Option
             let before = on.checked_sub(1.day()).ok()?;
             return Some(between(&at(before, 20), &at(on, 6)));
         }
+        // "Last night 22:00" is yesterday's, "last night 2:00" the last one there was.
+        ["last", "night", time @ ..] => {
+            let (from, to) = times(time)?;
+            let late = from.or(to)?.hour() >= 12;
+            let before = on.checked_sub(1.day()).ok()?;
+            return part_of(late.then_some(before), time, now, edge);
+        }
         _ => {}
     }
     let (from, to) = times(&rest)?;
@@ -842,6 +849,10 @@ mod tests {
             ("at 18:00", "28 17:30 > 28 18:30"),
             ("yesterday 9", "28 08:30 > 28 09:30"),
             ("yesterday from 14:00 to 16:30", "28 14:00 > 28 16:30"),
+            ("last night at 22:00", "28 21:30 > 28 22:30"),
+            ("since last night 22:00", "28 22:00 > 29 15:20"),
+            ("last night from 23:00 to 2:00", "28 23:00 > 29 02:00"),
+            ("last night 2:00", "29 01:30 > 29 02:30"),
             ("between 9 and 11", "29 09:00 > 29 11:00"),
             ("14:00-15:00", "29 14:00 > 29 15:00"),
             ("since 9:00", "29 09:00 > 29 15:20"),
