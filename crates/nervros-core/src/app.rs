@@ -838,21 +838,20 @@ fn missions(
     Some(m)
 }
 
-/// A mission started before this session runs on unwatched: says so, once, at start.
+/// A mission started before this session runs on unwatched, as without a deadman: says so, once,
+/// at start.
 fn say_orphan(
     profile: &Profile,
     robot: &Arc<dyn RobotPort>,
     handle: crate::session::SessionHandle,
 ) {
-    let Some(state) = profile.mission.as_ref().map(|m| m.state.clone()) else {
+    let Some(mission) = profile.mission.clone() else {
         return;
     };
     let robot = Arc::clone(robot);
     tokio::spawn(async move {
-        let latched = robot
-            .latest(&state, "nervros_interfaces/msg/RobotState", ORPHAN_WAIT)
-            .await;
-        if let Some(text) = latched.ok().as_ref().and_then(orphan_notice) {
+        let state = crate::mission::settled_state(robot.as_ref(), &mission, ORPHAN_WAIT).await;
+        if let Some(text) = state.as_ref().and_then(orphan_notice) {
             handle.emit(crate::session::Event::Notice { text });
         }
     });

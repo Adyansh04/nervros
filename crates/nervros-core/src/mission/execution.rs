@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
-use nervros_ros::{Goal, GoalResult, RosError};
+use nervros_ros::{Goal, GoalResult, RobotPort, RosError};
 use serde_json::{Value, json};
 use tracing::Instrument as _;
 
@@ -15,8 +15,8 @@ use super::plan::{Author as By, Compiled, PlannedStep, arg};
 use super::report::Evidence;
 use super::rules::Forbidden;
 use super::{
-    Claim, EXECUTE, Fault, LIVENESS, LOST_AFTER, Missions, Outcome, Running, SERVICE_TIMEOUT,
-    STATE, STATE_FRESH, STATUSES, camera, check, goals, history, inbox, ledger,
+    Claim, EXECUTE, Fault, LIVENESS, LOST_AFTER, MissionConfig, Missions, Outcome, Running,
+    SERVICE_TIMEOUT, STATE, STATE_FRESH, STATUSES, camera, check, goals, history, inbox, ledger,
 };
 use crate::lock;
 use crate::session::{Command, Event};
@@ -24,6 +24,10 @@ use crate::tools::{Status, ToolOutcome};
 
 /// How long stopping a lost mission waits on its goal's cancel, and then on `StopAll`.
 const LOST_STOP: Duration = Duration::from_secs(5);
+/// How long the executor's state is waited for.
+const STATE_WAIT: Duration = Duration::from_secs(1);
+/// What the executor may take past its deadman's time to stop a mission and to say so.
+const DEADMAN_MARGIN: Duration = Duration::from_millis(1500);
 
 impl Missions {
     /// Runs an approved plan, unless a mission runs or this one just failed the same way.
@@ -813,7 +817,8 @@ impl Missions {
             return;
         };
         // Unread is not idle: a mission the executor still runs would be recorded as cut short.
-        let Some(state) = self.executor_state().await else {
+        let config = &self.config;
+        let Some(state) = settled_state(self.robot.as_ref(), config, STATE_WAIT).await else {
             tracing::info!(
                 "the executor's state is not known yet: the missions left running stay open"
             );
@@ -891,15 +896,29 @@ impl Missions {
     /// The executor's state, if it sent one lately.
     pub(super) async fn executor_state(&self) -> Option<Value> {
         self.robot
-            .latest_fresh(
-                &self.config.state,
-                STATE,
-                Duration::from_secs(1),
-                STATE_FRESH,
-            )
+            .latest_fresh(&self.config.state, STATE, STATE_WAIT, STATE_FRESH)
             .await
             .ok()
     }
+}
+
+/// The executor's state at start, waited for `wait`. While it runs a mission it is read again once
+/// the executor's deadman has had its time: a mission no NervROS beats for is over by then.
+pub(crate) async fn settled_state(
+    robot: &dyn RobotPort,
+    config: &MissionConfig,
+    wait: Duration,
+) -> Option<Value> {
+    let read = || robot.latest_fresh(&config.state, STATE, wait, STATE_FRESH);
+    let state = read().await.ok()?;
+    let runs = state["mission_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty());
+    if !runs || config.heartbeat.is_none() {
+        return Some(state);
+    }
+    tokio::time::sleep(Duration::from_secs_f64(config.heartbeat_timeout_s) + DEADMAN_MARGIN).await;
+    read().await.ok()
 }
 
 /// Why a step that has just begun may not run at the hour of `now_s`, if it may not: the one before it

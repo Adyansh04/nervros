@@ -63,6 +63,7 @@ mod tests;
 mod tool;
 
 pub use awaited::{MissionEnd, NotRun};
+pub(crate) use execution::settled_state;
 pub(crate) use reach::thing_at;
 pub use reach::{HandReach, ReachFn};
 use tool::RunMission;

@@ -1289,6 +1289,31 @@ async fn a_mission_left_running_by_an_earlier_nervros_is_settled_at_start() {
     );
 }
 
+/// The executor stops a mission nobody beats for a moment after the next NervROS has started.
+#[tokio::test]
+async fn a_mission_left_running_is_judged_once_the_deadman_had_its_time() {
+    let state = |mission: &str| json!({ "mission_id": mission });
+    let fake = Arc::new(FakeRobot::new().with_topic("/x/state", state("m0")));
+    let settled = |beats: &str| {
+        let config = profile_with(beats).mission.unwrap();
+        let robot = Arc::clone(&fake);
+        async move {
+            settled_state(robot.as_ref(), &config, Duration::from_secs(1))
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(settled("").await, state("m0"), "no deadman: it runs on");
+
+    let beats = "heartbeat = \"/x/heartbeat\"\nheartbeat_timeout_s = 0.2";
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        fake.set_topic("/x/state", state(""));
+    };
+    let (later, ()) = tokio::join!(settled(beats), stop);
+    assert_eq!(later, state(""));
+}
+
 #[tokio::test]
 async fn missions_left_running_stay_open_while_the_executor_says_nothing() {
     let ledger = Ledger::in_memory().unwrap();
