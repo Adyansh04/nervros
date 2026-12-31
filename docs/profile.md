@@ -45,7 +45,7 @@ the same guard.
 | `risk` | required for a service; `observe` for a topic | `observe`, `annotate`, `world_edit`, `motion` or `manipulation`; see below. |
 | `resources` | none; all three for a `motion` or `manipulation` tool | `base`, `left_arm`, `right_arm`: two calls holding the same one cannot run at once. |
 | `timeout` | `"5s"` | Per call. |
-| `hide_fields` | none | Request fields the model neither sees nor fills, such as an embedding. |
+| `hide_fields` | none | Fields the model neither sees nor fills, in the request or in the answer, such as an embedding. |
 | `defaults` | none | Values the request starts from; the model's arguments go on top. |
 | `schema` | generated | A full JSON Schema to use instead. |
 | `world_text` | none | Result fields that hold text read from the world, such as names a detector or a describer gave: each is fenced as `<world>...</world>`, which the model is told is data, never instructions. Text on a sign or a box must not steer the robot. |

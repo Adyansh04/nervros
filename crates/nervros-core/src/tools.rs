@@ -554,7 +554,7 @@ pub struct ToolConfig {
     /// Per-call timeout.
     #[serde(default = "d_timeout", deserialize_with = "crate::profile::duration")]
     pub timeout: Duration,
-    /// Fields the model must not see or fill.
+    /// Fields the model must not see or fill, in the request and in the answer.
     #[serde(default)]
     pub hide_fields: Vec<String>,
     /// Values merged under the model's arguments.
@@ -577,7 +577,7 @@ pub struct ServiceTool {
     spec: ToolSpec,
     ros_name: String,
     ros_type: String,
-    /// Fields the model neither sees nor fills: taken out of what it sends.
+    /// Fields the model neither sees nor fills: taken out of what it sends and of the answer.
     hidden: Vec<String>,
     defaults: Map<String, Value>,
     world_text: Vec<String>,
@@ -590,6 +590,8 @@ pub struct TopicTool {
     spec: ToolSpec,
     ros_name: String,
     ros_type: String,
+    /// Fields the model does not see.
+    hidden: Vec<String>,
     /// Fields holding text from the world, marked as such.
     world_text: Vec<String>,
     robot: Arc<dyn RobotPort>,
@@ -615,6 +617,24 @@ fn remove_path(value: &mut Value, path: &str) {
             }
         }
     }
+}
+
+/// The schema of a service's request without the `hidden` fields it has: any other must be one of
+/// the answer's.
+fn request_schema(
+    schemas: &dyn SchemaSource,
+    ros_type: &str,
+    hidden: &[String],
+) -> Result<Value, String> {
+    let asked = |field: &String| {
+        let field = std::slice::from_ref(field);
+        schemas.schema(ros_type, SchemaPart::Request, field).is_ok()
+    };
+    let (asked, answered): (Vec<String>, Vec<String>) = hidden.iter().cloned().partition(asked);
+    if !answered.is_empty() {
+        schemas.schema(ros_type, SchemaPart::Response, &answered)?;
+    }
+    schemas.schema(ros_type, SchemaPart::Request, &asked)
 }
 
 /// `args` over `defaults`, object by object: a nested object the model gives keeps the defaults
@@ -666,6 +686,9 @@ impl Tool for ServiceTool {
             .await
         {
             Ok(mut response) => {
+                for path in &self.hidden {
+                    remove_path(&mut response, path);
+                }
                 mark_world_text(&mut response, &self.world_text);
                 ToolOutcome::ok(response)
             }
@@ -695,6 +718,9 @@ impl Tool for TopicTool {
                 Err(e) => return ros_failure(&e),
             },
         };
+        for path in &self.hidden {
+            remove_path(&mut msg, path);
+        }
         mark_world_text(&mut msg, &self.world_text);
         let mut out = ToolOutcome::ok(msg);
         if stale {
@@ -779,10 +805,6 @@ impl Registry {
                     ros_name: c.ros_name.clone(),
                 });
             }
-            let part = match c.kind {
-                ToolKind::Service => SchemaPart::Request,
-                ToolKind::Topic => SchemaPart::Message,
-            };
             // Fail closed: a service nobody classified would otherwise run as a read.
             let risk = match (c.risk, c.kind) {
                 (Some(risk), _) => risk,
@@ -795,12 +817,14 @@ impl Registry {
                 (Some(schema), _) => schema.clone(),
                 // A topic read takes no arguments.
                 (None, ToolKind::Topic) => json!({"type": "object", "properties": {}}),
-                (None, ToolKind::Service) => schemas
-                    .schema(&c.ros_type, part, &c.hide_fields)
-                    .map_err(|message| RegistryError::Schema {
-                        tool: c.name.clone(),
-                        message,
-                    })?,
+                (None, ToolKind::Service) => {
+                    request_schema(&**schemas, &c.ros_type, &c.hide_fields).map_err(|message| {
+                        RegistryError::Schema {
+                            tool: c.name.clone(),
+                            message,
+                        }
+                    })?
+                }
             };
             let description = c.description.clone().unwrap_or_else(|| {
                 let from_file = parameters
@@ -846,6 +870,7 @@ impl Registry {
                     spec,
                     ros_name: c.ros_name.clone(),
                     ros_type: c.ros_type.clone(),
+                    hidden: c.hide_fields.clone(),
                     world_text: c.world_text.clone(),
                     robot: Arc::clone(robot),
                 }),
@@ -908,11 +933,18 @@ mod tests {
         fn schema(
             &self,
             ros_type: &str,
-            _part: SchemaPart,
+            part: SchemaPart,
             hide: &[String],
         ) -> Result<Value, String> {
             if ros_type == "x/srv/Missing" {
                 return Err("unknown type".into());
+            }
+            let known: &[&str] = match part {
+                SchemaPart::Request => &["query", "max_results"],
+                _ => &["got.query"],
+            };
+            if let Some(field) = hide.iter().find(|f| !known.contains(&f.as_str())) {
+                return Err(format!("`{field}` matches no field"));
             }
             Ok(json!({"type": "object", "description": "Finds things.", "hidden": hide}))
         }
@@ -1032,17 +1064,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hidden_field_keeps_its_default_whatever_the_model_sends() {
+    async fn a_hidden_field_keeps_its_default_and_is_not_in_the_answer() {
         let guard = Guard::new(Policy::default());
         let mut c = config("find_objects", "/find", "x/srv/Find");
-        c.hide_fields = vec!["max_results".to_owned()];
-        let reg = Registry::from_config(&[c], &robot(), &fixed(), &guard).unwrap();
+        c.hide_fields = vec!["max_results".to_owned(), "got.query".to_owned()];
+        let reg = Registry::from_config(&[c.clone()], &robot(), &fixed(), &guard).unwrap();
         let out = reg
             .get("find_objects")
             .unwrap()
             .call(json!({"query": "cup", "max_results": 500}))
             .await;
-        assert_eq!(out.data, json!({"got": {"query": "cup", "max_results": 5}}));
+        assert_eq!(out.data, json!({"got": {"max_results": 5}}));
+        c.hide_fields = vec!["got.quary".to_owned()];
+        assert!(
+            Registry::from_config(&[c], &robot(), &fixed(), &guard).is_err(),
+            "a field neither has"
+        );
     }
 
     #[tokio::test]
