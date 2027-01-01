@@ -26,6 +26,12 @@ const INSCRIBED: f64 = 253.0;
 const LETHAL: f64 = 254.0;
 const UNKNOWN: f64 = 255.0;
 
+/// Whether the robot can stand where a costmap has `cost`: on it, and no obstacle there or too near.
+/// Where no sensor has looked, nobody knows, and a planner may try.
+pub(super) fn can_stand(cost: f64) -> bool {
+    (0.0..INSCRIBED).contains(&cost) || cost >= UNKNOWN
+}
+
 /// The tool.
 pub(super) struct NavCheck {
     spec: ToolSpec,

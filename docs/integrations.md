@@ -81,8 +81,13 @@ limits hold as on any other walk:
 
 - a target that stands is waited for, and one that comes closer is not walked round;
 - one that goes into a keep-out zone is waited for outside it;
-- one out of sight is looked for where it went, then with a turn on the spot, for `follow.lost_s`;
-  one that stood when it was last seen is never walked up to, since it is likely still there.
+- one out of sight is looked for along its trail, for `follow.lost_s`. When the robot does not have
+  the place where it was last seen in view, it first goes to where it does, at the distance asked or
+  as near as the last corner makes it, and watches from there for 3 s. Then it goes up to that place,
+  or the last point of the trail where Nav2's costmap lets it stand, and turns round once, and again
+  every 15 s. The costmap is asked again every 2 s, and the robot walks on with what is free: until
+  the target has left, it marks the place where it was last seen itself;
+- one that stood when it was last seen is never walked up to, since it is likely still there.
 
 If NervROS dies with a native goal open, [`nervros_watchdog`](../ros/nervros_watchdog/README.md)
 on the robot cancels it: NervROS sends its open goals on `[ros] open_goals` twice a second while
