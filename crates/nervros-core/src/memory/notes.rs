@@ -397,7 +397,9 @@ impl MemoryTool {
         // What takes another's place holds as long as that one did, and what the operator gave an
         // end holds until then.
         let theirs = match args["until"].as_str().filter(|_| note.until.is_some()) {
-            Some(until) => self.journal.operator_said(until, super::SAID_S),
+            Some(until) => self
+                .journal
+                .operator_said(&[until.to_owned()], super::SAID_S),
             None => Ok(false),
         };
         let ends = replaces.is_some() || theirs.map_err(|e| e.to_string())?;

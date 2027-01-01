@@ -16,7 +16,10 @@ use super::recall::{room_name, rooms_of};
 use super::world::{SEARCH_WAIT, Verdict, View};
 use crate::mission::check::{Observed, object};
 use crate::mission::thing_at;
-use crate::tools::{Assessment, Risk, Tool, ToolOutcome, ToolSpec, world_label};
+use crate::profile::WorldConfig;
+use crate::tools::{
+    Assessment, Risk, SchemaPart, SchemaSource, Tool, ToolOutcome, ToolSpec, world_label,
+};
 use crate::vision::{Instance, SnapshotStore};
 use crate::{given, text};
 
@@ -28,8 +31,13 @@ const MOST_LINES: usize = 12;
 /// The most finds or changes that come with pictures.
 const MOST_PICTURED: usize = 2;
 
-/// The tools over the world model's memory that its services allow.
-pub(crate) fn tools(records: &Arc<Records>, snapshots: &Arc<SnapshotStore>) -> Vec<Arc<dyn Tool>> {
+/// The tools over the world model's memory that its services allow, with what the installed
+/// interfaces have.
+pub(crate) fn tools(
+    records: &Arc<Records>,
+    snapshots: &Arc<SnapshotStore>,
+    schemas: &dyn SchemaSource,
+) -> Vec<Arc<dyn Tool>> {
     let world = &records.world;
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
     if world.has(|w| w.search_views.as_ref()) {
@@ -47,8 +55,11 @@ pub(crate) fn tools(records: &Arc<Records>, snapshots: &Arc<SnapshotStore>) -> V
         }));
     }
     if world.has(|w| w.tell_place.as_ref()) {
+        // An older canopy would drop the word unsaid, and take the thing for the one it knows.
+        let request = schemas.schema(WorldConfig::TELL_TYPE, SchemaPart::Request, &[]);
+        let only_known = request.is_ok_and(|r| r["properties"]["another"].is_null());
         tools.push(Arc::new(TellPlace {
-            spec: tell_spec(),
+            spec: tell_spec(!only_known),
             records: Arc::clone(records),
         }));
     }
@@ -472,17 +483,23 @@ impl Tool for Changes {
     }
 }
 
-fn tell_spec() -> ToolSpec {
+fn tell_spec(another: bool) -> ToolSpec {
+    let mut properties = json!({
+        "thing": {"type": "string", "description": "What: its id, or the operator's words for it."},
+        "place": {"type": "string", "description": "The room it is in, by its id or name."},
+        "on": {"type": "string", "description": "Instead of place, or with it: the id of the furniture it stands on."}
+    });
+    if another {
+        properties["another"] = json!({"type": "boolean", "description": "True for one more than the map has, as in \"another mug\", \"a second mug\" or \"a new one\"."});
+    }
     ToolSpec::new(
         "tell_place",
-        "Passes on where the operator says a thing is, such as \"the mug is in the kitchen\" or \
-         \"I put my keys on the desk\", in the same turn as they say it: a search for it starts \
-         there, and the next look settles it. Not for what you think or saw yourself.",
-        json!({"type": "object", "properties": {
-            "thing": {"type": "string", "description": "What: its id, or the operator's words for it."},
-            "place": {"type": "string", "description": "The room it is in, by its id or name."},
-            "on": {"type": "string", "description": "Instead of place, or with it: the id of the furniture it stands on."}
-        }, "required": ["thing"], "additionalProperties": false}),
+        "Passes on where the operator says a thing is, in the same turn as they say it: \"the mug is \
+         in the kitchen\", \"I put my keys on the desk\", \"there is another mug in the office\". A \
+         search for it starts there, and the next look settles it. Such a word asks for nothing \
+         more, also of a thing the map does not have: no look, no mission, no edit of the map. Not \
+         for what you think or saw yourself.",
+        json!({"type": "object", "properties": properties, "required": ["thing"], "additionalProperties": false}),
         Risk::Observe,
     )
 }
@@ -513,36 +530,71 @@ impl TellPlace {
             }
             None => String::new(),
         };
-        // An id the model found for the operator's words is as good as the words.
-        let label = object(&seen.objects, thing).map(|o| text(o, "label"));
-        let said = label.map_or_else(|| thing.to_owned(), |label| format!("{label} {thing}"));
+        // The id they said or picked is their word for it, and so is what the map calls it, or what
+        // the model gives with the id, as in "screwdriver O628".
+        let known = thing
+            .split_whitespace()
+            .find_map(|word| object(&seen.objects, word));
+        let id = known.map_or("", |o| text(o, "id"));
+        let another = args["another"] == true;
+        if another && known.is_some() {
+            return Err(format!(
+                "{id} is on the map: for another one, give the operator's words for it alone"
+            ));
+        }
+        let rest = thing.split_whitespace().filter(|word| *word != id);
+        let mut names = vec![id.to_owned(), rest.collect::<Vec<_>>().join(" ")];
+        names.extend(known.map(|o| text(o, "label").to_owned()));
+        if !self.records.operator_said(names).await? {
+            let what = known.map_or_else(
+                || thing.to_owned(),
+                |o| format!("{} {id}", world_label(text(o, "label"))),
+            );
+            return Err(format!(
+                "the operator has said nothing of {what}: give their own word for it as `thing`, or \
+                 ask them which one they mean"
+            ));
+        }
         // Where it is must be their word too: a question about it, or a guess, is none.
         let rooms = seen.rooms["rooms"].as_array().into_iter().flatten();
-        let mut there: Vec<String> = rooms
+        let mut there: Vec<[String; 2]> = rooms
             .filter(|r| !room.is_empty() && text(r, "id") == room)
-            .map(|r| format!("{room} {}", crate::room_label(r).unwrap_or_default()))
+            .map(|r| {
+                [
+                    room.clone(),
+                    crate::room_label(r).unwrap_or_default().to_owned(),
+                ]
+            })
             .collect();
         if let Some(on) = object(&seen.objects, &support) {
-            there.push(format!("{support} {}", text(on, "label")));
+            there.push([support.clone(), text(on, "label").to_owned()]);
         }
-        for said in std::iter::once(said).chain(there) {
-            if !self.records.operator_said(&said).await? {
+        for names in there {
+            let place = names.join(" ");
+            if !self.records.operator_said(names.into()).await? {
                 return Err(format!(
-                    "the operator has said nothing of \"{said}\": only their own word is passed on"
+                    "the operator has not said that it is at {place}: only their own word is passed on"
                 ));
             }
         }
-        let told = json!({
-            "object_id": if label.is_some() { thing } else { "" },
-            "words": if label.is_some() { "" } else { thing },
+        let mut told = json!({
+            "object_id": id,
+            "words": if known.is_some() { "" } else { thing },
             "support_id": support,
             "room": room,
             "said_by": "operator",
         });
+        if another {
+            told["another"] = json!(true);
+        }
         let reply = world.tell_place(told).await?;
         let mut out = ToolOutcome::ok(json!({"taken": text(&reply, "message")}));
         if let Some(id) = given(&reply, "object_id") {
             out.data["object_id"] = json!(id);
+            // By its name the operator notices a thing taken for another.
+            if let Some(o) = object(&seen.objects, id) {
+                out.data["object"] = json!(world_label(text(o, "label")));
+            }
         }
         Ok(out)
     }

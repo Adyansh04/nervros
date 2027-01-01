@@ -10,7 +10,7 @@ use super::journal::{Entry, Stand, Who};
 use super::*;
 use crate::mission::ledger::{MissionRecord, StepRecord};
 use crate::profile::{Profile, TopicRef, WorldConfig};
-use crate::tools::{Status, Tool, ToolOutcome};
+use crate::tools::{SchemaPart, SchemaSource, Status, Tool, ToolOutcome};
 use crate::vision::{Keyframes, SnapshotStore, millis};
 
 const HOUR: f64 = 3600.0;
@@ -238,6 +238,19 @@ fn records(calls: &Calls, dir: &std::path::Path) -> Arc<Records> {
     })
 }
 
+/// The installed interfaces, of which only the properties of `TellPlace`'s request matter; none when
+/// it is not installed here.
+struct TellRequest(Option<Value>);
+
+impl SchemaSource for TellRequest {
+    fn schema(&self, ty: &str, part: SchemaPart, _: &[String]) -> Result<Value, String> {
+        let asked = ty == WorldConfig::TELL_TYPE && part == SchemaPart::Request;
+        let properties = self.0.as_ref().filter(|_| asked);
+        let properties = properties.ok_or_else(|| format!("no `{ty}`"))?;
+        Ok(json!({"type": "object", "properties": properties}))
+    }
+}
+
 struct Day {
     records: Arc<Records>,
     calls: Calls,
@@ -264,7 +277,12 @@ impl Day {
     }
 
     fn tool(&self, name: &str) -> Arc<dyn Tool> {
-        world_tools(&self.records, &self.snapshots)
+        self.tool_with(name, &TellRequest(None))
+    }
+
+    /// The tool on a robot with these interfaces installed.
+    fn tool_with(&self, name: &str, schemas: &dyn SchemaSource) -> Arc<dyn Tool> {
+        world_tools(&self.records, &self.snapshots, schemas)
             .into_iter()
             .find(|t| t.spec().name == name)
             .unwrap()
@@ -519,6 +537,72 @@ async fn only_the_operators_word_on_a_place_is_passed_on() {
     );
     let nowhere = tell.call(json!({"thing": "red mug"})).await;
     assert_eq!(nowhere.status, Status::Failed);
+}
+
+#[tokio::test]
+async fn what_the_operator_picked_or_called_otherwise_is_their_word() {
+    let day = day();
+    let tell = day.tool("tell_place");
+    let say = |text: &str| {
+        let entry = Entry {
+            at_s: crate::now_s(),
+            who: Who::Operator,
+            text: text.to_owned(),
+        };
+        day.records.kept.journal.write(&entry).unwrap();
+    };
+    let last = || day.asked("tell").pop().unwrap();
+    // The map calls it a red mug, and only their pick says that it is the one they mean.
+    say("Grandma's cup is in the kitchen.");
+    let cup = json!({"thing": "O12", "place": "kitchen"});
+    let refused = tell.call(cup.clone()).await;
+    assert!(
+        refused.message.contains("ask them which"),
+        "{}",
+        refused.message
+    );
+    say(&crate::asks::in_answer("Which one is it?", "O12"));
+    let told = tell.call(cup).await;
+    assert_eq!(told.status, Status::Succeeded);
+    assert_eq!(last()["object_id"], "O12");
+    assert!(
+        told.data["object"].as_str().unwrap().contains("red mug"),
+        "{told:?}"
+    );
+    // Their own word beside the id does as well, and the id is what goes on.
+    let both = tell
+        .call(json!({"thing": "cup O12", "place": "kitchen"}))
+        .await;
+    assert_eq!(both.status, Status::Succeeded, "{}", both.message);
+    assert_eq!(
+        (&last()["object_id"], &last()["words"]),
+        (&json!("O12"), &json!(""))
+    );
+    // None of those on the map: their words alone go on.
+    let new = json!({"thing": "cup", "place": "kitchen", "another": true});
+    assert_eq!(tell.call(new).await.status, Status::Succeeded);
+    assert_eq!(
+        (&last()["words"], &last()["another"]),
+        (&json!("cup"), &json!(true))
+    );
+    let offers = |installed: Option<Value>| {
+        let tell = day.tool_with("tell_place", &TellRequest(installed));
+        !tell.spec().parameters["properties"]["another"].is_null()
+    };
+    assert!(offers(Some(json!({"words": {}, "another": {}}))) && offers(None));
+    assert!(!offers(Some(json!({"words": {}}))), "an older canopy");
+    let mapped = json!({"thing": "O12", "place": "kitchen", "another": true});
+    assert_eq!(tell.call(mapped).await.status, Status::Failed);
+    assert_eq!(last()["words"], "cup", "nothing more was passed on");
+    // "The table" is the dining table.
+    say("I put my keys on the table.");
+    let keys = tell.call(json!({"thing": "keys", "on": "O7"})).await;
+    assert_eq!(keys.status, Status::Succeeded, "{}", keys.message);
+    // A can goes by a word that says nothing elsewhere.
+    let can = json!({"thing": "can", "place": "kitchen"});
+    assert_eq!(tell.call(can.clone()).await.status, Status::Failed);
+    say("The can is in the kitchen, too.");
+    assert_eq!(tell.call(can).await.status, Status::Succeeded);
 }
 
 #[tokio::test]

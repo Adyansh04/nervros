@@ -866,6 +866,16 @@ pub(crate) fn singular(word: &str) -> &str {
 /// The words of `text` that say what it is about, for matching it against another: lower case,
 /// "published" and "publishing" one word, and none of the small ones that any text has.
 pub(crate) fn content_words(text: &str) -> Vec<String> {
+    words_but(text, true)
+}
+
+/// All words of `text`, each as [`content_words`] has it.
+pub(crate) fn all_words(text: &str) -> Vec<String> {
+    words_but(text, false)
+}
+
+/// The words of `text`, without the small ones when it is to be `brief`.
+fn words_but(text: &str, brief: bool) -> Vec<String> {
     const SMALL: [&str; 118] = [
         "a", "about", "after", "again", "all", "also", "am", "an", "and", "any", "are", "as",
         "ask", "asked", "at", "be", "been", "before", "but", "by", "can", "could", "did", "do",
@@ -880,7 +890,7 @@ pub(crate) fn content_words(text: &str) -> Vec<String> {
     ];
     text.split(|c: char| !c.is_alphanumeric())
         .map(str::to_lowercase)
-        .filter(|w| w.len() > 1 && !SMALL.contains(&w.as_str()))
+        .filter(|w| w.len() > 1 && !(brief && SMALL.contains(&w.as_str())))
         .map(|w| stem(&w).to_owned())
         .collect()
 }
