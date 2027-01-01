@@ -244,11 +244,11 @@ impl Integration for Nav2 {
     }
 
     fn status(&self) -> Vec<String> {
-        self.watcher.seen().parts()
+        self.watcher.seen().map_or_else(Vec::new, |s| s.parts())
     }
 
     fn lasting(&self) -> Vec<String> {
-        self.watcher.seen().lasting()
+        self.watcher.seen().map_or_else(Vec::new, |s| s.lasting())
     }
 
     fn natives(&self) -> Vec<Arc<dyn NativeSkill>> {

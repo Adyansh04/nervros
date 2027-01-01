@@ -172,7 +172,7 @@ impl Seen {
 /// Keeps [`Seen`] fresh in the background while the session lives.
 #[derive(Debug)]
 pub(super) struct Watcher {
-    seen: Mutex<Seen>,
+    seen: Mutex<Option<Seen>>,
     config: Nav2Config,
     /// The collision monitor's state topic, when it publishes one.
     state_topic: Mutex<Option<String>>,
@@ -230,7 +230,7 @@ impl Watcher {
     /// Starts watching.
     pub(super) fn start(config: &Nav2Config, robot: Arc<dyn RobotPort>) -> Arc<Self> {
         let watcher = Arc::new(Self {
-            seen: Mutex::new(Seen::default()),
+            seen: Mutex::new(None),
             config: config.clone(),
             state_topic: Mutex::new(None),
             monitor_up: Mutex::new(None),
@@ -247,17 +247,21 @@ impl Watcher {
         let weak = Arc::downgrade(&watcher);
         tokio::spawn(async move {
             let mut served: Vec<String> = Vec::new();
-            let mut rounds = 0_u32;
+            let mut looks = 0_u32;
             loop {
                 let Some(watcher) = weak.upgrade() else {
                     return;
                 };
-                if rounds.is_multiple_of(GRAPH_EVERY) {
+                if looks.is_multiple_of(GRAPH_EVERY) {
                     served = watcher.served(robot.as_ref()).await;
                 }
-                rounds = rounds.wrapping_add(1);
+                looks = looks.wrapping_add(1);
                 let seen = watcher.look(robot.as_ref(), &served).await;
-                *crate::lock(&watcher.seen) = seen;
+                // As a session starts, the two may not have found each other yet: one look in vain
+                // tells nothing.
+                if seen.heard || looks > 1 {
+                    *crate::lock(&watcher.seen) = Some(seen);
+                }
                 drop(watcher);
                 tokio::time::sleep(PERIOD).await;
             }
@@ -265,8 +269,8 @@ impl Watcher {
         watcher
     }
 
-    /// What it last saw.
-    pub(super) fn seen(&self) -> Seen {
+    /// What it last saw; none until it has looked and had time for an answer.
+    pub(super) fn seen(&self) -> Option<Seen> {
         crate::lock(&self.seen).clone()
     }
 
@@ -274,7 +278,7 @@ impl Watcher {
     pub(super) async fn now(&self, robot: &dyn RobotPort) -> Seen {
         let served = self.served(robot).await;
         let seen = self.look(robot, &served).await;
-        *crate::lock(&self.seen) = seen.clone();
+        *crate::lock(&self.seen) = Some(seen.clone());
         seen
     }
 
@@ -524,6 +528,22 @@ mod tests {
         assert_eq!(watcher.now(port.as_ref()).await.monitor_up, Some(false));
         let asked = robot.calls();
         assert!(asked.iter().all(|(s, _)| s != parameters), "{asked:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_said_of_a_stack_before_it_had_time_to_answer() {
+        let port: Arc<dyn RobotPort> = Arc::new(nervros_ros::fake::FakeRobot::new());
+        let watcher = Watcher::start(&Nav2Config::default(), port);
+        assert_eq!(watcher.seen(), None, "it has not looked");
+        tokio::time::sleep(PERIOD / 2).await;
+        assert_eq!(
+            watcher.seen(),
+            None,
+            "its first look may have come too early"
+        );
+        tokio::time::sleep(PERIOD * 2).await;
+        let seen = watcher.seen().unwrap();
+        assert_eq!(seen.lasting(), ["Nav2: not heard from"]);
     }
 
     #[test]

@@ -100,12 +100,18 @@ impl Watcher {
         let weak = Arc::downgrade(&watcher);
         // Detached: it holds the watcher weakly and ends once the watcher is dropped.
         tokio::spawn(async move {
+            let mut first = true;
             loop {
                 let Some(watcher) = weak.upgrade() else {
                     return;
                 };
-                let parts = look(&arms).await;
-                *crate::lock(&watcher.parts) = parts;
+                let (answered, parts) = look(&arms).await;
+                // As a session starts, the two may not have found each other yet: one look in vain
+                // tells nothing.
+                if answered || !first {
+                    *crate::lock(&watcher.parts) = parts;
+                }
+                first = false;
                 drop(watcher);
                 tokio::time::sleep(PERIOD).await;
             }
@@ -119,10 +125,11 @@ impl Watcher {
     }
 }
 
-async fn look(arms: &Arms) -> Vec<String> {
+/// Whether `MoveIt` answered, and what it said, a headline first.
+async fn look(arms: &Arms) -> (bool, Vec<String>) {
     let (srdf, joints, scene) = tokio::join!(arms.srdf(), arms.joints(), scene_summary(arms));
     let Ok(srdf) = srdf else {
-        return vec!["MoveIt: not heard from".to_owned()];
+        return (false, vec!["MoveIt: not heard from".to_owned()]);
     };
     let mut parts = Vec::new();
     // The SRDF is read once and kept: only the planning scene says move_group answers now.
@@ -144,6 +151,7 @@ async fn look(arms: &Arms) -> Vec<String> {
     } else if scene.is_ok() {
         parts.push("MoveIt: up, no joint states".to_owned());
     }
+    let answered = scene.is_ok();
     if let Ok(scene) = scene {
         if !scene.objects.is_empty() {
             parts.push(format!(
@@ -155,7 +163,7 @@ async fn look(arms: &Arms) -> Vec<String> {
             parts.push(format!("`{object}` attached to {link}"));
         }
     }
-    parts
+    (answered, parts)
 }
 
 /// `arm_status`: MoveIt's groups, poses, planners and scene, read fresh.
