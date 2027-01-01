@@ -216,9 +216,9 @@ The robot walks after the person or the thing its cameras see, at the distance y
 the profile says otherwise), and stands when it stands. It goes the way the target went, so it takes
 corners as you do, keeps to the slow zones and waits outside a keep-out zone you walk into. It ends
 when you say stop, when the time is over (ten minutes unless you give one), or, with "until it
-stops", once the target has walked and then stood still for ten seconds. If it loses you, it goes to
-where it last saw you and looks round; after a minute without you it gives up and says where that
-was.
+stops", once the target has walked and then stood still for ten seconds. If it loses you, it looks
+along the way you went from the distance it keeps, then goes to where it last saw you and looks
+round; after a minute without you it gives up and says where that was.
 
 "Follow me" follows a person: with several in view it takes the nearest and keeps to that one by its
 place and its colours. Stay in view of the cameras while it starts.
@@ -559,12 +559,15 @@ and the places in them. Nothing moves.
 
 `search` ranks where to look:
 
-1. where the world model saw the thing, and how long ago,
-2. where it went since,
-3. the rooms such things are usually in, the least seen first, nearer before farther. A room is
-   looked at from each named place in it and from before each other table and shelf the world model
-   knows there, since from a room's middle the cameras see little of what stands on them. For
-   something that stands on the floor, such as a chair or the dog, the tables are left out.
+1. where you said it is,
+2. where the world model saw the thing, and how long ago,
+3. where it went since,
+4. the rooms such things are usually in, the least seen first, nearer before farther.
+
+A room, also one you named, is looked at from each named place in it and from before each other table
+and shelf the world model knows there, since from a room's middle the cameras see little of what
+stands on them. For something that stands on the floor, such as a chair or the dog, the tables are
+left out.
 
 To look in an order you give ("on the office desk, then the nightstands"), the agent writes a
 program instead: it can pick the thing up and put it away once found, which a search cannot.
