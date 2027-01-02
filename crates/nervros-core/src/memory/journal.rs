@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use super::clock::Period;
 use super::store::Store;
 use crate::builtins::holds;
-use crate::mission::check::content_words;
+use crate::mission::check::{all_words, content_words};
 use crate::profile::{Profile, TopicRef};
 use crate::session::Event;
 
@@ -173,12 +173,13 @@ impl Journal {
         )
     }
 
-    /// Whether half of the words of `text` or more are the operator's of the last `within_s`.
+    /// Whether the operator, in the last `within_s`, spoke of what has these `names`, such as its id
+    /// and its label: one of them, or half of its words or more, is theirs.
     ///
     /// # Errors
     ///
     /// The read failed.
-    pub fn operator_said(&self, text: &str, within_s: f64) -> rusqlite::Result<bool> {
+    pub fn operator_said(&self, names: &[String], within_s: f64) -> rusqlite::Result<bool> {
         let now_s = crate::now_s();
         let lately = self.entries(Period {
             from_s: now_s - within_s,
@@ -188,11 +189,15 @@ impl Journal {
         let said: std::collections::BTreeSet<String> = lately
             .iter()
             .filter(|e| e.who == Who::Operator && !e.text.trim_end().ends_with('?'))
-            .flat_map(|e| content_words(&e.text))
+            .flat_map(|e| all_words(&e.text))
             .collect();
-        let words = content_words(text);
-        let theirs = words.iter().filter(|w| said.contains(*w)).count();
-        Ok(theirs * 2 >= words.len())
+        Ok(names.iter().any(|name| {
+            // A can is called by a small word, and by no other.
+            let words = Some(content_words(name)).filter(|w| !w.is_empty());
+            let words = words.unwrap_or_else(|| all_words(name));
+            let theirs = words.iter().filter(|w| said.contains(*w)).count();
+            !words.is_empty() && theirs * 2 >= words.len()
+        }))
     }
 
     /// Whether `text` is something the operator lately said to keep; `ends` tells that it ends by

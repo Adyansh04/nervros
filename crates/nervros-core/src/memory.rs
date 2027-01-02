@@ -144,12 +144,11 @@ impl Records {
             .map_err(|e| e.to_string())
     }
 
-    /// Whether the operator lately spoke of what `text` says: half its words or more are theirs.
-    /// What a camera read, or the model made up, is not.
-    async fn operator_said(&self, text: &str) -> Result<bool, String> {
+    /// Whether the operator lately spoke of what has these `names`. What a camera read, or the model
+    /// made up, is not their word.
+    async fn operator_said(&self, names: Vec<String>) -> Result<bool, String> {
         let journal = Arc::clone(&self.kept.journal);
-        let text = text.to_owned();
-        crate::contain::blocking(move || journal.operator_said(&text, SAID_S))
+        crate::contain::blocking(move || journal.operator_said(&names, SAID_S))
             .await?
             .map_err(|e| e.to_string())
     }

@@ -181,9 +181,10 @@ fn sightings(seen: &Seen<'_>) -> Vec<Lookout> {
                         ago(at, seen.now_s)
                     ),
                 ),
-                _ if let Some(guess) = places.iter().find(|p| is_guess(p)) => {
-                    (0.9, format!("{label} {}", went_there(guess, seen.now_s)))
-                }
+                _ if let Some(guess) = places.iter().find(|p| is_guess(p)) => (
+                    0.9,
+                    format!("{label} {}", went_there(guess, "there", seen.now_s)),
+                ),
                 _ => (
                     1.0,
                     format!("{label} was seen there {}", ago(at, seen.now_s)),
@@ -214,19 +215,19 @@ fn is_guess(place: &Value) -> bool {
 }
 
 /// How the world model comes to hold that something is at `place`, after its name: "was put down
-/// there by the robot 5 min ago".
-fn went_there(place: &Value, now_s: f64) -> String {
+/// there by the robot 5 min ago", with `there` for where it is.
+fn went_there(place: &Value, there: &str, now_s: f64) -> String {
     let when = ago(crate::stamp_s(&place["since"]), now_s);
     let on = text(place, "support_id");
     match text(place, "why") {
-        "put_down" => format!("was put down there by the robot {when}, and not seen since"),
-        "rode_along" => format!("stood on {on}, which was moved there, {when}"),
-        "stood_here" if on.is_empty() => format!("stood there before, until {when}"),
-        "stood_here" => format!("stood there, on {on}, before, until {when}"),
-        "seen_then" => format!("shows there in an old picture, {when}"),
+        "put_down" => format!("was put down {there} by the robot {when}, and not seen since"),
+        "rode_along" => format!("stood on {on}, which was moved {there}, {when}"),
+        "stood_here" if on.is_empty() => format!("stood {there} before, until {when}"),
+        "stood_here" => format!("stood {there}, on {on}, before, until {when}"),
+        "seen_then" => format!("shows {there} in an old picture, {when}"),
         _ => match text(place, "detail") {
-            "" | "operator" => format!("is there, you said {when}"),
-            who => format!("is there, {who} said {when}"),
+            "" | "operator" => format!("is {there}, you said {when}"),
+            who => format!("is {there}, {who} said {when}"),
         },
     }
 }
@@ -249,35 +250,41 @@ fn expected(seen: &Seen<'_>) -> Vec<Lookout> {
         .map(|t| (text(t, "words"), t["places"].as_array()))
         .filter(|(said, _)| holds_words(said, &words) || holds_words(&words, said))
         .flat_map(|(said, places)| places.into_iter().flatten().map(move |place| (said, place)));
+    let surfaces = surfaces(seen);
     of_known
         .chain(of_unmapped)
         .filter(|(_, place)| !is_guess(place))
-        .filter_map(|(name, place)| {
-            let share = place["share"].as_f64().unwrap_or(0.0);
+        .filter_map(|(name, place)| Some((name, place, place["share"].as_f64()?)))
+        .filter(|(_, _, share)| *share >= WORTH_A_LOOK)
+        .flat_map(|(name, place, share)| {
             let p = &place["pose"]["position"];
+            let xy = p["x"].as_f64().zip(p["y"].as_f64());
+            let room = text(place, "room_id");
             // What it would stand on is walked to, or what the map has where a picture shows it, or
-            // else the room it is in.
+            // else the room it is in is looked through.
             let pictured = || {
-                let at = p["x"].as_f64().zip(p["y"].as_f64());
-                let at = at.filter(|_| text(place, "why") == "seen_then")?;
+                let at = xy.filter(|_| text(place, "why") == "seen_then")?;
                 Some(text(crate::mission::thing_at(seen.objects, at)?, "id"))
             };
-            let target = Some(text(place, "support_id"))
+            let stands = Some(text(place, "support_id"))
                 .filter(|id| !id.is_empty())
                 .or_else(pictured)
-                .or_else(|| Some(text(place, "room_id")).filter(|id| !id.is_empty()))?;
+                .map_or_else(
+                    || stands_in(seen, &surfaces, room, xy),
+                    |on| vec![Stand::at(on, xy)],
+                );
             let first = if text(place, "why") == "told" {
                 2.0
             } else {
                 1.0
             };
-            (share >= WORTH_A_LOOK).then(|| Lookout {
-                target: target.to_owned(),
-                label: String::new(),
-                why: format!("{name} {}", went_there(place, seen.now_s)),
-                room: text(place, "room_id").to_owned(),
-                score: first + share,
-                xy: p["x"].as_f64().zip(p["y"].as_f64()),
+            stands.into_iter().map(move |stand| Lookout {
+                why: format!("{name} {}", went_there(place, stand.there, seen.now_s)),
+                score: first + share * stand.share,
+                target: stand.target,
+                label: stand.label,
+                room: room.to_owned(),
+                xy: stand.xy,
             })
         })
         .collect()
@@ -297,6 +304,7 @@ fn holds_words(text: &str, needle: &str) -> bool {
 /// Where the world model saw it go, or a robot put it: the room of each move, newest counting
 /// most.
 fn moves(seen: &Seen<'_>) -> Vec<Lookout> {
+    let surfaces = surfaces(seen);
     seen.events
         .iter()
         .filter(|e| {
@@ -305,43 +313,110 @@ fn moves(seen: &Seen<'_>) -> Vec<Lookout> {
                 "moved" | "appeared" | "seen_again" | "placed"
             )
         })
-        .filter(|e| !text(e, "room_id").is_empty())
-        .map(|e| {
+        .flat_map(|e| {
             let at = crate::stamp_s(&e["stamp"]);
             let p = &e["position"];
-            Lookout {
-                target: text(e, "room_id").to_owned(),
-                label: String::new(),
-                why: format!(
-                    "{} {} there {}",
-                    text(e, "label"),
-                    match text(e, "kind") {
-                        "moved" => "was moved",
-                        "placed" => "was put down",
-                        _ => "turned up",
-                    },
-                    ago(at, seen.now_s)
-                ),
-                room: text(e, "room_id").to_owned(),
-                score: 0.9 + 0.5 * fresh(at, seen.now_s),
-                xy: p["x"].as_f64().zip(p["y"].as_f64()),
-            }
+            let room = text(e, "room_id");
+            let went = match text(e, "kind") {
+                "moved" => "was moved",
+                "placed" => "was put down",
+                _ => "turned up",
+            };
+            let xy = p["x"].as_f64().zip(p["y"].as_f64());
+            stands_in(seen, &surfaces, room, xy)
+                .into_iter()
+                .map(move |stand| Lookout {
+                    why: format!(
+                        "{} {went} {} {}",
+                        text(e, "label"),
+                        stand.there,
+                        ago(at, seen.now_s)
+                    ),
+                    score: (0.9 + 0.5 * fresh(at, seen.now_s)) * stand.share,
+                    target: stand.target,
+                    label: stand.label,
+                    room: room.to_owned(),
+                    xy: stand.xy,
+                })
         })
         .collect()
 }
 
+/// Where to look from.
+struct Stand {
+    /// What to walk to, and what that is, as a [`Lookout`] has them.
+    target: String,
+    label: String,
+    xy: Option<(f64, f64)>,
+    /// What it counts of the first one.
+    share: f64,
+    /// Where the thing is taken to be, as seen from here.
+    there: &'static str,
+}
+
+impl Stand {
+    /// The very place.
+    fn at(target: &str, xy: Option<(f64, f64)>) -> Self {
+        Self {
+            target: target.to_owned(),
+            label: String::new(),
+            xy,
+            share: 1.0,
+            there: "there",
+        }
+    }
+}
+
+/// Where to look at the room called `id` from, the likeliest first; from `xy`, where the thing is
+/// taken to be in it, when nobody knows more of the room. None without an id.
+fn stands_in(
+    seen: &Seen<'_>,
+    surfaces: &[Surface<'_>],
+    id: &str,
+    xy: Option<(f64, f64)>,
+) -> Vec<Stand> {
+    let rooms = seen.rooms["rooms"].as_array().into_iter().flatten();
+    match rooms.into_iter().find(|r| text(r, "id") == id) {
+        _ if id.is_empty() => Vec::new(),
+        Some(room) => stands(seen, surfaces, room),
+        None => vec![Stand::at(id, xy)],
+    }
+}
+
+/// Where to look at `room` from. From its middle the cameras see little of what is on a table, so
+/// it is looked at from each named place in it and from before each other table and shelf, and from
+/// its middle only when it has none of them or the thing stands on the floor.
+fn stands(seen: &Seen<'_>, surfaces: &[Surface<'_>], room: &Value) -> Vec<Stand> {
+    let mut out: Vec<Stand> = seen
+        .places
+        .iter()
+        .filter(|p| holds(&room["outline"], p.pose.x, p.pose.y))
+        .map(|p| Stand {
+            there: "in that room",
+            ..Stand::at(&p.name, Some((p.pose.x, p.pose.y)))
+        })
+        .collect();
+    let id = text(room, "id");
+    let first = i32::from(!out.is_empty());
+    let others = surfaces.iter().filter(|s| s.room == id);
+    out.extend((first..).zip(others).map(|(n, s)| Stand {
+        label: s.label.to_owned(),
+        share: FURTHER.powi(n),
+        there: "in that room",
+        ..Stand::at(s.id, Some(s.xy))
+    }));
+    if out.is_empty() {
+        let c = &room["centroid"];
+        out.push(Stand::at(id, c["x"].as_f64().zip(c["y"].as_f64())));
+    }
+    out
+}
+
 /// Every room: those such things are usually in first, each counting more the less of it the
-/// camera has seen, since a seen room would have shown the thing. From its middle the cameras see
-/// little of what is on a table, so a room is looked at from each named place in it and from
-/// before each other table and shelf, and from its middle only when it has none of them or the
-/// thing stands on the floor.
+/// camera has seen, since a seen room would have shown the thing.
 fn rooms(seen: &Seen<'_>) -> Vec<Lookout> {
     let usual = rooms_for(seen.words);
-    let surfaces = if stands_on_floor(seen.words) {
-        Vec::new()
-    } else {
-        surfaces(seen)
-    };
+    let surfaces = surfaces(seen);
     seen.rooms["rooms"]
         .as_array()
         .map_or(&[][..], Vec::as_slice)
@@ -374,33 +449,16 @@ fn rooms(seen: &Seen<'_>) -> Vec<Lookout> {
             } else {
                 why
             };
-            let room = text(r, "id");
-            let look = |target: &str, label: &str, xy, share: f64| Lookout {
-                target: target.to_owned(),
-                label: label.to_owned(),
-                why: why.clone(),
-                room: room.to_owned(),
-                score: odds * unseen * share,
-                xy,
-            };
-            let mut out: Vec<Lookout> = seen
-                .places
-                .iter()
-                .filter(|p| holds(&r["outline"], p.pose.x, p.pose.y))
-                .map(|p| look(&p.name, "", Some((p.pose.x, p.pose.y)), 1.0))
-                .collect();
-            let first = i32::from(!out.is_empty());
-            let others = surfaces.iter().filter(|s| s.room == room);
-            out.extend(
-                (first..)
-                    .zip(others)
-                    .map(|(n, s)| look(s.id, s.label, Some(s.xy), FURTHER.powi(n))),
-            );
-            if out.is_empty() {
-                let c = &r["centroid"];
-                out.push(look(room, "", c["x"].as_f64().zip(c["y"].as_f64()), 1.0));
-            }
-            out
+            stands(seen, &surfaces, r)
+                .into_iter()
+                .map(move |stand| Lookout {
+                    target: stand.target,
+                    label: stand.label,
+                    why: why.clone(),
+                    room: text(r, "id").to_owned(),
+                    score: odds * unseen * stand.share,
+                    xy: stand.xy,
+                })
         })
         .collect()
 }
@@ -415,8 +473,12 @@ struct Surface<'a> {
 }
 
 /// The tables and shelves no named place looks at, and what else the world model has seen things
-/// lie on, the largest first. A tray on a table is looked at with the table.
+/// lie on, the largest first; none for a thing that stands on the floor. A tray on a table is looked
+/// at with the table.
 fn surfaces<'a>(seen: &Seen<'a>) -> Vec<Surface<'a>> {
+    if stands_on_floor(seen.words) {
+        return Vec::new();
+    }
     let objects = seen.objects["objects"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -712,6 +774,49 @@ mod tests {
         );
         let doubted = ranked.iter().find(|l| l.target == "O1").unwrap();
         assert!(doubted.why.ends_with("before it was said to be elsewhere"));
+    }
+
+    #[test]
+    fn a_told_room_is_looked_through_from_its_tables_before_any_other() {
+        let (mut objects, rooms) = furnished();
+        let said = [place("told", 0.7, "R1", "", 60.0, "operator")];
+        objects["told"] = json!([{"words": "yellow block", "places": said},
+                                 {"words": "suitcase", "places": said}]);
+        let seen = Seen {
+            words: "the yellow block",
+            objects: &objects,
+            rooms: &rooms,
+            events: &[],
+            robot: None,
+            now_s: NOW,
+            places: &[],
+        };
+        let ranked = rank(&seen);
+        let targets: Vec<&str> = ranked.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets, ["O2", "O5", "O1", "R2"], "{ranked:?}");
+        assert_eq!(ranked[0].label, "coffee table");
+        assert_eq!(
+            ranked[0].why,
+            "yellow block is in that room, you said 60 s ago"
+        );
+        assert!(ranked[2].score > 2.0, "all of them before the office");
+        // Something that stands on the floor shows from the middle of the room.
+        let ranked = rank(&Seen {
+            words: "suitcase",
+            ..seen
+        });
+        assert_eq!(ranked[0].target, "R1");
+        assert_eq!(ranked[0].why, "suitcase is there, you said 60 s ago");
+        // And one seen to go into a room is looked for there the same way.
+        let moved = [json!({"kind": "moved", "label": "wallet", "room_id": "R1",
+                            "position": {"x": 2.0, "y": 0.0}, "stamp": {"sec": NOW - 60.0}})];
+        let ranked = rank(&Seen {
+            words: "wallet",
+            events: &moved,
+            ..seen
+        });
+        assert_eq!(ranked[0].target, "O2", "{ranked:?}");
+        assert_eq!(ranked[0].why, "wallet was moved in that room 60 s ago");
     }
 
     #[test]

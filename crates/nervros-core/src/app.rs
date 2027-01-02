@@ -472,7 +472,7 @@ fn stop_tool(
 /// can say of the past.
 fn memory_tools(
     records: Records,
-    snapshots: &Arc<SnapshotStore>,
+    (snapshots, schemas): (&Arc<SnapshotStore>, &dyn SchemaSource),
     registry: &mut Registry,
 ) -> Result<RobotMemory, StartError> {
     let records = Arc::new(records);
@@ -483,7 +483,7 @@ fn memory_tools(
         Arc::clone(&records),
         Arc::clone(snapshots),
     )))?;
-    for tool in crate::memory::world_tools(&records, snapshots) {
+    for tool in crate::memory::world_tools(&records, snapshots, schemas) {
         registry.add(tool)?;
     }
     let forget = ForgetTool::new(Arc::clone(&records));
@@ -1290,7 +1290,7 @@ impl Parts {
             logs: ledger.parent().map(|state| state.join("logs")),
             robot: profile.robot.name.clone(),
         };
-        let memory = memory_tools(records, &snapshots, &mut registry)?;
+        let memory = memory_tools(records, (&snapshots, schemas.as_ref()), &mut registry)?;
         let background = background_tools(
             (profile, ledger),
             (robot, &schemas, guard),

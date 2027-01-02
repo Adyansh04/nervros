@@ -50,6 +50,16 @@ impl Shapes {
             (GET_COST, point)
         }
     }
+
+    /// The same for several points: a request for all of them, or one for each.
+    pub(super) fn costs_at(self, frame: &str, points: &[(f64, f64)]) -> Vec<(&'static str, Value)> {
+        if !self.costs {
+            return points.iter().map(|p| self.cost_at(frame, *p)).collect();
+        }
+        let poses = points.iter().map(|(x, y)| stamped(frame, *x, *y, 0.0));
+        let poses = poses.collect::<Vec<_>>();
+        vec![(GET_COSTS, json!({"use_footprint": false, "poses": poses}))]
+    }
 }
 
 /// The cost a costmap's answer gives for the one point asked for, below 0 for a point off it; none
@@ -60,6 +70,16 @@ pub(super) fn cost_in(answer: &Value) -> Option<f64> {
         return Some(-1.0);
     }
     answer["cost"].as_f64().or(answer["costs"][0].as_f64())
+}
+
+/// The costs an answer to one of [`Shapes::costs_at`]'s requests gives, a point off the costmap's
+/// below 0 or lethal.
+pub(super) fn costs_in(answer: &Value) -> Vec<f64> {
+    let several = answer["costs"].as_array();
+    several.map_or_else(
+        || answer["cost"].as_f64().into_iter().collect(),
+        |costs| costs.iter().filter_map(Value::as_f64).collect(),
+    )
 }
 
 /// The poses of a list: a bare one, a `nav_msgs/Goals` or a `nav_msgs/Path`.
@@ -107,6 +127,20 @@ pub(super) mod tests {
 
     pub(crate) fn before_and_after() -> [Shapes; 2] {
         [false, true].map(|kilted| Shapes::installed(&Distribution { kilted }))
+    }
+
+    #[test]
+    fn several_costs_are_asked_for_at_once_where_nav2_can() {
+        let points = [(1.0, 2.0), (3.0, 4.0)];
+        let [older, newer] = before_and_after().map(|s| s.costs_at("map", &points));
+        assert_eq!(older.len(), 2);
+        assert_eq!((older[1].0, &older[1].1["x"]), (GET_COST, &json!(3.0)));
+        assert_eq!(newer.len(), 1);
+        assert_eq!(newer[0].1["poses"][1]["pose"]["position"]["y"], 4.0);
+        assert_eq!(costs_in(&json!({"cost": -1.0})), [-1.0]);
+        let failed = json!({"costs": [0.0, 254.0], "success": false});
+        assert_eq!(costs_in(&failed), [0.0, 254.0]);
+        assert!(costs_in(&json!({})).is_empty());
     }
 
     #[test]
